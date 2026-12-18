@@ -35,6 +35,22 @@
       </div>
 
       <div class="topbar-right">
+        <div id="autosave-controls" class="autosave-controls" hidden>
+          <span id="save-status-pill" class="save-status-pill" hidden></span>
+          <div class="control-with-tip">
+            <label class="chip-toggle chip-autosave is-default" id="autosave-label" style="user-select:none">
+              <input type="checkbox" id="chk-auto-save" checked style="accent-color:var(--accent)" />
+              Auto-Save
+            </label>
+            <button
+              type="button"
+              class="info-tip"
+              aria-label="About Auto-Save"
+              data-tip="Automatically writes your edits to onboard flash after a short pause (700 ms) and saves a full backup snapshot to browser storage after every change. Turn off to batch multiple edits and save manually."
+            >?</button>
+          </div>
+        </div>
+
         <div id="dirty-controls" class="dirty-controls" hidden>
           <span id="dirty-badge" class="dirty-badge">Unsaved changes</span>
           <button id="btn-revert" class="btn btn-ghost btn-sm" type="button">Revert</button>
@@ -151,7 +167,10 @@
             <span class="tab-icon">✦</span> Lighting
           </button>
           <button type="button" class="tab-btn" role="tab" data-tab="profiles" aria-selected="false">
-            <span class="tab-icon">▤</span> Profiles &amp; Backups
+            <span class="tab-icon">▤</span> Profiles
+          </button>
+          <button type="button" class="tab-btn" role="tab" data-tab="backups" id="tab-btn-backups" aria-selected="false">
+            <span class="tab-icon">⛁</span> Backups <span class="tab-count" id="backups-tab-count" hidden>0</span>
           </button>
           <button type="button" class="tab-btn" role="tab" data-tab="diagnostics" aria-selected="false">
             <span class="tab-icon">⌘</span> Device Info &amp; Diagnostics

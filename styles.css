@@ -277,6 +277,84 @@ button, input, select {
   color: var(--amber);
 }
 
+.autosave-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.autosave-controls[hidden] {
+  display: none;
+}
+
+.save-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-2);
+}
+
+.save-status-pill[hidden] {
+  display: none;
+}
+
+.save-status-pill.is-pending {
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.save-status-pill.is-saving {
+  color: var(--accent);
+  border-color: rgba(6, 214, 240, 0.45);
+  background: rgba(6, 214, 240, 0.1);
+}
+
+.save-status-pill.is-saved {
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.save-status-pill.is-error {
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.45);
+  background: rgba(244, 63, 94, 0.12);
+}
+
+.tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  border: 1px solid var(--border-strong);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+
+.tab-count[hidden] {
+  display: none;
+}
+
+.tab-btn.is-active .tab-count {
+  background: var(--accent-dim);
+  border-color: rgba(6, 214, 240, 0.45);
+  color: var(--accent);
+}
+
 /* ---------------------------------------------------------------- Buttons & Controls */
 
 .btn {
@@ -1380,6 +1458,151 @@ button, input, select {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+/* ---------------------------------------------------------------- Backups Tab */
+
+.backup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.backup-item {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.backup-item:hover {
+  border-color: var(--border-strong);
+}
+
+.backup-item.is-pinned {
+  border-color: rgba(16, 185, 129, 0.42);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.06), var(--bg-2) 55%);
+}
+
+.backup-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.backup-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.backup-kind {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-1);
+  color: var(--text-1);
+}
+
+.backup-kind.is-initial {
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.backup-kind.is-auto {
+  color: var(--accent);
+  border-color: rgba(6, 214, 240, 0.4);
+  background: rgba(6, 214, 240, 0.12);
+}
+
+.backup-kind.is-manual {
+  color: #c084fc;
+  border-color: rgba(168, 85, 247, 0.45);
+  background: rgba(168, 85, 247, 0.14);
+}
+
+.backup-kind.is-imported {
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.backup-kind.is-pin-tag {
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.backup-kind.is-warn-tag {
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.45);
+  background: rgba(244, 63, 94, 0.12);
+}
+
+.backup-time {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.backup-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-0);
+}
+
+.backup-summary {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.backup-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.backup-empty {
+  padding: 28px 20px;
+  text-align: center;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-strong);
+  background: rgba(11, 16, 24, 0.5);
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.storage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-0);
+  border: 1px solid var(--border);
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-2);

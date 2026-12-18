@@ -47,7 +47,20 @@ import {
   stepForDpi,
 } from "./onboard.js";
 import { renderMouseSvg } from "./svg-mouse.js";
+import {
+  addBackupEntry,
+  buildPatchedBackupDocument,
+  clearUnpinnedBackups,
+  deleteBackupEntry,
+  estimateBackupStorageBytes,
+  formatByteSize,
+  loadBackups,
+  loadUserSettings,
+  saveUserSettings,
+  togglePinBackup,
+} from "./backups.js";
 
+const AUTO_SAVE_DEBOUNCE_MS = 700;
 const STAGE_COLORS = ["#38bdf8", "#06d6f0", "#10b981", "#f59e0b", "#f43f5e"];
 const COLOR_SWATCHES = ["#06d6f0", "#0088ff", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#ffffff", "#ff6b00"];
 const UDEV_INSTALL_CMD =
@@ -83,8 +96,18 @@ const state = {
   emptySlots: new Set(),         // slots with erased/bad-CRC user flash
   romProfiles: [],               // factory ROM Profile[]
 
-  // Safety session backup (auto-captured before first flash write)
+  // Safety session backup (auto-captured before first flash write) & browser backup history
   sessionBackup: null,
+  latestBackupDoc: null,
+  localBackups: loadBackups(),
+  backupFilterDeviceOnly: false,
+
+  // Auto-save state (enabled by default, persisted in localStorage)
+  autoSave: loadUserSettings().autoSave,
+  autoSaveTimer: null,
+  savedBadgeTimer: null,
+  saveStatus: "idle",            // "idle" | "pending" | "saving" | "saved" | "error"
+  lastEditReason: null,
 
   // UI view state
   activeTab: "sensitivity",
@@ -217,13 +240,117 @@ function ensureSlotSeeded(slot) {
   state.emptySlots.delete(slot);
 }
 
-function updateDirtyHeader() {
-  const dirty = hasUnsavedChanges();
-  $("#dirty-controls").hidden = !state.connected || !dirty;
-  if (dirty) {
-    const count = dirtySlots().length + (isDirectoryDirty() ? 1 : 0);
-    $("#dirty-badge").textContent = `${count} pending flash ${count === 1 ? "write" : "writes"}`;
+function clearAutoSaveTimers() {
+  if (state.autoSaveTimer) {
+    clearTimeout(state.autoSaveTimer);
+    state.autoSaveTimer = null;
   }
+  if (state.savedBadgeTimer) {
+    clearTimeout(state.savedBadgeTimer);
+    state.savedBadgeTimer = null;
+  }
+}
+
+function updateBackupsTabBadge() {
+  const badge = $("#backups-tab-count");
+  if (!badge) return;
+  const count = state.localBackups.length;
+  badge.textContent = String(count);
+  badge.hidden = count === 0;
+}
+
+function renderSaveStatusPill() {
+  const pill = $("#save-status-pill");
+  if (!pill) return;
+  if (!state.connected) {
+    pill.hidden = true;
+    return;
+  }
+  if (state.saveStatus === "saving") {
+    pill.hidden = false;
+    pill.className = "save-status-pill is-saving";
+    pill.textContent = "Saving…";
+  } else if (state.saveStatus === "pending" && state.autoSave && !state.usingRom) {
+    pill.hidden = false;
+    pill.className = "save-status-pill is-pending";
+    pill.textContent = state.isDraggingDpi ? "Release to save…" : "Pending save…";
+  } else if (state.saveStatus === "saved") {
+    pill.hidden = false;
+    pill.className = "save-status-pill is-saved";
+    pill.textContent = "✓ Saved & backed up";
+  } else if (state.saveStatus === "error") {
+    pill.hidden = false;
+    pill.className = "save-status-pill is-error";
+    pill.textContent = "Save failed";
+  } else {
+    pill.hidden = true;
+  }
+}
+
+function scheduleAutoSave(delayMs = AUTO_SAVE_DEBOUNCE_MS) {
+  if (!state.connected || !state.autoSave || state.usingRom || state.isDraggingDpi || !hasUnsavedChanges()) {
+    return;
+  }
+  if (state.autoSaveTimer) clearTimeout(state.autoSaveTimer);
+  if (state.savedBadgeTimer) {
+    clearTimeout(state.savedBadgeTimer);
+    state.savedBadgeTimer = null;
+  }
+  state.saveStatus = "pending";
+  renderSaveStatusPill();
+  state.autoSaveTimer = setTimeout(() => {
+    state.autoSaveTimer = null;
+    if (state.connected && state.autoSave && !state.usingRom && !state.isDraggingDpi && !state.busy && hasUnsavedChanges()) {
+      saveChangesToMouse({ auto: true });
+    }
+  }, delayMs);
+}
+
+function updateDirtyHeader({ edited = true, reason = null } = {}) {
+  const dirty = hasUnsavedChanges();
+  if (edited && reason) {
+    state.lastEditReason = reason;
+  }
+  if (edited && dirty && (state.saveStatus === "saved" || state.saveStatus === "error")) {
+    state.saveStatus = "idle";
+  }
+
+  const showManualControls = state.connected && dirty && (!state.autoSave || state.saveStatus === "error" || state.usingRom);
+  $("#dirty-controls").hidden = !showManualControls;
+  if (showManualControls) {
+    const count = dirtySlots().length + (isDirectoryDirty() ? 1 : 0);
+    $("#dirty-badge").textContent =
+      state.saveStatus === "error"
+        ? `Auto-save failed (${count} pending)`
+        : `${count} pending flash ${count === 1 ? "write" : "writes"}`;
+    const saveBtn = $("#btn-save");
+    if (saveBtn && !state.busy) {
+      saveBtn.innerHTML =
+        state.saveStatus === "error"
+          ? `<span class="btn-icon">↻</span> Retry Save`
+          : `<span class="btn-icon">⇪</span> Save to Mouse`;
+    }
+  }
+
+  if (edited && dirty && state.autoSave && !state.usingRom) {
+    if (state.isDraggingDpi) {
+      if (state.autoSaveTimer) {
+        clearTimeout(state.autoSaveTimer);
+        state.autoSaveTimer = null;
+      }
+      state.saveStatus = "pending";
+    } else if (!state.busy) {
+      scheduleAutoSave();
+    }
+  } else if (!dirty && state.saveStatus === "pending") {
+    if (state.autoSaveTimer) {
+      clearTimeout(state.autoSaveTimer);
+      state.autoSaveTimer = null;
+    }
+    state.saveStatus = "idle";
+  }
+
+  renderSaveStatusPill();
 }
 
 // ---------------------------------------------------------------- Connection Lifecycle
@@ -463,13 +590,20 @@ function attachDeviceEventListener(dev) {
   state._unsubDeviceEvents = dev.onDeviceEvent(handleDeviceEvent);
 }
 
-async function loadDeviceState(dev) {
+async function loadDeviceState(dev, { preserveSessionBackup = false } = {}) {
+  clearAutoSaveTimers();
   state.dev = dev;
   state.connected = true;
-  state.sessionBackup = null;
+  if (!preserveSessionBackup) {
+    state.sessionBackup = null;
+    state.latestBackupDoc = null;
+  }
+  state.saveStatus = "idle";
+  state.lastEditReason = null;
   state.traceLog = [];
   state.activeDpiIndex = null;
   state.isDraggingDpi = false;
+  state.localBackups = loadBackups();
   attachTraceListener(dev);
   attachDeviceEventListener(dev);
 
@@ -623,6 +757,7 @@ async function tryAutoConnectWebHid() {
 }
 
 async function disconnectDevice(silent = false) {
+  clearAutoSaveTimers();
   if (state._unsubTrace) {
     state._unsubTrace();
     state._unsubTrace = null;
@@ -642,7 +777,10 @@ async function disconnectDevice(silent = false) {
   state.connected = false;
   state.activeDpiIndex = null;
   state.isDraggingDpi = false;
+  state.saveStatus = "idle";
+  state.lastEditReason = null;
   state.sessionBackup = null;
+  state.latestBackupDoc = null;
   state.profiles.clear();
   state.originalProfileBytes.clear();
   state.emptySlots.clear();
@@ -652,10 +790,99 @@ async function disconnectDevice(silent = false) {
 
 // ---------------------------------------------------------------- Safe Flash Write Pipeline
 
+function formatRelativeTime(iso) {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (diffSec < 15) return "just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 48) return `${diffHr}h ago`;
+  return `${Math.round(diffHr / 24)}d ago`;
+}
+
+function formatLocalTimestamp(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso || "Unknown date";
+  return d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function describeSavedChanges(slotsToWrite, dirChanged, explicitReason) {
+  if (explicitReason) return explicitReason;
+  const parts = [];
+  if (slotsToWrite.length === 1) {
+    const s = slotsToWrite[0];
+    const p = state.profiles.get(s);
+    const dpis = p ? p.dpiLevels().map((l) => l.dpi).join("/") : "";
+    parts.push(`Updated ${slotDisplayName(s)}${p ? ` (${p.reportRateHz} Hz${dpis ? `, DPI ${dpis}` : ""})` : ""}`);
+  } else if (slotsToWrite.length > 1) {
+    parts.push(`Updated Slots ${slotsToWrite.join(", ")}`);
+  }
+  if (dirChanged) {
+    parts.push(slotsToWrite.length ? "+ profile cycle order" : "Updated profile cycle slots");
+  }
+  return parts.join(" ") || "Onboard profile update";
+}
+
+function storeLocalBackupSnapshot({ updatedSectors = null, freshDoc = null, kind = "auto", label = "", pinned = null, dedupeWithLatest = true }) {
+  try {
+    let doc = freshDoc;
+    if (!doc) {
+      if (!state.latestBackupDoc) return null;
+      const activeSector = state.directory?.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
+      doc = buildPatchedBackupDocument(state.latestBackupDoc, {
+        updatedSectors: updatedSectors ?? new Map(),
+        currentProfile: activeSector,
+        mode: state.mode,
+        name: state.name || state.dev?.model,
+        firmware: state.firmware.map((e) => e.label),
+      });
+    }
+    state.latestBackupDoc = doc;
+    const { entry, entries } = addBackupEntry({
+      backup: doc,
+      deviceId: state.dev?.deviceId ?? null,
+      deviceName: state.name || state.dev?.model || doc.name,
+      kind,
+      label,
+      pinned,
+      dedupeWithLatest,
+    });
+    state.localBackups = entries;
+    updateBackupsTabBadge();
+    return entry;
+  } catch (err) {
+    toast(`Could not save backup to browser storage: ${err.message}`, "error", 5000);
+    return null;
+  }
+}
+
 async function captureSessionBackupIfNeeded() {
-  if (state.sessionBackup || !state.dev) return;
-  toast("Capturing automatic pre-write session backup…", "info", 2400);
-  state.sessionBackup = await state.dev.dumpBackup();
+  if (!state.dev) return;
+  if (state.sessionBackup) {
+    if (!state.latestBackupDoc) state.latestBackupDoc = state.sessionBackup;
+    return;
+  }
+  toast("Capturing initial pre-edit backup to browser storage…", "info", 2200);
+  const doc = await state.dev.dumpBackup();
+  state.sessionBackup = doc;
+  state.latestBackupDoc = doc;
+  storeLocalBackupSnapshot({
+    freshDoc: doc,
+    kind: "initial",
+    label: "Initial pre-edit backup",
+    pinned: true,
+    dedupeWithLatest: true,
+  });
 }
 
 async function initializeUserFlashFromRom() {
@@ -665,8 +892,15 @@ async function initializeUserFlashFromRom() {
   try {
     await captureSessionBackupIfNeeded();
     await state.dev.initUserProfiles();
-    await loadDeviceState(state.dev);
-    toast("Factory ROM profiles copied to writable user flash & verified!", "success", 5000);
+    await loadDeviceState(state.dev, { preserveSessionBackup: true });
+    const postDoc = await state.dev.dumpBackup();
+    storeLocalBackupSnapshot({
+      freshDoc: postDoc,
+      kind: "auto",
+      label: "Initialized user flash from factory ROM",
+      dedupeWithLatest: true,
+    });
+    toast("Factory ROM profiles copied to writable user flash & backed up!", "success", 5000);
   } catch (err) {
     toast(`Initialization failed: ${err.message}`, "error", 6000);
   } finally {
@@ -675,38 +909,54 @@ async function initializeUserFlashFromRom() {
   }
 }
 
-async function saveChangesToMouse() {
+async function saveChangesToMouse({ auto = false } = {}) {
   if (!state.dev || state.busy) return;
+  if (state.autoSaveTimer) {
+    clearTimeout(state.autoSaveTimer);
+    state.autoSaveTimer = null;
+  }
   if (state.usingRom) {
-    toast("Initialize writable user profiles first before saving.", "error");
+    if (!auto) toast("Initialize writable user profiles first before saving.", "error");
     return;
   }
   const slotsToWrite = dirtySlots();
   const dirChanged = isDirectoryDirty();
   if (slotsToWrite.length === 0 && !dirChanged) {
-    toast("No unsaved changes.", "info");
+    if (!auto) toast("No unsaved changes.", "info");
     return;
   }
 
+  const editReason = state.lastEditReason;
+  state.lastEditReason = null;
   state.busy = true;
-  $("#btn-save").disabled = true;
-  $("#btn-save").textContent = "Writing & verifying…";
+  state.saveStatus = "saving";
+  renderSaveStatusPill();
+  const saveBtn = $("#btn-save");
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Writing & verifying…";
+  }
 
+  let succeeded = false;
   try {
     await captureSessionBackupIfNeeded();
 
+    const updatedSectors = new Map();
     for (const slot of slotsToWrite) {
       const entry = state.directory.entries[slot - 1];
       const sector = entry?.sector ?? slot;
       const profile = state.profiles.get(slot);
+      const encoded = profile.encode();
       await state.dev.writeProfile(sector, profile);
-      state.originalProfileBytes.set(slot, profile.encode());
+      state.originalProfileBytes.set(slot, encoded);
+      updatedSectors.set(sector, encoded);
     }
 
     if (dirChanged) {
       const dirBytes = state.directory.encode(state.info.sectorSize);
       await state.dev.writeSector(0x0000, dirBytes);
       state.originalDirectoryBytes = dirBytes;
+      updatedSectors.set(0x0000, dirBytes);
       // Firmware quirk: directory writes can shift active profile pointer, so re-select active slot
       const activeSector = state.directory.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
       await state.dev.setCurrentProfile(activeSector);
@@ -723,26 +973,72 @@ async function saveChangesToMouse() {
       } catch {
         // ignore
       }
+      const liveVal = activeMouseDpiValue();
+      if (liveVal && state.dpiInfo) {
+        state.dpiInfo.dpiX = liveVal;
+        state.dpiInfo.dpiY = liveVal;
+      }
     }
 
-    const totalSectors = slotsToWrite.length + (dirChanged ? 1 : 0);
-    toast(
-      `Saved ${totalSectors} ${totalSectors === 1 ? "sector" : "sectors"} to onboard flash — CRC-16 & read-back verified!`,
-      "success",
-      5000
-    );
+    // Record automatic full backup snapshot to browser localStorage after every change
+    const changeLabel = describeSavedChanges(slotsToWrite, dirChanged, editReason);
+    storeLocalBackupSnapshot({
+      updatedSectors,
+      kind: "auto",
+      label: changeLabel,
+      dedupeWithLatest: true,
+    });
+
+    succeeded = true;
+    state.saveStatus = "saved";
+    if (state.savedBadgeTimer) clearTimeout(state.savedBadgeTimer);
+    state.savedBadgeTimer = setTimeout(() => {
+      state.savedBadgeTimer = null;
+      if (state.saveStatus === "saved") {
+        state.saveStatus = "idle";
+        renderSaveStatusPill();
+      }
+    }, 2600);
+
+    if (!auto) {
+      const totalSectors = slotsToWrite.length + (dirChanged ? 1 : 0);
+      toast(
+        `Saved ${totalSectors} ${totalSectors === 1 ? "sector" : "sectors"} to onboard flash & stored backup!`,
+        "success",
+        4200
+      );
+    }
   } catch (err) {
+    state.saveStatus = "error";
     toast(`Save failed: ${err.message}`, "error", 7500);
   } finally {
     state.busy = false;
-    $("#btn-save").disabled = false;
-    $("#btn-save").innerHTML = `<span class="btn-icon">⇪</span> Save to Mouse`;
-    renderAll();
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.innerHTML = `<span class="btn-icon">⇪</span> Save to Mouse`;
+    }
+    renderHeader();
+    renderBanners();
+    updateDirtyHeader({ edited: false });
+    if (!isEditingTextInput() && !state.isDraggingDpi) {
+      if (state.activeTab === "backups" || state.activeTab === "profiles" || !auto) {
+        renderActiveTab();
+      } else {
+        syncSensitivityLiveIndicators();
+      }
+    }
+    // Flush any edits made while the previous write was in flight
+    if (succeeded && state.autoSave && !state.usingRom && hasUnsavedChanges()) {
+      scheduleAutoSave();
+    }
   }
 }
 
 function revertChanges() {
   if (!state.info) return;
+  clearAutoSaveTimers();
+  state.saveStatus = "idle";
+  state.lastEditReason = null;
   if (state.originalDirectoryBytes) {
     const dir = Directory.decode(state.originalDirectoryBytes);
     if (dir) state.directory = dir;
@@ -762,6 +1058,77 @@ function revertChanges() {
   renderAll();
 }
 
+function confirmAndApplyBackup(backupDoc, { title = "Restore Onboard Memory Backup", label = "backup", recordSnapshot = true } = {}) {
+  if (!state.dev || !state.info) {
+    toast("Connect your mouse first to apply a backup.", "error");
+    return;
+  }
+  let parsed;
+  try {
+    parsed = parseBackupDocument(backupDoc);
+  } catch (err) {
+    toast(`Invalid backup data: ${err.message}`, "error", 6000);
+    return;
+  }
+  if (parsed.sectorSize !== state.info.sectorSize) {
+    toast(`Sector size mismatch: backup has ${parsed.sectorSize} B, mouse has ${state.info.sectorSize} B`, "error", 6000);
+    return;
+  }
+  const userCount = [...parsed.sectors.keys()].filter((s) => s < state.info.sectorCount).length;
+  showModal(
+    `
+      <h3>${esc(title)}</h3>
+      <p style="color:var(--text-1);margin:8px 0 14px">
+        Apply <strong>${esc(label)}</strong> from <strong>${esc(parsed.name)}</strong> (${esc(formatLocalTimestamp(parsed.created))})
+        containing <strong>${userCount} user sectors</strong> (${parsed.sectorSize} B each).
+        Only changed sectors will be written, with directory <code>0x0000</code> last and full CRC-16 read-back verification.
+      </p>
+      <div class="btn-row" style="justify-content:flex-end">
+        <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="modal-confirm">Apply to Mouse</button>
+      </div>
+    `,
+    (dialog, close) => {
+      $("#modal-cancel", dialog).onclick = close;
+      $("#modal-confirm", dialog).onclick = async () => {
+        $("#modal-confirm", dialog).disabled = true;
+        $("#modal-confirm", dialog).textContent = "Applying & verifying…";
+        clearAutoSaveTimers();
+        state.busy = true;
+        try {
+          await captureSessionBackupIfNeeded();
+          const written = await state.dev.restoreBackup(backupDoc);
+          close();
+          await loadDeviceState(state.dev, { preserveSessionBackup: true });
+          const postDoc = await state.dev.dumpBackup();
+          state.latestBackupDoc = postDoc;
+          if (recordSnapshot && written.length > 0) {
+            storeLocalBackupSnapshot({
+              freshDoc: postDoc,
+              kind: "auto",
+              label: `Restored: ${label}`,
+              dedupeWithLatest: true,
+            });
+          }
+          toast(
+            written.length > 0
+              ? `Backup applied (${written.length} ${written.length === 1 ? "sector" : "sectors"} updated & verified)!`
+              : "Mouse onboard memory already matches this backup.",
+            "success",
+            5000
+          );
+        } catch (err) {
+          close();
+          toast(`Restore failed: ${err.message}`, "error", 7000);
+        } finally {
+          state.busy = false;
+          renderAll();
+        }
+      };
+    }
+  );
+}
+
 // ---------------------------------------------------------------- Top-Level Render
 
 function renderAll() {
@@ -778,6 +1145,7 @@ function renderAll() {
   // Hide Lighting tab cleanly when device has no 0x8070 ColorLedEffects
   const hasLighting = state.ledZones.length > 0;
   $("#tab-btn-lighting").hidden = !hasLighting;
+  updateBackupsTabBadge();
 
   for (const btn of $$(".tab-btn")) {
     const active = btn.dataset.tab === state.activeTab;
@@ -795,16 +1163,26 @@ function renderHeader() {
   const btnDisconnect = $("#btn-disconnect");
   const batPill = $("#battery-pill");
   const fwPill = $("#firmware-pill");
+  const autoSaveBox = $("#autosave-controls");
+  const autoSaveChk = $("#chk-auto-save");
+  const autoSaveLabel = $("#autosave-label");
+
+  if (autoSaveChk) autoSaveChk.checked = state.autoSave;
+  if (autoSaveLabel) autoSaveLabel.classList.toggle("is-default", state.autoSave);
 
   if (!state.connected) {
     pill.className = "device-pill is-disconnected";
     label.textContent = "No mouse connected";
     profileBar.hidden = true;
     btnDisconnect.hidden = true;
+    if (autoSaveBox) autoSaveBox.hidden = true;
     $("#dirty-controls").hidden = true;
     renderLiveDpiPill();
+    renderSaveStatusPill();
     return;
   }
+
+  if (autoSaveBox) autoSaveBox.hidden = false;
 
   const connTag = state.dev.wireless ? `Wireless #${state.dev.index}` : "USB Wired";
   pill.className = "device-pill is-connected";
@@ -841,7 +1219,7 @@ function renderHeader() {
     fwPill.hidden = true;
   }
 
-  updateDirtyHeader();
+  updateDirtyHeader({ edited: false });
 }
 
 function renderBanners() {
@@ -863,28 +1241,9 @@ function renderBanners() {
     `);
   }
 
-  if (state.connected && state.sessionBackup) {
-    items.push(`
-      <div class="banner banner-success">
-        <div>
-          <strong>Pre-write Session Backup Ready:</strong>
-          Captured original flash sectors before your first edit this session (<code>g502-hub</code> JSON format).
-        </div>
-        <button type="button" class="btn btn-secondary btn-sm" data-action="download-session-backup">
-          Download Session Backup (.json)
-        </button>
-      </div>
-    `);
-  }
-
   area.innerHTML = items.join("");
   const initBtn = $('[data-action="init-rom"]', area);
   if (initBtn) initBtn.onclick = initializeUserFlashFromRom;
-  const dlBtn = $('[data-action="download-session-backup"]', area);
-  if (dlBtn) {
-    dlBtn.onclick = () =>
-      downloadJson(`g502-session-backup-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.json`, state.sessionBackup);
-  }
 }
 
 function renderWelcomePreview() {
@@ -917,6 +1276,9 @@ function renderActiveTab() {
       break;
     case "profiles":
       renderProfilesTab(panel);
+      break;
+    case "backups":
+      renderBackupsTab(panel);
       break;
     case "diagnostics":
       renderDiagnosticsTab(panel);
@@ -1185,7 +1547,7 @@ function renderSensitivityTab(panel) {
     const p = currentProfile();
     const snapped = snapDpi(rawValue, segments);
     p.dpi[stageIdx] = snapped;
-    updateDirtyHeader();
+    updateDirtyHeader({ edited: true, reason: `DPI Stage ${stageIdx + 1} → ${snapped} DPI on ${slotDisplayName(state.editingSlot)}` });
     if (state.liveDpiPreview) {
       state.dev
         .setLiveDpi(snapped)
@@ -1249,6 +1611,7 @@ function renderSensitivityTab(panel) {
             })
             .catch(() => {});
         }
+        updateDirtyHeader({ edited: true, reason: `DPI Stage ${stageIdx + 1} → ${lastSnapped} DPI on ${slotDisplayName(state.editingSlot)}` });
         renderSensitivityTab(panel);
       };
       handle.addEventListener("pointermove", onMove);
@@ -1279,8 +1642,9 @@ function renderSensitivityTab(panel) {
   for (const btn of $$("[data-set-default]", panel)) {
     btn.onclick = () => {
       ensureSlotSeeded(state.editingSlot);
-      currentProfile().defaultDpiIndex = Number(btn.dataset.setDefault);
-      updateDirtyHeader();
+      const nextDef = Number(btn.dataset.setDefault);
+      currentProfile().defaultDpiIndex = nextDef;
+      updateDirtyHeader({ edited: true, reason: `Default DPI → Stage ${nextDef + 1} on ${slotDisplayName(state.editingSlot)}` });
       renderSensitivityTab(panel);
     };
   }
@@ -1288,8 +1652,9 @@ function renderSensitivityTab(panel) {
   for (const btn of $$("[data-set-sniper]", panel)) {
     btn.onclick = () => {
       ensureSlotSeeded(state.editingSlot);
-      currentProfile().shiftDpiIndex = Number(btn.dataset.setSniper);
-      updateDirtyHeader();
+      const nextShift = Number(btn.dataset.setSniper);
+      currentProfile().shiftDpiIndex = nextShift;
+      updateDirtyHeader({ edited: true, reason: `Sniper Shift → Stage ${nextShift + 1} on ${slotDisplayName(state.editingSlot)}` });
       renderSensitivityTab(panel);
     };
   }
@@ -1310,7 +1675,10 @@ function renderSensitivityTab(panel) {
         const prevDpi = p.dpiLevels().at(-1)?.dpi ?? 800;
         p.dpi[idx] = snapDpi(Math.min(max, prevDpi * 2), segments);
       }
-      updateDirtyHeader();
+      updateDirtyHeader({
+        edited: true,
+        reason: `${enabled ? "Disabled" : "Enabled"} DPI Stage ${idx + 1} on ${slotDisplayName(state.editingSlot)}`,
+      });
       renderSensitivityTab(panel);
     };
   }
@@ -1320,6 +1688,20 @@ function renderSensitivityTab(panel) {
       const idx = Number(btn.dataset.liveDpi);
       const dpi = currentProfile().dpi[idx];
       try {
+        // On 0x2202 in Onboard Mode, firmware rejects live 0x2202 fn=6 with 0x05;
+        // switching the active onboard DPI stage works natively when unmodified on the active slot.
+        if (is2202 && state.mode === MODE_ONBOARD && state.editingSlot === state.activeSlot && !isSlotDirty(state.editingSlot)) {
+          await state.dev.setCurrentDpiIndex(idx);
+          state.activeDpiIndex = idx;
+          if (state.dpiInfo) {
+            state.dpiInfo.dpiX = dpi;
+            state.dpiInfo.dpiY = dpi;
+          }
+          renderLiveDpiPill({ pulse: true });
+          syncSensitivityLiveIndicators();
+          toast(`Switched mouse to Stage ${idx + 1} (${dpi} DPI)`, "info", 2200);
+          return;
+        }
         await state.dev.setLiveDpi(dpi);
         if (state.dpiInfo) {
           state.dpiInfo.dpiX = dpi;
@@ -1328,7 +1710,11 @@ function renderSensitivityTab(panel) {
         toast(`Live sensor preview set to ${dpi} DPI (RAM only)`, "info", 2400);
         if (is2202) renderSensitivityTab(panel);
       } catch (err) {
-        toast(`Live DPI preview failed: ${err.message}`, "error");
+        if (err?.code === 0x05 && is2202) {
+          toast("This 0x2202 firmware locks live RAM DPI writes in Onboard Mode — edits apply automatically when saved.", "info", 4800);
+        } else {
+          toast(`Live DPI preview failed: ${err.message}`, "error");
+        }
       }
     };
   }
@@ -1340,7 +1726,7 @@ function renderSensitivityTab(panel) {
       if (!ms) return;
       ensureSlotSeeded(state.editingSlot);
       currentProfile().reportIntervalMs = ms;
-      updateDirtyHeader();
+      updateDirtyHeader({ edited: true, reason: `Polling rate → ${hz} Hz on ${slotDisplayName(state.editingSlot)}` });
       renderSensitivityTab(panel);
     };
   }
@@ -1350,7 +1736,10 @@ function renderSensitivityTab(panel) {
     snapChk.onchange = () => {
       ensureSlotSeeded(state.editingSlot);
       currentProfile().angleSnapping = snapChk.checked ? 1 : 0;
-      updateDirtyHeader();
+      updateDirtyHeader({
+        edited: true,
+        reason: `Angle snapping ${snapChk.checked ? "enabled" : "disabled"} on ${slotDisplayName(state.editingSlot)}`,
+      });
     };
   }
 
@@ -1689,7 +2078,11 @@ function setSelectedButtonBinding(newBinding) {
     p.buttons[state.selectedSlot] = newBinding;
   }
   state.recordingKey = false;
-  updateDirtyHeader();
+  const btnMeta = buttonMetaForSlot(state.selectedSlot, state.dev.modelInfo.positions);
+  updateDirtyHeader({
+    edited: true,
+    reason: `${btnMeta.short}${state.gshiftLayer ? " (G-Shift)" : ""} → ${newBinding.describe()} on ${slotDisplayName(state.editingSlot)}`,
+  });
   renderAssignmentsTab($("#tab-panel"));
 }
 
@@ -2019,7 +2412,7 @@ function renderLightingTab(panel) {
         state.dev.setLed(tz, eff, 0).catch(() => {});
       }
     }
-    updateDirtyHeader();
+    updateDirtyHeader({ edited: true, reason: `RGB lighting updated on ${slotDisplayName(state.editingSlot)}` });
     renderLightingTab(panel);
   };
 
@@ -2188,28 +2581,19 @@ function renderProfilesTab(panel) {
       </div>
 
       <div class="card">
-        <div class="card-head">
+        <div class="card-head" style="margin-bottom:0">
           <div>
-            <h3>Full Memory Backups &amp; Recovery (<code>g502-hub</code> Compatible)</h3>
+            <h3>Full Memory Backups &amp; History</h3>
             <p class="card-sub">
-              Full hex dumps of all ${state.info.sectorCount} user sectors + factory ROM sectors. Compatible with <code>g502hub restore FILE</code>.
+              Every saved change is automatically backed up to browser storage (${state.localBackups.length} ${
+    state.localBackups.length === 1 ? "snapshot" : "snapshots"
+  } saved, compatible with <code>g502hub restore</code>).
             </p>
           </div>
-        </div>
-        <div class="btn-row">
-          <button type="button" class="btn btn-primary" id="btn-dump-backup">
-            Download Full Memory Backup (.json)
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-backups">
+            Open Backups Tab →
           </button>
-          <button type="button" class="btn btn-secondary" id="btn-restore-backup">
-            Restore Backup from File…
-          </button>
-          ${
-            state.sessionBackup
-              ? `<button type="button" class="btn btn-accent" id="btn-dl-session-bk">Download Pre-Write Session Backup</button>`
-              : `<span style="font-size:12px;color:var(--text-3)">Automatic pre-write session backup will be captured before your first save.</span>`
-          }
         </div>
-        <input type="file" id="file-restore-backup" accept=".json,application/json" hidden />
         <input type="file" id="file-import-profile" accept=".g502profile,.json" hidden />
       </div>
     </div>
@@ -2222,7 +2606,7 @@ function renderProfilesTab(panel) {
       ensureSlotSeeded(slot);
       const val = inp.value.trim();
       state.profiles.get(slot).name = val === "" ? null : val;
-      updateDirtyHeader();
+      updateDirtyHeader({ edited: true, reason: val ? `Renamed Slot ${slot} → ${val}` : `Cleared name on Slot ${slot}` });
       renderHeader();
     };
   }
@@ -2236,7 +2620,7 @@ function renderProfilesTab(panel) {
         ensureSlotSeeded(slot);
       }
       entry.enabled = chk.checked;
-      updateDirtyHeader();
+      updateDirtyHeader({ edited: true, reason: `${chk.checked ? "Enabled" : "Disabled"} Slot ${slot} in profile cycle` });
       renderProfilesTab(panel);
     };
   }
@@ -2247,12 +2631,15 @@ function renderProfilesTab(panel) {
       try {
         // Ensure slot exists in flash & is enabled before activating
         const entry = state.directory.entries[slot - 1];
+        const updatedSectors = new Map();
         if (state.emptySlots.has(slot)) {
           await captureSessionBackupIfNeeded();
           ensureSlotSeeded(slot);
           const p = state.profiles.get(slot);
+          const encoded = p.encode();
           await state.dev.writeProfile(entry.sector, p);
-          state.originalProfileBytes.set(slot, p.encode());
+          state.originalProfileBytes.set(slot, encoded);
+          updatedSectors.set(entry.sector, encoded);
         }
         if (entry && !entry.enabled) {
           await captureSessionBackupIfNeeded();
@@ -2260,6 +2647,7 @@ function renderProfilesTab(panel) {
           const dirBytes = state.directory.encode(state.info.sectorSize);
           await state.dev.writeSector(0x0000, dirBytes);
           state.originalDirectoryBytes = dirBytes;
+          updatedSectors.set(0x0000, dirBytes);
         }
         await state.dev.setCurrentProfile(entry?.sector ?? slot);
         state.activeSlot = slot;
@@ -2271,6 +2659,14 @@ function renderProfilesTab(panel) {
           }
         } catch {
           // ignore
+        }
+        if (updatedSectors.size > 0) {
+          storeLocalBackupSnapshot({
+            updatedSectors,
+            kind: "auto",
+            label: `Activated ${slotDisplayName(slot)}`,
+            dedupeWithLatest: true,
+          });
         }
         toast(`Activated ${slotDisplayName(slot)} on mouse`, "success");
         renderAll();
@@ -2297,8 +2693,11 @@ function renderProfilesTab(panel) {
       const copy = state.profiles.get(fromSlot).clone();
       state.profiles.set(toSlot, copy);
       state.emptySlots.delete(toSlot);
-      toast(`Copied Slot ${fromSlot} → Slot ${toSlot} (click Save to Mouse to flash)`, "info");
-      updateDirtyHeader();
+      toast(
+        state.autoSave ? `Copied Slot ${fromSlot} → Slot ${toSlot}` : `Copied Slot ${fromSlot} → Slot ${toSlot} (click Save to Mouse to flash)`,
+        "info"
+      );
+      updateDirtyHeader({ edited: true, reason: `Copied Slot ${fromSlot} → Slot ${toSlot}` });
       renderProfilesTab(panel);
     };
   }
@@ -2313,8 +2712,11 @@ function renderProfilesTab(panel) {
       }
       state.profiles.set(slot, Profile.decode(seal(rom.raw)));
       state.emptySlots.delete(slot);
-      toast(`Reset Slot ${slot} to factory ROM defaults (click Save to Mouse to flash)`, "info");
-      updateDirtyHeader();
+      toast(
+        state.autoSave ? `Reset Slot ${slot} to factory ROM defaults` : `Reset Slot ${slot} to factory ROM defaults (click Save to Mouse to flash)`,
+        "info"
+      );
+      updateDirtyHeader({ edited: true, reason: `Reset Slot ${slot} to factory ROM` });
       renderProfilesTab(panel);
     };
   }
@@ -2348,86 +2750,333 @@ function renderProfilesTab(panel) {
       state.profiles.set(importTargetSlot, profile);
       state.emptySlots.delete(importTargetSlot);
       toast(
-        `Imported profile into Slot ${importTargetSlot}${notes.length ? ` (${notes.length} macro note)` : ""}. Click Save to Mouse to write.`,
+        `Imported profile into Slot ${importTargetSlot}${notes.length ? ` (${notes.length} macro note)` : ""}${
+          state.autoSave ? "." : ". Click Save to Mouse to write."
+        }`,
         "success",
-        5000
+        4500
       );
-      updateDirtyHeader();
+      updateDirtyHeader({ edited: true, reason: `Imported ${file.name} into Slot ${importTargetSlot}` });
       renderProfilesTab(panel);
     } catch (err) {
       toast(`Import failed: ${err.message}`, "error", 6000);
     }
   };
 
-  // Full backup dump & restore
-  $("#btn-dump-backup", panel).onclick = async () => {
+  const gotoBackups = $("#btn-goto-backups", panel);
+  if (gotoBackups) {
+    gotoBackups.onclick = () => {
+      state.activeTab = "backups";
+      renderAll();
+    };
+  }
+}
+
+// ---------------------------------------------------------------- TAB 5: BACKUPS (localStorage History)
+
+function renderBackupsTab(panel) {
+  state.localBackups = loadBackups();
+  updateBackupsTabBadge();
+
+  const allEntries = state.localBackups;
+  const curDevId = state.dev?.deviceId ?? null;
+  const hasMultipleDevices = new Set(allEntries.map((e) => e.deviceId).filter(Boolean)).size > 1;
+  const visibleEntries =
+    state.backupFilterDeviceOnly && curDevId
+      ? allEntries.filter((e) => !e.deviceId || e.deviceId === curDevId)
+      : allEntries;
+
+  const storageBytes = estimateBackupStorageBytes();
+  const unpinnedCount = allEntries.filter((e) => !e.pinned).length;
+
+  const listHtml =
+    visibleEntries.length === 0
+      ? `
+        <div class="backup-empty">
+          <strong>No backups stored in this browser yet.</strong><br />
+          An automatic <code>Initial</code> snapshot is captured before your first edit, and a new backup is stored after every saved change.
+          You can also click <strong>Snapshot Mouse Now</strong> above at any time.
+        </div>
+      `
+      : visibleEntries
+          .map((entry) => {
+            const kindClass = `is-${entry.kind || "auto"}`;
+            const kindLabel =
+              entry.kind === "initial"
+                ? "Initial"
+                : entry.kind === "manual"
+                ? "Manual"
+                : entry.kind === "imported"
+                ? "Imported"
+                : "Auto";
+            const sizeMismatch = state.info && entry.sectorSize !== state.info.sectorSize;
+            const modelMismatch = Boolean(curDevId && entry.deviceId && entry.deviceId !== curDevId);
+            const rel = formatRelativeTime(entry.createdAt);
+            const abs = formatLocalTimestamp(entry.createdAt);
+            return `
+              <article class="backup-item ${entry.pinned ? "is-pinned" : ""}" data-backup-id="${esc(entry.id)}">
+                <div class="backup-item-head">
+                  <div class="backup-badges">
+                    <span class="backup-kind ${kindClass}">${kindLabel}</span>
+                    ${entry.pinned ? `<span class="backup-kind is-pin-tag">★ Pinned</span>` : ""}
+                    <span class="backup-kind">${esc(entry.deviceName || "Logitech G502")}</span>
+                    ${sizeMismatch ? `<span class="backup-kind is-warn-tag">Sector size mismatch (${entry.sectorSize} B)</span>` : ""}
+                    ${!sizeMismatch && modelMismatch ? `<span class="backup-kind is-warn-tag">Different model (${esc(entry.deviceId)})</span>` : ""}
+                  </div>
+                  <span class="backup-time" title="${esc(entry.createdAt)}">${esc(abs)}${rel ? ` (${esc(rel)})` : ""}</span>
+                </div>
+
+                <div>
+                  <div class="backup-title">${esc(entry.label)}</div>
+                  <div class="backup-summary">${esc(entry.summary)} · ${entry.sectorCount} sectors (${entry.sectorSize} B)</div>
+                </div>
+
+                <div class="backup-actions">
+                  <div class="btn-row">
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      data-apply-backup="${esc(entry.id)}"
+                      ${state.busy || sizeMismatch ? "disabled" : ""}
+                      title="${
+                        sizeMismatch
+                          ? `Cannot apply: backup sector size (${entry.sectorSize} B) differs from mouse (${state.info?.sectorSize} B)`
+                          : "Write changed sectors back to mouse onboard flash (directory 0x0000 last, CRC-16 verified)"
+                      }"
+                    >
+                      Apply to Mouse
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-download-backup="${esc(entry.id)}">
+                      Download (.json)
+                    </button>
+                  </div>
+                  <div class="btn-row">
+                    <button type="button" class="btn btn-ghost btn-sm" data-pin-backup="${esc(entry.id)}" title="${
+              entry.pinned ? "Unpin so this backup can be auto-pruned" : "Pin to protect from auto-pruning & Clear Unpinned"
+            }">
+                      ${entry.pinned ? "Unpin" : "Pin"}
+                    </button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-delete-backup="${esc(entry.id)}">
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              </article>
+            `;
+          })
+          .join("");
+
+  panel.innerHTML = `
+    <div class="stack-lg">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>Onboard Memory Backups (Browser Storage)</h3>
+            <p class="card-sub">
+              Automatically captured before your first edit and after every saved change. Stored locally in <code>localStorage</code> and 100% compatible with desktop <code>g502hub restore FILE</code>.
+            </p>
+          </div>
+          <span class="storage-pill">
+            ${allEntries.length} ${allEntries.length === 1 ? "backup" : "backups"} · ${formatByteSize(storageBytes)}
+          </span>
+        </div>
+
+        <div class="btn-row" style="justify-content:space-between">
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-snapshot-now" ${state.busy ? "disabled" : ""}>
+              Snapshot Mouse Now
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-import-backup-file" ${state.busy ? "disabled" : ""}>
+              Import Backup (.json)…
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-unpinned" ${unpinnedCount === 0 ? "disabled" : ""}>
+              Clear Unpinned (${unpinnedCount})
+            </button>
+          </div>
+          ${
+            hasMultipleDevices
+              ? `<label class="chip-toggle ${state.backupFilterDeviceOnly ? "is-default" : ""}" style="user-select:none">
+                  <input type="checkbox" id="chk-backup-this-mouse" ${state.backupFilterDeviceOnly ? "checked" : ""} style="accent-color:var(--accent)" />
+                  This mouse only
+                </label>`
+              : ""
+          }
+        </div>
+        <input type="file" id="file-import-backup-store" accept=".json,application/json" hidden />
+      </div>
+
+      <div class="backup-list">${listHtml}</div>
+    </div>
+  `;
+
+  $("#btn-snapshot-now", panel).onclick = async () => {
+    if (!state.dev || state.busy) return;
+    state.busy = true;
+    const btn = $("#btn-snapshot-now", panel);
+    btn.disabled = true;
+    btn.textContent = "Reading mouse flash…";
     try {
-      toast("Reading all onboard & ROM sectors…", "info", 2000);
       const doc = await state.dev.dumpBackup();
-      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-      downloadJson(`g502-backup-${stamp}.json`, doc);
-      toast(`Downloaded full backup (${Object.keys(doc.sectors).length} sectors)`, "success");
+      storeLocalBackupSnapshot({
+        freshDoc: doc,
+        kind: "manual",
+        label: "Manual full-flash snapshot",
+        pinned: true,
+        dedupeWithLatest: false,
+      });
+      toast(`Saved full hardware snapshot (${Object.keys(doc.sectors).length} sectors) to Backups!`, "success");
     } catch (err) {
-      toast(`Backup failed: ${err.message}`, "error");
+      toast(`Snapshot failed: ${err.message}`, "error");
+    } finally {
+      state.busy = false;
+      renderBackupsTab(panel);
     }
   };
 
-  const dlSess = $("#btn-dl-session-bk", panel);
-  if (dlSess) {
-    dlSess.onclick = () =>
-      downloadJson(`g502-session-backup-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.json`, state.sessionBackup);
-  }
-
-  const restoreInput = $("#file-restore-backup", panel);
-  $("#btn-restore-backup", panel).onclick = () => {
-    restoreInput.value = "";
-    restoreInput.click();
+  const importInput = $("#file-import-backup-store", panel);
+  $("#btn-import-backup-file", panel).onclick = () => {
+    importInput.value = "";
+    importInput.click();
   };
-  restoreInput.onchange = async () => {
-    const file = restoreInput.files?.[0];
+  importInput.onchange = async () => {
+    const file = importInput.files?.[0];
     if (!file) return;
     try {
       const rawText = await file.text();
       const parsed = parseBackupDocument(rawText);
-      if (parsed.sectorSize !== state.info.sectorSize) {
-        throw new Error(`Sector size mismatch: backup has ${parsed.sectorSize} B, mouse has ${state.info.sectorSize} B`);
+      const doc = JSON.parse(rawText);
+      const { entry, entries } = addBackupEntry({
+        backup: doc,
+        deviceId: null,
+        deviceName: parsed.name || "Imported G502",
+        kind: "imported",
+        label: `Imported: ${file.name}`,
+        pinned: true,
+        dedupeWithLatest: false,
+      });
+      state.localBackups = entries;
+      updateBackupsTabBadge();
+      renderBackupsTab(panel);
+      toast(`Imported "${file.name}" into Backups — click Apply to Mouse to flash it.`, "success", 4500);
+      if (entry && state.info && entry.sectorSize === state.info.sectorSize) {
+        confirmAndApplyBackup(entry.backup, {
+          title: "Apply Imported Backup Now?",
+          label: entry.label,
+        });
       }
-      const userCount = [...parsed.sectors.keys()].filter((s) => s < state.info.sectorCount).length;
-      showModal(
-        `
-          <h3>Restore Onboard Memory Backup</h3>
-          <p style="color:var(--text-1);margin:8px 0 14px">
-            Backup from <strong>${esc(parsed.name)}</strong> (${esc(parsed.created ?? "unknown date")}) containing
-            <strong>${userCount} user sectors</strong> (${parsed.sectorSize} B each).
-            Only changed sectors will be written, with directory <code>0x0000</code> last and full read-back verification.
-          </p>
-          <div class="btn-row" style="justify-content:flex-end">
-            <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
-            <button type="button" class="btn btn-primary" id="modal-confirm">Restore Now</button>
-          </div>
-        `,
-        (dialog, close) => {
-          $("#modal-cancel", dialog).onclick = close;
-          $("#modal-confirm", dialog).onclick = async () => {
-            $("#modal-confirm", dialog).disabled = true;
-            $("#modal-confirm", dialog).textContent = "Restoring…";
-            try {
-              await captureSessionBackupIfNeeded();
-              const written = await state.dev.restoreBackup(rawText);
-              close();
-              await loadDeviceState(state.dev);
-              toast(`Backup restored (${written.length} sectors updated & verified)!`, "success", 5000);
-            } catch (err) {
-              close();
-              toast(`Restore failed: ${err.message}`, "error", 7000);
-            }
-          };
-        }
-      );
     } catch (err) {
       toast(`Invalid backup file: ${err.message}`, "error", 6000);
     }
   };
+
+  $("#btn-clear-unpinned", panel).onclick = () => {
+    showModal(
+      `
+        <h3>Clear Unpinned Backups?</h3>
+        <p style="color:var(--text-1);margin:8px 0 14px">
+          Remove all <strong>${unpinnedCount}</strong> unpinned automatic backups from browser storage?
+          Pinned and initial backups will be kept.
+        </p>
+        <div class="btn-row" style="justify-content:flex-end">
+          <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+          <button type="button" class="btn btn-primary" id="modal-confirm">Clear Unpinned</button>
+        </div>
+      `,
+      (dialog, close) => {
+        $("#modal-cancel", dialog).onclick = close;
+        $("#modal-confirm", dialog).onclick = () => {
+          const { entries, removedCount } = clearUnpinnedBackups();
+          state.localBackups = entries;
+          updateBackupsTabBadge();
+          close();
+          toast(`Cleared ${removedCount} unpinned ${removedCount === 1 ? "backup" : "backups"}.`, "info");
+          renderBackupsTab(panel);
+        };
+      }
+    );
+  };
+
+  const filterChk = $("#chk-backup-this-mouse", panel);
+  if (filterChk) {
+    filterChk.onchange = (e) => {
+      state.backupFilterDeviceOnly = e.target.checked;
+      renderBackupsTab(panel);
+    };
+  }
+
+  const findEntry = (id) => state.localBackups.find((e) => e.id === id);
+
+  for (const btn of $$("[data-apply-backup]", panel)) {
+    btn.onclick = () => {
+      const entry = findEntry(btn.dataset.applyBackup);
+      if (!entry) return;
+      confirmAndApplyBackup(entry.backup, {
+        title: "Apply Backup to Mouse",
+        label: entry.label,
+      });
+    };
+  }
+
+  for (const btn of $$("[data-download-backup]", panel)) {
+    btn.onclick = () => {
+      const entry = findEntry(btn.dataset.downloadBackup);
+      if (!entry) return;
+      const stamp = String(entry.createdAt || new Date().toISOString())
+        .slice(0, 19)
+        .replace(/[:T]/g, "-");
+      const slug = (entry.deviceName || "g502").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      downloadJson(`${slug}-backup-${stamp}.json`, entry.backup);
+      toast(`Downloaded backup (${entry.sectorCount} sectors)`, "success");
+    };
+  }
+
+  for (const btn of $$("[data-pin-backup]", panel)) {
+    btn.onclick = () => {
+      const { entry, entries } = togglePinBackup(btn.dataset.pinBackup);
+      state.localBackups = entries;
+      updateBackupsTabBadge();
+      if (entry) {
+        toast(entry.pinned ? "Pinned backup (protected from auto-cleanup)" : "Unpinned backup", "info", 2200);
+      }
+      renderBackupsTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-delete-backup]", panel)) {
+    btn.onclick = () => {
+      const entry = findEntry(btn.dataset.deleteBackup);
+      if (!entry) return;
+      const doDelete = () => {
+        state.localBackups = deleteBackupEntry(entry.id);
+        updateBackupsTabBadge();
+        toast("Deleted backup from browser storage.", "info", 2200);
+        renderBackupsTab(panel);
+      };
+      if (!entry.pinned) {
+        doDelete();
+        return;
+      }
+      showModal(
+        `
+          <h3>Delete Pinned Backup?</h3>
+          <p style="color:var(--text-1);margin:8px 0 14px">
+            <strong>${esc(entry.label)}</strong> is pinned. Permanently remove it from browser storage?
+          </p>
+          <div class="btn-row" style="justify-content:flex-end">
+            <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="modal-confirm">Delete</button>
+          </div>
+        `,
+        (dialog, close) => {
+          $("#modal-cancel", dialog).onclick = close;
+          $("#modal-confirm", dialog).onclick = () => {
+            close();
+            doDelete();
+          };
+        }
+      );
+    };
+  }
 }
 
 // ---------------------------------------------------------------- TAB 5: DIAGNOSTICS & SETUP
@@ -2598,8 +3247,28 @@ function initApp() {
   $("#btn-connect").onclick = connectWebHid;
   $("#welcome-connect").onclick = connectWebHid;
   $("#btn-disconnect").onclick = () => disconnectDevice(false);
-  $("#btn-save").onclick = saveChangesToMouse;
+  $("#btn-save").onclick = () => saveChangesToMouse({ auto: false });
   $("#btn-revert").onclick = revertChanges;
+
+  const autoSaveChk = $("#chk-auto-save");
+  if (autoSaveChk) {
+    autoSaveChk.checked = state.autoSave;
+    autoSaveChk.onchange = (e) => {
+      state.autoSave = e.target.checked;
+      saveUserSettings({ autoSave: state.autoSave });
+      const lbl = $("#autosave-label");
+      if (lbl) lbl.classList.toggle("is-default", state.autoSave);
+      if (state.autoSave) {
+        if (state.connected && !state.usingRom && hasUnsavedChanges() && !state.busy) {
+          scheduleAutoSave(150);
+        }
+      } else {
+        clearAutoSaveTimers();
+        if (state.saveStatus === "pending") state.saveStatus = "idle";
+      }
+      updateDirtyHeader({ edited: false });
+    };
+  }
 
   $("#header-profile-select").onchange = (e) => {
     state.editingSlot = Number(e.target.value);
