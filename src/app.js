@@ -4383,8 +4383,8 @@ function renderDiagnosticsTab(panel) {
             <tr><td>Zero-install local browser UI</td><td>Yes (Chromium / Vivaldi / Edge)</td><td>Python + PySide6 desktop app</td></tr>
             <tr><td>Onboard DPI (0x2201 &amp; 0x2202 44K), Polling (0x8060/0x8061), Angle Snap</td><td>Full support</td><td>Full support</td></tr>
             <tr><td>11-Button Normal + G-Shift Remapping &amp; Profiles</td><td>Full support (byte-exact RMW)</td><td>Full support</td></tr>
-            <tr><td>0x8070 RGB Lighting + Live RAM Preview</td><td>Full support</td><td>Full support</td></tr>
-            <tr><td><code>g502-hub</code> JSON Backups &amp; <code>.g502profile</code> Sharing</td><td>100% compatible</td><td>100% compatible</td></tr>
+            <tr><td>0x8070 RGB Lighting (HERO / LIGHTSPEED / Proteus Spectrum)</td><td>Full support</td><td>Full support</td></tr>
+            <tr><td>Page-load Backups, Granular Changes Revert &amp; <code>.g502profile</code> Sharing</td><td>Full support (100% compatible)</td><td>Disk backups &amp; sharing</td></tr>
             <tr><td>Auto per-app profile switching / uinput host macros / screen LightSync</td><td>Not possible in browser sandbox</td><td>Desktop daemon + KWin/uinput</td></tr>
           </tbody>
         </table>

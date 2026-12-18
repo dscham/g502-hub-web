@@ -91,8 +91,8 @@
               A WebHID browser rewrite of
               <a href="https://github.com/Ahmedxsaad/g502-hub" target="_blank" rel="noopener noreferrer" class="link-btn">Ahmedxsaad/g502-hub</a>.
               Read and write onboard flash profiles directly over HID++ 2.0 with byte-exact
-              read-modify-write, CRC-16 verification, full G-Shift layers, and automatic pre-write
-              backups — 100% compatible with desktop <code>g502-hub</code>.
+              read-modify-write, CRC-16 verification, full G-Shift layers, page-load backups, and
+              granular selective revert — 100% compatible with desktop <code>g502-hub</code>.
             </p>
 
             <div id="webhid-warning" class="alert alert-warn" hidden>
@@ -139,7 +139,7 @@
             <p>
               Preserves every unknown byte verbatim, verifies CRC-16/CCITT-FALSE before writing,
               retries on <code>ERR_BUSY</code> or damaged sectors, reads back every write, and
-              auto-captures a <code>g502-hub</code> JSON backup before the first change.
+              captures full <code>g502-hub</code> JSON backups on page load with per-setting revert.
             </p>
           </article>
           <article class="feature-card">

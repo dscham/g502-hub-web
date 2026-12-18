@@ -14,6 +14,6 @@ jobs:
         with:
           node-version: "22"
       - name: Syntax check
-        run: node --check src/*.js
+        run: for f in src/*.js tests/*.js tests/helpers/*.js; do node --check "$f"; done
       - name: Run unit tests
         run: node --test tests/*.test.js

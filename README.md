@@ -30,11 +30,11 @@ Then open **http://localhost:8765** in **Chromium, Chrome, Vivaldi, Edge, or Bra
 |---|---|---|---|---|---|---|
 | **G502 X LIGHTSPEED** | `046d:c098` | `046d:409f` | `c547`, `c53a` | G502 X | No | `0x1004` Unified |
 | **G502 X** (wired) | `046d:c099` | — | — | G502 X | No | — |
-| **G502 X PLUS** | `046d:c095` | `046d:4099` | `c547`, `c53a` | G502 X | `0x8071` (N/A) | `0x1004` Unified |
+| **G502 X PLUS** | `046d:c095` | `046d:4099` | `c547`, `c53a` | G502 X | `0x8071` *(not yet supported)* | `0x1004` Unified |
 | **G502 LIGHTSPEED** | `046d:c08d` | `046d:407f` | `c53a` | HERO | Yes (2 zones) | `0x1001` Voltage |
 | **G502 HERO** | `046d:c08b` | — | — | HERO | Yes (2 zones) | — |
 | **G502 Proteus Spectrum** | `046d:c332` | — | — | HERO | Yes (2 zones) | — |
-| **G502 Proteus Core** | `046d:c07d` | — | — | HERO | `0x1300` (N/A) | — |
+| **G502 Proteus Core** | `046d:c07d` | — | — | HERO | `0x1300` *(not yet supported)* | — |
 
 ## Platform Notes
 
@@ -75,11 +75,16 @@ Unplug and replug the mouse or receiver after reloading udev rules.
   - Legacy `0x2201` AdjustableDpi + `0x8060` AdjustableReportRate
   - Modern `0x2202` ExtendedAdjustableDpi (multi-page split-BE16 piecewise ranges up to 44,000 DPI, separate X/Y reading, and Lift-Off Distance preservation) + `0x8061` ExtendedAdjustableReportRate
   - Onboard profile formats `1–5` and `10` (`0x0A`)
-- **Flash Safety**:
+- **Real-Time Hardware Listener & Auto-Save**:
+  - Always-on HID++ 2.0 event listener updates the active profile, live DPI stage, and battery indicator immediately whenever you press hardware DPI or profile-cycle buttons on the mouse.
+  - Debounced Auto-Save (enabled by default, toggleable) writes verified edits straight to onboard flash; `Ctrl+Z` / `⌘+Z` (and the topbar Undo button) step back across up to 25 session flash writes.
+- **Flash Safety, Page-Load Backups & Granular Revert (`src/backups.js`)**:
   - Strict denylist blocks all hidden engineering & DFU features (`0x00C0–0x00C3`, `0x00D0`, `0x18xx`, `0x1Exx`).
   - Byte-exact read-modify-write preserves all unknown/firmware bytes verbatim.
   - CRC-16/CCITT-FALSE validation before every write, 3× retry on `ERR_BUSY` / timeout / damaged sector (`0x04 HARDWARE_ERROR`), read-back comparison, and automatic rollback to old sector contents on persistent failure.
-  - Automatic in-memory pre-write session backup before the first flash write (downloadable as `g502-hub`-compatible JSON).
+  - Captures a full, desktop-compatible `g502-hub` JSON backup in browser `localStorage` automatically on page load whenever mouse flash differs from the latest stored backup (deduplicated against the latest backup per mouse).
+  - Dedicated **Changes** tab shows granular field-level diffs against the latest backup (DPI stages, polling rate, angle snapping, button & G-Shift remaps, profile names, LEDs, profile cycle toggles) with 1-click per-item revert, multiselect **Revert Selected**, and **Revert All**.
+  - Dedicated **Backups** tab (also accessible offline from the Welcome screen) supports search, source filtering, URL-persisted pagination (`5 / 10 / 20 / 50`), inline rename, multiselect bulk delete, live diff preview before applying, and `.json` import/export 100% compatible with desktop `g502hub restore FILE`.
   - Safe initialization of factory ROM-only mice (writes user profiles first, directory `0x0000` last).
 
 ## WebHID vs Desktop `g502-hub`
@@ -88,15 +93,17 @@ Unplug and replug the mouse or receiver after reloading udev rules.
 |---|---|---|
 | Operating systems | **Linux, Windows & macOS** (Chromium WebHID) | Linux only (`/dev/hidraw`) |
 | Install footprint | Zero install (static files in browser) | Python + PySide6 desktop app |
-| Sensitivity, DPI stages (up to 44K), Polling, Angle Snapping | Yes | Yes |
-| 11-button Normal & G-Shift remapping (Mouse, Keys incl. F13–F24, Media, Specials) | Yes | Yes |
-| `0x8070` RGB Lighting + volatile RAM live preview | Yes | Yes |
-| Profile slots, factory ROM init/reset, `.g502profile` & JSON backups | Yes (100% compatible) | Yes |
+| Sensitivity, horizontal slider-sorted DPI stages (up to 44K), Polling, Angle Snapping, LOD | Yes | Yes |
+| 11-button Normal & G-Shift remapping on real mouse product photos | Yes | Yes |
+| `0x8070` RGB Lighting (HERO / LIGHTSPEED / Proteus Spectrum) | Yes | Yes |
+| Always-on hardware event sync (DPI / profile / battery) & debounced Auto-Save | Yes | Yes |
+| Page-load `localStorage` backups, **Changes** selective revert, `Ctrl+Z` Undo & offline backup manager | Yes (100% `g502-hub` JSON compatible) | Disk backups (`g502hub restore`) |
+| Profile slots, factory ROM init/reset, `.g502profile` sharing | Yes (100% compatible) | Yes |
 | Live HID++ traffic trace (`> TX` / `< RX`) | Yes (built-in) | Yes (`G502HUB_TRACE=1`) |
 | Background per-app auto-profile switching (KWin/X11) | No (browser sandbox) | Yes |
 | Host-mode software macros (`uinput`) & screen/audio LightSync | No (browser sandbox) | Yes |
 
-## Running Automated Tests
+## Running Automated Tests & Dev Mode Simulator
 
 Requires Node.js 20+ (no external packages needed):
 
@@ -104,11 +111,24 @@ Requires Node.js 20+ (no external packages needed):
 node --test tests/*.test.js
 ```
 
+### Dev Mode Multi-Mouse Simulator
+
+For testing button overlays, photo alignment, and reduced/extended model configurability without physical hardware, `src/config.js` exposes a global `DEV_MODE` flag (default `false` so production builds show zero simulator UI). Enable it either by:
+
+- Setting `export const DEV_MODE = true;` in `src/config.js` while developing locally, or
+- Running `setG502DevMode(true)` in the browser DevTools console.
+
+When enabled, a **DEV MODE** bar lets you connect simulated HID++ 2.0 instances of all 7 G502 models (plus a blank factory-ROM mouse) using isolated in-memory backup storage so your real browser backups are never modified.
+
 ## Credits & Acknowledgments
 
-A huge thank you to **Ahmed Saad** ([Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub)) for building the original **G502 Hub** and documenting the G502 HID++ 2.0 wire protocol, hardware quirks, button layouts, safety rules, and udev rules that this browser rewrite is ported from.
+A huge thank you to **Ahmed Saad** ([Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub)) for building the original **G502 Hub** and documenting the G502 HID++ 2.0 wire protocol, hardware quirks, button layouts, photo hotspot geometry, safety rules, and udev rules that this browser rewrite is ported from.
 
 As with the original `g502-hub`, this project also stands on the shoulders of the open-source Logitech reverse-engineering community: [libratbag](https://github.com/libratbag/libratbag), [Solaar](https://github.com/pwr-Solaar/Solaar), [cvuchener/hidpp](https://github.com/cvuchener/hidpp), [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), [OpenLogi](https://github.com/AprilNEA/OpenLogi), [omalogi](https://github.com/elberacasa/omalogi), and the Linux kernel's `hid-logitech-hidpp` driver.
+
+### Mouse Product Photos
+
+Just like desktop `g502-hub`, the top-down mouse photos displayed in the UI are Logitech's official product images loaded directly from `resource.logitechg.com` by your browser. No Logitech image files are stored or redistributed in this repository.
 
 ## License
 
