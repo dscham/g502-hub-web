@@ -1,8 +1,10 @@
 # G502 Hub Web
 
-A standalone, zero-build-dependency **WebHID browser configurator** for Logitech G502 gaming mice, inspired by [g502-hub](https://github.com/Ahmedxsaad/g502-hub) and modern web-based peripheral configurators (Wooting / Keychron / Pulsar style).
+A zero-build-dependency **WebHID browser rewrite / port** of [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) for Logitech G502 gaming mice.
 
-No bundler, no `npm install`, no background daemon, and no telemetry — just plain ES modules talking directly to your mouse's HID++ 2.0 interface from a Chromium-based browser.
+It re-implements `g502-hub`'s HID++ 2.0 protocol transport, onboard memory codecs, button maps, safety guarantees, backup/profile JSON formats, and Linux udev rules in plain browser ES modules — no bundler, no `npm install`, no background daemon, and no telemetry, talking directly to your mouse over WebHID in a Chromium-based browser.
+
+> **Looking for the full desktop experience?** Use the original [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) Linux app, which also supports background per-app/game profile switching, software macros/toggles (`uinput`), screen/audio LightSync, CS2/Dota 2 GSI, and the Proton `LogitechLed.dll` bridge.
 
 ## Quick Start
 
@@ -87,3 +89,15 @@ Requires Node.js 20+ (no external packages needed):
 ```bash
 node --test tests/*.test.js
 ```
+
+## Credits & Acknowledgments
+
+A huge thank you to **Ahmed Saad** ([Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub)) for building the original **G502 Hub** and documenting the G502 HID++ 2.0 wire protocol, hardware quirks, button layouts, safety rules, and udev rules that this browser rewrite is ported from.
+
+As with the original `g502-hub`, this project also stands on the shoulders of the open-source Logitech reverse-engineering community: [libratbag](https://github.com/libratbag/libratbag), [Solaar](https://github.com/pwr-Solaar/Solaar), [cvuchener/hidpp](https://github.com/cvuchener/hidpp), [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), [OpenLogi](https://github.com/AprilNEA/OpenLogi), [omalogi](https://github.com/elberacasa/omalogi), and the Linux kernel's `hid-logitech-hidpp` driver.
+
+## License
+
+Licensed under [GNU GPL v3 or later](LICENSE), matching the original [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub).
+
+An unofficial, independent project. Not affiliated with, endorsed, or supported by Logitech. Logitech, Logitech G, G HUB, LIGHTSYNC, HERO, and G502 are trademarks of Logitech Europe S.A.

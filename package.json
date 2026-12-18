@@ -1,7 +1,8 @@
 {
   "name": "g502-hub-web",
   "version": "1.0.0",
-  "description": "Zero-build-dependency WebHID browser configurator for Logitech G502 mice",
+  "description": "WebHID browser rewrite/port of Ahmedxsaad/g502-hub for Logitech G502 mice",
+  "license": "GPL-3.0-or-later",
   "type": "module",
   "private": true,
   "scripts": {
