@@ -2,11 +2,11 @@
 
 **Live app:** **https://g502-hub.dslan.at** *(open in Chromium, Chrome, Vivaldi, Edge, or Brave)*
 
-A zero-build-dependency **WebHID browser rewrite / port** of [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) for Logitech G502 gaming mice.
+A cross-platform, zero-build-dependency **WebHID browser rewrite / port** of [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) for Logitech G502 gaming mice.
 
-It re-implements `g502-hub`'s HID++ 2.0 protocol transport, onboard memory codecs, button maps, safety guarantees, backup/profile JSON formats, and Linux udev rules in plain browser ES modules — no bundler, no `npm install`, no background daemon, and no telemetry, talking directly to your mouse over WebHID in a Chromium-based browser.
+Unlike the original Linux-only desktop app, running over WebHID means it works across **Linux, Windows, and macOS** right in any Chromium-based browser — no installer, no Logitech G HUB, no background daemon, no bundler, and no telemetry. It re-implements `g502-hub`'s HID++ 2.0 protocol transport, onboard memory codecs, button maps, safety guarantees, backup/profile JSON formats, and Linux udev rules in plain browser ES modules.
 
-> **Looking for the full desktop experience?** Use the original [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) Linux app, which also supports background per-app/game profile switching, software macros/toggles (`uinput`), screen/audio LightSync, CS2/Dota 2 GSI, and the Proton `LogitechLed.dll` bridge.
+> **Looking for the full Linux desktop experience?** Use the original [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) app, which also supports background per-app/game profile switching, software macros/toggles (`uinput`), screen/audio LightSync, CS2/Dota 2 GSI, and the Proton `LogitechLed.dll` bridge.
 
 ## Quick Start
 
@@ -35,6 +35,11 @@ Then open **http://localhost:8765** in **Chromium, Chrome, Vivaldi, Edge, or Bra
 | **G502 HERO** | `046d:c08b` | — | — | HERO | Yes (2 zones) | — |
 | **G502 Proteus Spectrum** | `046d:c332` | — | — | HERO | Yes (2 zones) | — |
 | **G502 Proteus Core** | `046d:c07d` | — | — | HERO | `0x1300` (N/A) | — |
+
+## Platform Notes
+
+- **Windows & macOS**: Works out of the box with no driver or udev setup required—just open **https://g502-hub.dslan.at** in Chrome, Edge, Vivaldi, or Brave. Close Logitech G HUB while configuring so it doesn't hold the mouse in Host Mode or overwrite onboard changes. *(Note: hardware-tested on Linux; Windows/macOS WebHID framing including split short/long HID collections is implemented and unit-tested, feedback welcome.)*
+- **Linux**: Requires a one-time udev permission rule so the browser can open `/dev/hidraw*` without root (below).
 
 ## Linux Setup (udev Permission Rule)
 
@@ -81,6 +86,7 @@ Unplug and replug the mouse or receiver after reloading udev rules.
 
 | Feature | G502 Hub Web | Desktop `g502-hub` |
 |---|---|---|
+| Operating systems | **Linux, Windows & macOS** (Chromium WebHID) | Linux only (`/dev/hidraw`) |
 | Install footprint | Zero install (static files in browser) | Python + PySide6 desktop app |
 | Sensitivity, DPI stages (up to 44K), Polling, Angle Snapping | Yes | Yes |
 | 11-button Normal & G-Shift remapping (Mouse, Keys incl. F13–F24, Media, Specials) | Yes | Yes |
