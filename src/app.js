@@ -143,8 +143,6 @@ const state = {
   recordingKey: false,
   selectedZone: 0,
   syncLedZones: false,
-  liveDpiPreview: false,
-  liveLedPreview: true,
   isDraggingDpi: false,
 
   // Live HID++ traffic trace & always-on hardware event listener
@@ -540,21 +538,12 @@ function syncSensitivityLiveIndicators() {
     const idx = Number(handle.dataset.stage);
     handle.classList.toggle("is-live-stage", isLiveProfile && state.activeDpiIndex === idx);
   }
-  for (const row of $$(".dpi-stage-row", panel)) {
+  for (const row of $$("[data-stage-row]", panel)) {
     const idx = Number(row.dataset.stageRow);
     const active = isLiveProfile && state.activeDpiIndex === idx;
     row.classList.toggle("is-live-stage", active);
     const badge = $(`[data-live-badge="${idx}"]`, row);
     if (badge) badge.hidden = !active;
-  }
-
-  const liveX = $("#live-x-val", panel);
-  const liveY = $("#live-y-val", panel);
-  if (state.dpiInfo && liveX) {
-    liveX.textContent = `${state.dpiInfo.dpiX.toLocaleString()} DPI`;
-  }
-  if (state.dpiInfo && liveY) {
-    liveY.textContent = `${state.dpiInfo.dpiY.toLocaleString()} DPI`;
   }
 }
 
@@ -1571,8 +1560,7 @@ function logPercentToDpi(pct, min, max) {
 
 function renderSensitivityTab(panel) {
   const profile = currentProfile();
-  const { min, max, segments, feature, dpiX, dpiY, lod, hasLod } = state.dpiInfo;
-  const is2202 = feature === FEATURES.EXTENDED_ADJUSTABLE_DPI;
+  const { min, max, segments, lod, hasLod } = state.dpiInfo;
 
   const ticks = [100, 400, 800, 1600, 3200, 6400, 12800, 25600, 44000].filter((t) => t >= min && t <= max);
   if (!ticks.includes(min)) ticks.unshift(min);
@@ -1580,9 +1568,18 @@ function renderSensitivityTab(panel) {
 
   const isLiveProfile = state.editingSlot === state.activeSlot;
 
-  const handlesHtml = profile.dpi
-    .map((val, i) => {
-      if (!val || val === 0xffff) return "";
+  // Order stage cards left-to-right to match the slider (ascending DPI, disabled stages at the right end)
+  const orderedStages = profile.dpi
+    .map((val, i) => ({ val, i, enabled: val !== 0 && val !== 0xffff }))
+    .sort((a, b) => {
+      if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+      if (a.enabled && b.enabled && a.val !== b.val) return a.val - b.val;
+      return a.i - b.i;
+    });
+
+  const handlesHtml = orderedStages
+    .filter((s) => s.enabled)
+    .map(({ val, i }) => {
       const pct = dpiToLogPercent(val, min, max).toFixed(2);
       const isLiveStage = isLiveProfile && state.activeDpiIndex === i;
       const tags = [
@@ -1609,57 +1606,63 @@ function renderSensitivityTab(panel) {
     .join("");
 
   const enabledCount = profile.dpiLevels().length;
-  const stagesHtml = profile.dpi
-    .map((val, i) => {
-      const enabled = val !== 0 && val !== 0xffff;
+  const stagesHtml = orderedStages
+    .map(({ val, i, enabled }) => {
       const isDefault = profile.defaultDpiIndex === i;
       const isSniper = profile.shiftDpiIndex === i;
       const isLiveStage = isLiveProfile && state.activeDpiIndex === i;
       const stepHere = enabled ? stepForDpi(val, segments) : stepForDpi(800, segments);
       const canSwitchLiveStage = enabled && isLiveProfile && state.mode === MODE_ONBOARD;
       return `
-        <div class="dpi-stage-row ${enabled ? "" : "is-disabled"} ${isLiveStage ? "is-live-stage" : ""}" data-stage-row="${i}">
-          <button
-            type="button"
-            class="stage-dot ${canSwitchLiveStage ? "is-clickable" : ""}"
-            data-activate-stage="${i}"
-            style="background:${enabled ? STAGE_COLORS[i] : "#334155"}"
-            ${!enabled ? "disabled" : ""}
-            title="${
-              canSwitchLiveStage
-                ? `Click to switch mouse live to Stage ${i + 1} (${val} DPI)`
-                : enabled
-                ? `Activate Slot ${state.editingSlot} on the mouse to switch live DPI stages`
-                : `Stage ${i + 1} disabled`
-            }"
-          >${i + 1}</button>
-          <div class="dpi-stepper">
-            <button type="button" data-dpi-step="-1" data-stage="${i}" ${!enabled || state.usingRom ? "disabled" : ""} title="Decrease by ${stepHere} DPI">−</button>
-            <input type="number" data-dpi-input="${i}" value="${enabled ? val : ""}" placeholder="Off" min="${min}" max="${max}" ${!enabled || state.usingRom ? "disabled" : ""} />
-            <button type="button" data-dpi-step="1" data-stage="${i}" ${!enabled || state.usingRom ? "disabled" : ""} title="Increase by ${stepHere} DPI">+</button>
-          </div>
-          <div class="stage-badges">
-            <span class="live-stage-pill" data-live-badge="${i}" ${isLiveStage ? "" : "hidden"}>● Active</span>
-            <button type="button" class="chip-toggle ${isDefault ? "is-default" : ""}" data-set-default="${i}" ${!enabled || state.usingRom ? "disabled" : ""}>
-              ★ Default
-            </button>
-            <button type="button" class="chip-toggle ${isSniper ? "is-sniper" : ""}" data-set-sniper="${i}" ${!enabled || state.usingRom ? "disabled" : ""}>
-              ⌖ Sniper Shift
-            </button>
-            ${enabled ? `<span class="mono" style="font-size:11px;color:var(--text-3)">step ${stepHere}</span>` : ""}
-          </div>
-          <div class="btn-row">
-            ${
-              enabled
-                ? `<button type="button" class="btn btn-ghost btn-sm" data-live-dpi="${i}" title="Send ${val} DPI directly to sensor RAM">Live</button>`
-                : ""
-            }
-            <button type="button" class="btn btn-secondary btn-sm" data-toggle-stage="${i}" ${
-              state.usingRom || (enabled && enabledCount <= 1) ? "disabled" : ""
-            }>
-              ${enabled ? "Disable" : "Enable"}
+        <div class="dpi-stage-card ${enabled ? "" : "is-disabled"} ${isLiveStage ? "is-live-stage" : ""}" data-stage-row="${i}">
+          <div class="dpi-stage-card-head">
+            <div class="dpi-stage-id">
+              <button
+                type="button"
+                class="stage-dot ${canSwitchLiveStage ? "is-clickable" : ""}"
+                data-activate-stage="${i}"
+                style="background:${enabled ? STAGE_COLORS[i] : "#334155"}"
+                ${!enabled ? "disabled" : ""}
+                title="${
+                  canSwitchLiveStage
+                    ? `Click to switch mouse to Stage ${i + 1} (${val} DPI)`
+                    : enabled
+                    ? `Activate Slot ${state.editingSlot} on the mouse to switch DPI stages`
+                    : `Stage ${i + 1} disabled`
+                }"
+              >${i + 1}</button>
+              <span class="live-stage-pill" data-live-badge="${i}" ${isLiveStage ? "" : "hidden"}>● Active</span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-ghost dpi-stage-toggle"
+              data-toggle-stage="${i}"
+              ${state.usingRom || (enabled && enabledCount <= 1) ? "disabled" : ""}
+              title="${enabled ? `Disable Stage ${i + 1}` : `Enable Stage ${i + 1}`}"
+            >
+              ${enabled ? "×" : "+ Enable"}
             </button>
           </div>
+          ${
+            enabled
+              ? `
+                <div class="dpi-stepper">
+                  <button type="button" data-dpi-step="-1" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Decrease by ${stepHere} DPI">−</button>
+                  <input type="number" data-dpi-input="${i}" value="${val}" min="${min}" max="${max}" ${state.usingRom ? "disabled" : ""} />
+                  <button type="button" data-dpi-step="1" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Increase by ${stepHere} DPI">+</button>
+                </div>
+                <div class="dpi-stage-meta">step ${stepHere} DPI</div>
+                <div class="dpi-stage-chips">
+                  <button type="button" class="chip-toggle ${isDefault ? "is-default" : ""}" data-set-default="${i}" ${state.usingRom ? "disabled" : ""} title="Default DPI stage when profile loads">
+                    ★ Default
+                  </button>
+                  <button type="button" class="chip-toggle ${isSniper ? "is-sniper" : ""}" data-set-sniper="${i}" ${state.usingRom ? "disabled" : ""} title="DPI Shift (Sniper) target stage">
+                    ⌖ Sniper
+                  </button>
+                </div>
+              `
+              : `<div class="dpi-stage-off">Stage ${i + 1} off</div>`
+          }
         </div>
       `;
     })
@@ -1675,56 +1678,18 @@ function renderSensitivityTab(panel) {
       const disabled = state.usingRom || ms === null;
       return `
         <button type="button" class="seg-btn ${isSelected ? "is-active" : ""}" data-rate-hz="${hz}" ${disabled ? "disabled" : ""}
-          title="${ms === null ? "Sub-1ms rates are live-only (onboard profile byte 0 stores 1–8 ms)" : `${hz} Hz (${ms} ms)`}">
+          title="${ms === null ? "Sub-1ms rates are not storable in onboard profile byte 0 (1–8 ms)" : `${hz} Hz (${ms} ms)`}">
           ${hz >= 1000 ? `${hz / 1000} kHz` : `${hz} Hz`}
         </button>
       `;
     })
     .join("");
 
-  const extendedSensorHtml = is2202
-    ? `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h3>Extended Sensor Live Telemetry (<code>0x2202</code>)</h3>
-            <p class="card-sub">Decoded from multi-page split-BE16 sensor ranges (${min.toLocaleString()}–${max.toLocaleString()} DPI).</p>
-          </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-2202">Refresh Live Readout</button>
-        </div>
-        <div class="kv-grid" style="margin-bottom:14px">
-          <div class="kv-box">
-            <div class="k">Live X-Axis DPI</div>
-            <div class="v" id="live-x-val">${dpiX.toLocaleString()} DPI</div>
-          </div>
-          <div class="kv-box">
-            <div class="k">Live Y-Axis DPI</div>
-            <div class="v" id="live-y-val">${dpiY.toLocaleString()} DPI</div>
-          </div>
-          <div class="kv-box">
-            <div class="k">Lift-Off Distance (LOD)</div>
-            <div class="v">
-              ${
-                hasLod
-                  ? `<div class="segmented" style="margin-top:4px">
-                      ${[
-                        [1, "Low"],
-                        [2, "Med"],
-                        [3, "High"],
-                      ]
-                        .map(
-                          ([code, lbl]) =>
-                            `<button type="button" class="seg-btn btn-sm ${lod === code ? "is-active" : ""}" data-lod="${code}">${lbl}</button>`
-                        )
-                        .join("")}
-                    </div>`
-                  : "Not reported"
-              }
-            </div>
-          </div>
-        </div>
-        <details>
-          <summary style="cursor:pointer;color:var(--text-2);font-size:12.5px">
+  const piecewiseTableHtml =
+    segments.length > 1
+      ? `
+        <details style="margin-top:14px">
+          <summary style="cursor:pointer;color:var(--text-2);font-size:12px">
             View piecewise DPI step table (${segments.length} segments)
           </summary>
           <table class="data-table" style="margin-top:10px">
@@ -1739,6 +1704,28 @@ function renderSensitivityTab(panel) {
             </tbody>
           </table>
         </details>
+      `
+      : "";
+
+  const lodControlHtml = hasLod
+    ? `
+      <div class="switch-row" style="margin-top:10px">
+        <div>
+          <strong>Lift-Off Distance (LOD)</strong>
+          <div style="font-size:12px;color:var(--text-2)">Sensor tracking height reported by <code>0x2202</code></div>
+        </div>
+        <div class="segmented">
+          ${[
+            [1, "Low"],
+            [2, "Med"],
+            [3, "High"],
+          ]
+            .map(
+              ([code, lbl]) =>
+                `<button type="button" class="seg-btn btn-sm ${lod === code ? "is-active" : ""}" data-lod="${code}">${lbl}</button>`
+            )
+            .join("")}
+        </div>
       </div>
     `
     : "";
@@ -1750,20 +1737,8 @@ function renderSensitivityTab(panel) {
           <div>
             <h3>DPI Stages — ${esc(slotDisplayName(state.editingSlot))}</h3>
             <p class="card-sub">
-              Logarithmic track (${min.toLocaleString()} – ${max.toLocaleString()} DPI, piecewise snapping via <code>${esc(state.dpiInfo.featureName)}</code>). Drag handles or edit exact values below.
+              Logarithmic track (${min.toLocaleString()} – ${max.toLocaleString()} DPI, piecewise snapping via <code>${esc(state.dpiInfo.featureName)}</code>). Drag handles or edit stages below; click a stage badge on the active profile to switch to it.
             </p>
-          </div>
-          <div class="control-with-tip">
-            <label class="chip-toggle ${state.liveDpiPreview ? "is-default" : ""}" style="user-select:none">
-              <input type="checkbox" id="chk-live-dpi" ${state.liveDpiPreview ? "checked" : ""} style="accent-color:var(--accent)" />
-              Auto Live Preview
-            </label>
-            <button
-              type="button"
-              class="info-tip"
-              aria-label="About Auto Live Preview"
-              data-tip="When checked, dragging a DPI handle or editing a stage immediately sends that DPI to the mouse's live sensor RAM so you can test the speed before clicking Save to Mouse. Off by default so editing unused stages doesn't change your cursor speed."
-            >?</button>
           </div>
         </div>
 
@@ -1776,7 +1751,8 @@ function renderSensitivityTab(panel) {
           <div class="dpi-ticks">${ticksHtml}</div>
         </div>
 
-        <div class="dpi-stages-list">${stagesHtml}</div>
+        <div class="dpi-stages-grid">${stagesHtml}</div>
+        ${piecewiseTableHtml}
       </div>
 
       <div class="grid-2">
@@ -1809,38 +1785,20 @@ function renderSensitivityTab(panel) {
               <span class="switch-slider"></span>
             </label>
           </div>
+          ${lodControlHtml}
         </div>
       </div>
-
-      ${extendedSensorHtml}
     </div>
   `;
 
   // Bind Sensitivity events
-  $("#chk-live-dpi", panel).onchange = (e) => {
-    state.liveDpiPreview = e.target.checked;
-    renderSensitivityTab(panel);
-  };
-
-  const applyDpiChange = async (stageIdx, rawValue, { rerender = true } = {}) => {
+  const applyDpiChange = (stageIdx, rawValue, { rerender = true } = {}) => {
     if (state.usingRom) return;
     ensureSlotSeeded(state.editingSlot);
     const p = currentProfile();
     const snapped = snapDpi(rawValue, segments);
     p.dpi[stageIdx] = snapped;
     updateDirtyHeader({ edited: true, reason: `DPI Stage ${stageIdx + 1} → ${snapped} DPI on ${slotDisplayName(state.editingSlot)}` });
-    if (state.liveDpiPreview) {
-      state.dev
-        .setLiveDpi(snapped)
-        .then(() => {
-          if (state.dpiInfo) {
-            state.dpiInfo.dpiX = snapped;
-            state.dpiInfo.dpiY = snapped;
-          }
-          syncSensitivityLiveIndicators();
-        })
-        .catch(() => {});
-    }
     if (rerender) renderSensitivityTab(panel);
   };
 
@@ -1880,18 +1838,6 @@ function renderSensitivityTab(panel) {
         handle.removeEventListener("pointermove", onMove);
         handle.removeEventListener("pointerup", onUp);
         handle.removeEventListener("pointercancel", onUp);
-        if (state.liveDpiPreview) {
-          state.dev
-            .setLiveDpi(lastSnapped)
-            .then(() => {
-              if (state.dpiInfo) {
-                state.dpiInfo.dpiX = lastSnapped;
-                state.dpiInfo.dpiY = lastSnapped;
-              }
-              syncSensitivityLiveIndicators();
-            })
-            .catch(() => {});
-        }
         updateDirtyHeader({ edited: true, reason: `DPI Stage ${stageIdx + 1} → ${lastSnapped} DPI on ${slotDisplayName(state.editingSlot)}` });
         renderSensitivityTab(panel);
       };
@@ -1989,42 +1935,6 @@ function renderSensitivityTab(panel) {
     };
   }
 
-  for (const btn of $$("[data-live-dpi]", panel)) {
-    btn.onclick = async () => {
-      const idx = Number(btn.dataset.liveDpi);
-      const dpi = currentProfile().dpi[idx];
-      try {
-        // On 0x2202 in Onboard Mode, firmware rejects live 0x2202 fn=6 with 0x05;
-        // switching the active onboard DPI stage works natively when unmodified on the active slot.
-        if (is2202 && state.mode === MODE_ONBOARD && state.editingSlot === state.activeSlot && !isSlotDirty(state.editingSlot)) {
-          await state.dev.setCurrentDpiIndex(idx);
-          state.activeDpiIndex = idx;
-          if (state.dpiInfo) {
-            state.dpiInfo.dpiX = dpi;
-            state.dpiInfo.dpiY = dpi;
-          }
-          renderLiveDpiPill({ pulse: true });
-          syncSensitivityLiveIndicators();
-          toast(`Switched mouse to Stage ${idx + 1} (${dpi} DPI)`, "info", 2200);
-          return;
-        }
-        await state.dev.setLiveDpi(dpi);
-        if (state.dpiInfo) {
-          state.dpiInfo.dpiX = dpi;
-          state.dpiInfo.dpiY = dpi;
-        }
-        toast(`Live sensor preview set to ${dpi} DPI (RAM only)`, "info", 2400);
-        if (is2202) renderSensitivityTab(panel);
-      } catch (err) {
-        if (err?.code === 0x05 && is2202) {
-          toast("This 0x2202 firmware locks live RAM DPI writes in Onboard Mode — edits apply automatically when saved.", "info", 4800);
-        } else {
-          toast(`Live DPI preview failed: ${err.message}`, "error");
-        }
-      }
-    };
-  }
-
   for (const btn of $$("[data-rate-hz]", panel)) {
     btn.onclick = () => {
       const hz = Number(btn.dataset.rateHz);
@@ -2049,15 +1959,6 @@ function renderSensitivityTab(panel) {
     };
   }
 
-  const refresh2202 = $("#btn-refresh-2202", panel);
-  if (refresh2202) {
-    refresh2202.onclick = async () => {
-      state.dpiInfo = await state.dev.readDpiInfo();
-      renderSensitivityTab(panel);
-      toast(`Live sensor: X ${state.dpiInfo.dpiX} / Y ${state.dpiInfo.dpiY} DPI`, "info", 2200);
-    };
-  }
-
   for (const btn of $$("[data-lod]", panel)) {
     btn.onclick = async () => {
       const newLod = Number(btn.dataset.lod);
@@ -2065,7 +1966,7 @@ function renderSensitivityTab(panel) {
         await state.dev.setLiveDpi(state.dpiInfo.dpiX, { dpiY: state.dpiInfo.dpiY, lod: newLod });
         state.dpiInfo.lod = newLod;
         renderSensitivityTab(panel);
-        toast(`Live Lift-Off Distance set to ${btn.textContent}`, "success", 2200);
+        toast(`Lift-Off Distance set to ${btn.textContent}`, "success", 2200);
       } catch (err) {
         toast(`Failed to set LOD: ${err.message}`, "error");
       }
@@ -2594,18 +2495,6 @@ function renderLightingTab(panel) {
             <h3>RGB Lighting — ${esc(slotDisplayName(state.editingSlot))}</h3>
             <p class="card-sub">Feature <code>0x8070 ColorLedEffects</code> (${state.ledZones.length} zones)</p>
           </div>
-          <div class="control-with-tip">
-            <label class="chip-toggle ${state.liveLedPreview ? "is-default" : ""}" style="user-select:none">
-              <input type="checkbox" id="chk-live-led" ${state.liveLedPreview ? "checked" : ""} style="accent-color:var(--accent)" />
-              Live RAM Preview (persistence = 0)
-            </label>
-            <button
-              type="button"
-              class="info-tip"
-              aria-label="About Live RAM Preview"
-              data-tip="Applies color and effect edits immediately to volatile RAM (persistence = 0) so you can preview lighting live on the mouse without writing flash until you click Save to Mouse."
-            >?</button>
-          </div>
         </div>
 
         <div class="switch-row">
@@ -2714,7 +2603,7 @@ function renderLightingTab(panel) {
         raw: prevRaw,
       });
       p.leds[tz] = eff;
-      if (state.liveLedPreview) {
+      if (state.editingSlot === state.activeSlot) {
         state.dev.setLed(tz, eff, 0).catch(() => {});
       }
     }
@@ -2728,10 +2617,6 @@ function renderLightingTab(panel) {
     return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)];
   };
 
-  $("#chk-live-led", panel).onchange = (e) => {
-    state.liveLedPreview = e.target.checked;
-    renderLightingTab(panel);
-  };
   $("#chk-sync-zones", panel).onchange = (e) => {
     state.syncLedZones = e.target.checked;
     renderLightingTab(panel);
