@@ -1,5 +1,7 @@
 # G502 Hub Web
 
+**Live app:** **https://g502-hub.dslan.at** *(open in Chromium, Chrome, Vivaldi, Edge, or Brave)*
+
 A zero-build-dependency **WebHID browser rewrite / port** of [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) for Logitech G502 gaming mice.
 
 It re-implements `g502-hub`'s HID++ 2.0 protocol transport, onboard memory codecs, button maps, safety guarantees, backup/profile JSON formats, and Linux udev rules in plain browser ES modules — no bundler, no `npm install`, no background daemon, and no telemetry, talking directly to your mouse over WebHID in a Chromium-based browser.
@@ -7,6 +9,12 @@ It re-implements `g502-hub`'s HID++ 2.0 protocol transport, onboard memory codec
 > **Looking for the full desktop experience?** Use the original [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) Linux app, which also supports background per-app/game profile switching, software macros/toggles (`uinput`), screen/audio LightSync, CS2/Dota 2 GSI, and the Proton `LogitechLed.dll` bridge.
 
 ## Quick Start
+
+### Use the hosted version
+
+Open **https://g502-hub.dslan.at** directly in a Chromium-based browser (Chromium, Chrome, Vivaldi, Edge, or Brave) and click **Connect G502 via WebHID**. Everything runs locally in your browser—nothing is sent to any server.
+
+### Or run locally
 
 Serve the directory over `localhost` (a Secure Context required by WebHID):
 
