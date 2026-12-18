@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { FEATURES } from "../src/constants.js";
-import { G502Device, MODE_ONBOARD, ROM, SafetyBlockedError } from "../src/device.js";
+import { G502Device, MODE_ONBOARD, ROM, SafetyBlockedError, decodeDeviceEvent } from "../src/device.js";
 import { Binding, LedEffect, Profile, bytesEqual, crcOk } from "../src/onboard.js";
 import { createVirtualG502Hero, createVirtualG502X } from "./helpers/virtual-device.js";
 
@@ -280,6 +280,99 @@ test("Full dumpBackup and restoreBackup round-trip reverts flash changes byte-fo
   assert.deepEqual(written, [1, 0]); // profile sector 1 first, directory 0x0000 LAST!
   assert.equal(bytesEqual(await dev.readSector(1), orig1), true);
   assert.equal(bytesEqual(await dev.readSector(0), orig0), true);
+
+  await dev.close();
+});
+
+test("decodeDeviceEvent decodes 0x8100 profile/DPI, 0x1004/0x1001 battery, and 0x1D4B wireless events", () => {
+  // 0x8100 event 0: active profile changed
+  assert.deepEqual(decodeDeviceEvent(FEATURES.ONBOARD_PROFILES, 0, [0x00, 0x02]), {
+    type: "profileChanged",
+    featureId: FEATURES.ONBOARD_PROFILES,
+    eventId: 0,
+    sector: 0x0002,
+    isRom: false,
+  });
+  assert.deepEqual(decodeDeviceEvent(FEATURES.ONBOARD_PROFILES, 0, [0x01, 0x01]), {
+    type: "profileChanged",
+    featureId: FEATURES.ONBOARD_PROFILES,
+    eventId: 0,
+    sector: 0x0101,
+    isRom: true,
+  });
+  // Transient 0x0000 sector ignored
+  assert.equal(decodeDeviceEvent(FEATURES.ONBOARD_PROFILES, 0, [0x00, 0x00]), null);
+
+  // 0x8100 event 1: active DPI stage changed
+  assert.deepEqual(decodeDeviceEvent(FEATURES.ONBOARD_PROFILES, 1, [3]), {
+    type: "dpiIndexChanged",
+    featureId: FEATURES.ONBOARD_PROFILES,
+    eventId: 1,
+    dpiIndex: 3,
+  });
+  assert.equal(decodeDeviceEvent(FEATURES.ONBOARD_PROFILES, 1, [5]), null);
+
+  // 0x1004 event 0: unified battery broadcast
+  const batEv = decodeDeviceEvent(FEATURES.UNIFIED_BATTERY, 0, [84, 0x04, 1, 1]);
+  assert.equal(batEv.type, "batteryChanged");
+  assert.equal(batEv.battery.percent, 84);
+  assert.equal(batEv.battery.charging, true);
+  assert.equal(batEv.battery.status, "Charging");
+  assert.equal(batEv.battery.externalPower, true);
+
+  // 0x1001 event 0: legacy battery voltage broadcast
+  const voltEv = decodeDeviceEvent(FEATURES.BATTERY_VOLTAGE, 0, [0x10, 0x5a, 0x80]); // 4186 mV, charging
+  assert.equal(voltEv.type, "batteryChanged");
+  assert.equal(voltEv.battery.percent, 100);
+  assert.equal(voltEv.battery.charging, true);
+
+  // 0x1D4B event 0: wireless reconnect / wake status
+  assert.deepEqual(decodeDeviceEvent(FEATURES.WIRELESS_DEVICE_STATUS, 0, [0x00, 0x01, 0x01]), {
+    type: "wirelessStatus",
+    featureId: FEATURES.WIRELESS_DEVICE_STATUS,
+    eventId: 0,
+    status: 0x00,
+    reconnected: true,
+  });
+  assert.equal(decodeDeviceEvent(FEATURES.WIRELESS_DEVICE_STATUS, 0, [0x02]).reconnected, false);
+  assert.equal(decodeDeviceEvent(null, 0, [0x00]), null);
+});
+
+test("G502Device.onDeviceEvent delivers live unsolicited HID++ 2.0 events and unsubscribes cleanly", async () => {
+  const virtual = createVirtualG502X();
+  const dev = await G502Device.connect(virtual);
+  // Populate feature index table (as loadDeviceState does on connect)
+  await dev.features();
+
+  const received = [];
+  const unsub = dev.onDeviceEvent((ev) => received.push(ev));
+
+  virtual.emitEvent(FEATURES.ONBOARD_PROFILES, 0, [0x00, 0x02]); // Profile switch -> Slot 2
+  virtual.emitEvent(FEATURES.ONBOARD_PROFILES, 1, [0x03]); // DPI switch -> Stage 4 (index 3)
+  virtual.emitEvent(FEATURES.UNIFIED_BATTERY, 0, [91, 0x08, 1, 1]); // Battery 91% charging
+  virtual.emitEvent(FEATURES.WIRELESS_DEVICE_STATUS, 0, [0x00, 0x01, 0x01]); // Wake / reconnect
+
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(received.length, 4);
+  assert.equal(received[0].type, "profileChanged");
+  assert.equal(received[0].sector, 0x0002);
+  assert.equal(received[1].type, "dpiIndexChanged");
+  assert.equal(received[1].dpiIndex, 3);
+  assert.equal(received[2].type, "batteryChanged");
+  assert.equal(received[2].battery.percent, 91);
+  assert.equal(received[2].battery.charging, true);
+  assert.equal(received[3].type, "wirelessStatus");
+  assert.equal(received[3].reconnected, true);
+
+  // Normal HID++ request/reply still works alongside event stream
+  assert.equal(await dev.getCurrentProfile(), 1);
+
+  // Unsubscribing stops further delivery
+  unsub();
+  virtual.emitEvent(FEATURES.ONBOARD_PROFILES, 1, [0x01]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(received.length, 4);
 
   await dev.close();
 });

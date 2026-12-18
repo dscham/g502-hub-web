@@ -321,6 +321,22 @@ export class VirtualHidppDevice {
     this._dispatchInput(LONG, payload);
   }
 
+  /**
+   * Emit an unsolicited HID++ 2.0 device notification (swId === 0) for a feature ID.
+   */
+  emitEvent(featureId, eventId, params = [], reportId = LONG) {
+    const featIdx = this.featureList.findIndex((f) => f.id === featureId) + 1;
+    if (featIdx <= 0) {
+      throw new Error(`Virtual device does not expose feature 0x${featureId.toString(16)}`);
+    }
+    const payload = new Uint8Array(PAYLOAD_SIZES[reportId]);
+    payload[0] = this.deviceIndex & 0xff;
+    payload[1] = featIdx & 0xff;
+    payload[2] = (eventId & 0x0f) << 4; // swId = 0 => event
+    payload.set(params.slice(0, payload.length - 3), 3);
+    this._dispatchInput(reportId, payload);
+  }
+
   _error(deviceIdx, featIdx, funcSw, code, receiver = false) {
     const reportId = receiver ? SHORT : LONG;
     const payload = new Uint8Array(PAYLOAD_SIZES[reportId]);

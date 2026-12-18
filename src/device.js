@@ -142,6 +142,106 @@ function voltageMvToPercent(mv) {
   return Math.max(0, Math.min(100, Math.round(((mv - 3500) / (4186 - 3500)) * 100)));
 }
 
+const UNIFIED_BATTERY_STATUS_NAMES = Object.freeze({
+  0: "Discharging",
+  1: "Charging",
+  2: "Charging slowly",
+  3: "Full",
+  4: "Error",
+});
+
+export function parseUnifiedBatteryReply(r) {
+  const chargingCode = r[2] ?? 0;
+  return {
+    feature: FEATURES.UNIFIED_BATTERY,
+    percent: r[0] ?? 0,
+    levelMask: r[1] ?? 0,
+    charging: chargingCode === 1 || chargingCode === 2,
+    full: chargingCode === 3,
+    status: UNIFIED_BATTERY_STATUS_NAMES[chargingCode] ?? `Status ${chargingCode}`,
+    externalPower: Boolean(r[3]),
+  };
+}
+
+export function parseBatteryVoltageReply(r) {
+  const voltageMv = ((r[0] ?? 0) << 8) | (r[1] ?? 0);
+  const flags = r[2] ?? 0;
+  const charging = Boolean(flags & 0x80);
+  return {
+    feature: FEATURES.BATTERY_VOLTAGE,
+    percent: voltageMvToPercent(voltageMv),
+    voltageMv,
+    charging,
+    full: Boolean(flags & 0x40),
+    status: charging ? "Charging" : "Discharging",
+    externalPower: charging,
+  };
+}
+
+/**
+ * Decode an unsolicited HID++ 2.0 device notification (swId === 0) into a typed event object.
+ * Returns null for unrecognized or ignorable notifications.
+ */
+export function decodeDeviceEvent(featureId, eventId, params) {
+  if (featureId === null || featureId === undefined) return null;
+
+  if (featureId === FEATURES.ONBOARD_PROFILES) {
+    if (eventId === 0) {
+      const sector = ((params[0] ?? 0) << 8) | (params[1] ?? 0);
+      if (!sector) return null;
+      return {
+        type: "profileChanged",
+        featureId,
+        eventId,
+        sector,
+        isRom: sector >= ROM,
+      };
+    }
+    if (eventId === 1) {
+      const dpiIndex = params[0] ?? 0;
+      if (dpiIndex > 4) return null;
+      return {
+        type: "dpiIndexChanged",
+        featureId,
+        eventId,
+        dpiIndex,
+      };
+    }
+    return null;
+  }
+
+  if (featureId === FEATURES.UNIFIED_BATTERY && eventId === 0) {
+    return {
+      type: "batteryChanged",
+      featureId,
+      eventId,
+      battery: parseUnifiedBatteryReply(params),
+    };
+  }
+
+  if (featureId === FEATURES.BATTERY_VOLTAGE && eventId === 0) {
+    return {
+      type: "batteryChanged",
+      featureId,
+      eventId,
+      battery: parseBatteryVoltageReply(params),
+    };
+  }
+
+  if (featureId === FEATURES.WIRELESS_DEVICE_STATUS && eventId === 0) {
+    const status = params[0] ?? 0;
+    return {
+      type: "wirelessStatus",
+      featureId,
+      eventId,
+      status,
+      reconnected: status === 0x00,
+    };
+  }
+
+  return null;
+}
+
 export class G502Device {
   constructor(transport, { index = null, protocol = null, reportedName = null } = {}) {
     this.transport = transport;
@@ -251,6 +351,30 @@ export class G502Device {
     return (await this.transport.featureIndex(featureId)) !== null;
   }
 
+  featureIdForIndex(featureIndex) {
+    if (this._featureTable) {
+      const found = this._featureTable.find((f) => f.index === featureIndex);
+      if (found) return found.id;
+    }
+    for (const [id, idx] of this.transport._features.entries()) {
+      if (idx === featureIndex) return id;
+    }
+    return null;
+  }
+
+  /**
+   * Subscribe to unsolicited HID++ 2.0 notifications (swId === 0) decoded into typed events:
+   * profileChanged, dpiIndexChanged, batteryChanged, wirelessStatus.
+   */
+  onDeviceEvent(listener) {
+    return this.transport.onEvent((ev) => {
+      const featureId = this.featureIdForIndex(ev.featureIndex);
+      const decoded = decodeDeviceEvent(featureId, ev.eventId, ev.params);
+      if (!decoded) return;
+      listener({ ...decoded, raw: ev });
+    });
+  }
+
   // ---------------------------------------------------------------- Identity & Diagnostics
 
   async features(forceRefresh = false) {
@@ -275,6 +399,9 @@ export class G502Device {
       const flagsByte = r[2];
       const version = r[3];
       const flags = FEATURE_TYPE_FLAGS.filter(([bit]) => flagsByte & bit).map(([, name]) => name);
+      if (!isBlockedFeature(id) && !this.transport._features.has(id)) {
+        this.transport._features.set(id, i);
+      }
       out.push({
         index: i,
         id,
@@ -909,39 +1036,12 @@ export class G502Device {
   async battery() {
     if (await this.hasFeature(FEATURES.UNIFIED_BATTERY)) {
       const r = await this.call(FEATURES.UNIFIED_BATTERY, 1);
-      const chargingCode = r[2];
-      const statusNames = {
-        0: "Discharging",
-        1: "Charging",
-        2: "Charging slowly",
-        3: "Full",
-        4: "Error",
-      };
-      return {
-        feature: FEATURES.UNIFIED_BATTERY,
-        percent: r[0],
-        levelMask: r[1],
-        charging: chargingCode === 1 || chargingCode === 2,
-        full: chargingCode === 3,
-        status: statusNames[chargingCode] ?? `Status ${chargingCode}`,
-        externalPower: Boolean(r[3]),
-      };
+      return parseUnifiedBatteryReply(r);
     }
     if (await this.hasFeature(FEATURES.BATTERY_VOLTAGE)) {
       try {
         const r = await this.call(FEATURES.BATTERY_VOLTAGE, 0);
-        const voltageMv = (r[0] << 8) | r[1];
-        const flags = r[2];
-        const charging = Boolean(flags & 0x80);
-        return {
-          feature: FEATURES.BATTERY_VOLTAGE,
-          percent: voltageMvToPercent(voltageMv),
-          voltageMv,
-          charging,
-          full: Boolean(flags & 0x40),
-          status: charging ? "Charging" : "Discharging",
-          externalPower: charging,
-        };
+        return parseBatteryVoltageReply(r);
       } catch {
         return null;
       }

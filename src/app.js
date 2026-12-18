@@ -76,6 +76,7 @@ const state = {
   directory: null,
   originalDirectoryBytes: null,
   activeSlot: 1,
+  activeDpiIndex: null,
   editingSlot: 1,
   profiles: new Map(),           // slot (1..N) -> Profile
   originalProfileBytes: new Map(), // slot (1..N) -> Uint8Array
@@ -96,11 +97,14 @@ const state = {
   syncLedZones: false,
   liveDpiPreview: false,
   liveLedPreview: true,
+  isDraggingDpi: false,
 
-  // Live HID++ traffic trace
+  // Live HID++ traffic trace & always-on hardware event listener
   traceEnabled: true,
   traceLog: [],
   _unsubTrace: null,
+  _unsubDeviceEvents: null,
+  _liveSyncSeq: 0,
 };
 
 // ---------------------------------------------------------------- DOM Helpers
@@ -236,12 +240,238 @@ function attachTraceListener(dev) {
   });
 }
 
+function resolveSlotForSector(sector) {
+  if (!state.info || !sector) return null;
+  if (state.usingRom || sector >= ROM) {
+    const romIdx = sector >= ROM ? sector - ROM : sector;
+    if (romIdx >= 1 && romIdx <= state.info.profileCount) return romIdx;
+    return null;
+  }
+  if (state.directory) {
+    const foundIdx = state.directory.entries.findIndex((e) => e.sector === sector);
+    if (foundIdx >= 0) return foundIdx + 1;
+  }
+  if (sector >= 1 && sector <= state.info.profileCount) return sector;
+  return null;
+}
+
+function activeMouseDpiValue() {
+  const activeProfile = state.profiles.get(state.activeSlot);
+  if (activeProfile && Number.isInteger(state.activeDpiIndex) && state.activeDpiIndex >= 0 && state.activeDpiIndex <= 4) {
+    const stageVal = activeProfile.dpi[state.activeDpiIndex];
+    if (stageVal && stageVal !== 0xffff) return stageVal;
+  }
+  return state.dpiInfo?.dpiX ?? null;
+}
+
+function pulseElement(el) {
+  if (!el) return;
+  el.classList.remove("is-hw-pulse");
+  void el.offsetWidth;
+  el.classList.add("is-hw-pulse");
+}
+
+function renderLiveDpiPill({ pulse = false } = {}) {
+  const dpiPill = $("#dpi-pill");
+  if (!dpiPill) return;
+  if (!state.connected) {
+    dpiPill.hidden = true;
+    return;
+  }
+  const dpiVal = activeMouseDpiValue();
+  const stageNum =
+    Number.isInteger(state.activeDpiIndex) && state.activeDpiIndex >= 0 && state.activeDpiIndex <= 4
+      ? state.activeDpiIndex + 1
+      : null;
+  if (!dpiVal && stageNum === null) {
+    dpiPill.hidden = true;
+    return;
+  }
+  dpiPill.hidden = false;
+  const dpiText = dpiVal ? `${dpiVal.toLocaleString()} DPI` : "DPI";
+  const stageText = stageNum !== null ? ` · S${stageNum}` : "";
+  dpiPill.innerHTML = `<span class="live-dot" aria-hidden="true"></span>${esc(dpiText)}${esc(stageText)}`;
+  dpiPill.title = `Live on mouse — ${slotDisplayName(state.activeSlot)}${stageNum !== null ? `, Stage ${stageNum}` : ""}${
+    dpiVal ? ` (${dpiVal.toLocaleString()} DPI)` : ""
+  }`;
+  if (pulse) pulseElement(dpiPill);
+}
+
+function syncSensitivityLiveIndicators() {
+  if (state.activeTab !== "sensitivity") return;
+  const panel = $("#tab-panel");
+  if (!panel) return;
+  const isLiveProfile = state.editingSlot === state.activeSlot;
+
+  for (const handle of $$(".dpi-handle", panel)) {
+    const idx = Number(handle.dataset.stage);
+    handle.classList.toggle("is-live-stage", isLiveProfile && state.activeDpiIndex === idx);
+  }
+  for (const row of $$(".dpi-stage-row", panel)) {
+    const idx = Number(row.dataset.stageRow);
+    const active = isLiveProfile && state.activeDpiIndex === idx;
+    row.classList.toggle("is-live-stage", active);
+    const badge = $(`[data-live-badge="${idx}"]`, row);
+    if (badge) badge.hidden = !active;
+  }
+
+  const liveX = $("#live-x-val", panel);
+  const liveY = $("#live-y-val", panel);
+  if (state.dpiInfo && liveX) {
+    liveX.textContent = `${state.dpiInfo.dpiX.toLocaleString()} DPI`;
+  }
+  if (state.dpiInfo && liveY) {
+    liveY.textContent = `${state.dpiInfo.dpiY.toLocaleString()} DPI`;
+  }
+}
+
+function isEditingTextInput() {
+  const el = document.activeElement;
+  if (!el || !$("#tab-panel")?.contains(el)) return false;
+  return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
+}
+
+async function syncLiveDeviceStatus({ followProfile = true } = {}) {
+  if (!state.dev || !state.connected || state.busy) return;
+  const seq = ++state._liveSyncSeq;
+  try {
+    const [sector, dpiIdx, bat] = await Promise.all([
+      state.dev.getCurrentProfile().catch(() => null),
+      state.dev.getCurrentDpiIndex().catch(() => null),
+      state.dev.battery().catch(() => null),
+    ]);
+    if (seq !== state._liveSyncSeq || !state.connected) return;
+
+    let profileChanged = false;
+    if (sector) {
+      const slot = resolveSlotForSector(sector);
+      if (slot && slot !== state.activeSlot) {
+        state.activeSlot = slot;
+        profileChanged = true;
+        if (followProfile && !isSlotDirty(state.editingSlot) && !state.recordingKey && !state.isDraggingDpi && !isEditingTextInput()) {
+          state.editingSlot = slot;
+        }
+      }
+    }
+    if (Number.isInteger(dpiIdx) && dpiIdx >= 0 && dpiIdx <= 4) {
+      state.activeDpiIndex = dpiIdx;
+      const liveVal = activeMouseDpiValue();
+      if (liveVal && state.dpiInfo) {
+        state.dpiInfo.dpiX = liveVal;
+        state.dpiInfo.dpiY = liveVal;
+      }
+    }
+    if (bat) {
+      state.battery = bat;
+    }
+
+    renderHeader();
+    if (profileChanged && !state.isDraggingDpi && !isEditingTextInput()) {
+      renderActiveTab();
+    } else {
+      syncSensitivityLiveIndicators();
+    }
+  } catch {
+    // ignore transient wake-up sync errors
+  }
+}
+
+function handleDeviceEvent(ev) {
+  if (!state.connected || !state.dev) return;
+
+  if (ev.type === "profileChanged") {
+    const newSlot = resolveSlotForSector(ev.sector);
+    if (!newSlot) return;
+    const prevEditing = state.editingSlot;
+    state.activeSlot = newSlot;
+
+    const canFollow = !isSlotDirty(state.editingSlot) && !state.busy && !state.recordingKey && !state.isDraggingDpi && !isEditingTextInput();
+    if (canFollow) {
+      state.editingSlot = newSlot;
+    }
+
+    // Optimistically reflect the new profile's default stage until the hardware index read completes
+    const nextProfile = state.profiles.get(newSlot);
+    if (nextProfile && Number.isInteger(nextProfile.defaultDpiIndex)) {
+      state.activeDpiIndex = nextProfile.defaultDpiIndex;
+      const val = activeMouseDpiValue();
+      if (val && state.dpiInfo) {
+        state.dpiInfo.dpiX = val;
+        state.dpiInfo.dpiY = val;
+      }
+    }
+
+    renderHeader();
+    pulseElement($(".quick-profile-select"));
+    pulseElement($("#dpi-pill"));
+
+    if ((state.editingSlot !== prevEditing || state.activeTab === "profiles") && !state.isDraggingDpi && !isEditingTextInput()) {
+      renderActiveTab();
+    } else {
+      syncSensitivityLiveIndicators();
+    }
+
+    // Confirm exact active DPI stage from the mouse after profile switch
+    if (!state.busy) {
+      const seq = ++state._liveSyncSeq;
+      state.dev
+        .getCurrentDpiIndex()
+        .then((idx) => {
+          if (seq !== state._liveSyncSeq || !state.connected) return;
+          if (Number.isInteger(idx) && idx >= 0 && idx <= 4) {
+            state.activeDpiIndex = idx;
+            const val = activeMouseDpiValue();
+            if (val && state.dpiInfo) {
+              state.dpiInfo.dpiX = val;
+              state.dpiInfo.dpiY = val;
+            }
+            renderLiveDpiPill();
+            syncSensitivityLiveIndicators();
+          }
+        })
+        .catch(() => {});
+    }
+    return;
+  }
+
+  if (ev.type === "dpiIndexChanged") {
+    state.activeDpiIndex = ev.dpiIndex;
+    const val = activeMouseDpiValue();
+    if (val && state.dpiInfo) {
+      state.dpiInfo.dpiX = val;
+      state.dpiInfo.dpiY = val;
+    }
+    renderLiveDpiPill({ pulse: true });
+    syncSensitivityLiveIndicators();
+    return;
+  }
+
+  if (ev.type === "batteryChanged") {
+    state.battery = ev.battery;
+    renderHeader();
+    pulseElement($("#battery-pill"));
+    return;
+  }
+
+  if (ev.type === "wirelessStatus" && ev.reconnected) {
+    syncLiveDeviceStatus();
+  }
+}
+
+function attachDeviceEventListener(dev) {
+  if (state._unsubDeviceEvents) state._unsubDeviceEvents();
+  state._unsubDeviceEvents = dev.onDeviceEvent(handleDeviceEvent);
+}
+
 async function loadDeviceState(dev) {
   state.dev = dev;
   state.connected = true;
   state.sessionBackup = null;
   state.traceLog = [];
+  state.activeDpiIndex = null;
+  state.isDraggingDpi = false;
   attachTraceListener(dev);
+  attachDeviceEventListener(dev);
 
   const [name, firmware, features, info, mode, dpiInfo, rateInfo, ledZones, battery] = await Promise.all([
     dev.name(),
@@ -283,12 +513,21 @@ async function loadDeviceState(dev) {
   state.directory = dir ? dir.clone() : null;
   state.originalDirectoryBytes = userDir ? userDir.encode(info.sectorSize) : null;
 
-  // Read active profile sector
+  // Read active profile sector & active DPI stage index
   let currentSector = 1;
   try {
     currentSector = await dev.getCurrentProfile();
   } catch {
     currentSector = dir?.entries[0]?.sector ?? 1;
+  }
+  let currentDpiIdx = null;
+  try {
+    const idx = await dev.getCurrentDpiIndex();
+    if (Number.isInteger(idx) && idx >= 0 && idx <= 4) {
+      currentDpiIdx = idx;
+    }
+  } catch {
+    // ignore if firmware doesn't support getCurrentDpiIndex
   }
 
   state.profiles = new Map();
@@ -326,6 +565,7 @@ async function loadDeviceState(dev) {
   }
 
   state.editingSlot = state.activeSlot;
+  state.activeDpiIndex = currentDpiIdx ?? state.profiles.get(state.activeSlot)?.defaultDpiIndex ?? 0;
   if (state.ledZones.length === 0 && state.activeTab === "lighting") {
     state.activeTab = "sensitivity";
   }
@@ -387,6 +627,10 @@ async function disconnectDevice(silent = false) {
     state._unsubTrace();
     state._unsubTrace = null;
   }
+  if (state._unsubDeviceEvents) {
+    state._unsubDeviceEvents();
+    state._unsubDeviceEvents = null;
+  }
   if (state.dev) {
     try {
       await state.dev.close();
@@ -396,6 +640,8 @@ async function disconnectDevice(silent = false) {
   }
   state.dev = null;
   state.connected = false;
+  state.activeDpiIndex = null;
+  state.isDraggingDpi = false;
   state.sessionBackup = null;
   state.profiles.clear();
   state.originalProfileBytes.clear();
@@ -469,6 +715,14 @@ async function saveChangesToMouse() {
     // If the currently active onboard profile was modified, reload it so changes take effect immediately
     if (slotsToWrite.includes(state.activeSlot) && state.mode === MODE_ONBOARD) {
       await state.dev.reloadCurrentProfile();
+      try {
+        const idx = await state.dev.getCurrentDpiIndex();
+        if (Number.isInteger(idx) && idx >= 0 && idx <= 4) {
+          state.activeDpiIndex = idx;
+        }
+      } catch {
+        // ignore
+      }
     }
 
     const totalSectors = slotsToWrite.length + (dirChanged ? 1 : 0);
@@ -548,6 +802,7 @@ function renderHeader() {
     profileBar.hidden = true;
     btnDisconnect.hidden = true;
     $("#dirty-controls").hidden = true;
+    renderLiveDpiPill();
     return;
   }
 
@@ -568,6 +823,8 @@ function renderHeader() {
     if (s === state.editingSlot) opt.selected = true;
     sel.appendChild(opt);
   }
+
+  renderLiveDpiPill();
 
   if (state.battery) {
     batPill.hidden = false;
@@ -692,10 +949,13 @@ function renderSensitivityTab(panel) {
   if (!ticks.includes(min)) ticks.unshift(min);
   if (!ticks.includes(max)) ticks.push(max);
 
+  const isLiveProfile = state.editingSlot === state.activeSlot;
+
   const handlesHtml = profile.dpi
     .map((val, i) => {
       if (!val || val === 0xffff) return "";
       const pct = dpiToLogPercent(val, min, max).toFixed(2);
+      const isLiveStage = isLiveProfile && state.activeDpiIndex === i;
       const tags = [
         i === profile.defaultDpiIndex ? "★" : "",
         i === profile.shiftDpiIndex ? "⌖" : "",
@@ -703,7 +963,7 @@ function renderSensitivityTab(panel) {
         .filter(Boolean)
         .join("");
       return `
-        <div class="dpi-handle" data-stage="${i}" style="left:${pct}%;--handle-color:${STAGE_COLORS[i]};" title="Stage ${i + 1}: ${val} DPI">
+        <div class="dpi-handle ${isLiveStage ? "is-live-stage" : ""}" data-stage="${i}" style="left:${pct}%;--handle-color:${STAGE_COLORS[i]};" title="Stage ${i + 1}: ${val} DPI${isLiveStage ? " (Active on mouse)" : ""}">
           ${i + 1}
           <span class="dpi-handle-tip">${val}${tags ? " " + tags : ""}</span>
         </div>
@@ -725,9 +985,10 @@ function renderSensitivityTab(panel) {
       const enabled = val !== 0 && val !== 0xffff;
       const isDefault = profile.defaultDpiIndex === i;
       const isSniper = profile.shiftDpiIndex === i;
+      const isLiveStage = isLiveProfile && state.activeDpiIndex === i;
       const stepHere = enabled ? stepForDpi(val, segments) : stepForDpi(800, segments);
       return `
-        <div class="dpi-stage-row ${enabled ? "" : "is-disabled"}" data-stage-row="${i}">
+        <div class="dpi-stage-row ${enabled ? "" : "is-disabled"} ${isLiveStage ? "is-live-stage" : ""}" data-stage-row="${i}">
           <span class="stage-dot" style="background:${enabled ? STAGE_COLORS[i] : "#334155"}">${i + 1}</span>
           <div class="dpi-stepper">
             <button type="button" data-dpi-step="-1" data-stage="${i}" ${!enabled || state.usingRom ? "disabled" : ""} title="Decrease by ${stepHere} DPI">−</button>
@@ -735,6 +996,7 @@ function renderSensitivityTab(panel) {
             <button type="button" data-dpi-step="1" data-stage="${i}" ${!enabled || state.usingRom ? "disabled" : ""} title="Increase by ${stepHere} DPI">+</button>
           </div>
           <div class="stage-badges">
+            <span class="live-stage-pill" data-live-badge="${i}" ${isLiveStage ? "" : "hidden"}>● Active</span>
             <button type="button" class="chip-toggle ${isDefault ? "is-default" : ""}" data-set-default="${i}" ${!enabled || state.usingRom ? "disabled" : ""}>
               ★ Default
             </button>
@@ -848,10 +1110,18 @@ function renderSensitivityTab(panel) {
               Logarithmic track (${min.toLocaleString()} – ${max.toLocaleString()} DPI, piecewise snapping via <code>${esc(state.dpiInfo.featureName)}</code>). Drag handles or edit exact values below.
             </p>
           </div>
-          <label class="chip-toggle ${state.liveDpiPreview ? "is-default" : ""}" style="user-select:none">
-            <input type="checkbox" id="chk-live-dpi" ${state.liveDpiPreview ? "checked" : ""} style="accent-color:var(--accent)" />
-            Auto Live Preview
-          </label>
+          <div class="control-with-tip">
+            <label class="chip-toggle ${state.liveDpiPreview ? "is-default" : ""}" style="user-select:none">
+              <input type="checkbox" id="chk-live-dpi" ${state.liveDpiPreview ? "checked" : ""} style="accent-color:var(--accent)" />
+              Auto Live Preview
+            </label>
+            <button
+              type="button"
+              class="info-tip"
+              aria-label="About Auto Live Preview"
+              data-tip="When checked, dragging a DPI handle or editing a stage immediately sends that DPI to the mouse's live sensor RAM so you can test the speed before clicking Save to Mouse. Off by default so editing unused stages doesn't change your cursor speed."
+            >?</button>
+          </div>
         </div>
 
         <div class="dpi-track-wrap">
@@ -917,7 +1187,16 @@ function renderSensitivityTab(panel) {
     p.dpi[stageIdx] = snapped;
     updateDirtyHeader();
     if (state.liveDpiPreview) {
-      state.dev.setLiveDpi(snapped).catch(() => {});
+      state.dev
+        .setLiveDpi(snapped)
+        .then(() => {
+          if (state.dpiInfo) {
+            state.dpiInfo.dpiX = snapped;
+            state.dpiInfo.dpiY = snapped;
+          }
+          syncSensitivityLiveIndicators();
+        })
+        .catch(() => {});
     }
     if (rerender) renderSensitivityTab(panel);
   };
@@ -931,6 +1210,7 @@ function renderSensitivityTab(panel) {
       const stageIdx = Number(handle.dataset.stage);
       handle.setPointerCapture(e.pointerId);
       handle.classList.add("is-dragging");
+      state.isDraggingDpi = true;
       const tip = $(".dpi-handle-tip", handle);
       const input = $(`[data-dpi-input="${stageIdx}"]`, panel);
 
@@ -952,12 +1232,22 @@ function renderSensitivityTab(panel) {
         }
       };
       const onUp = () => {
+        state.isDraggingDpi = false;
         handle.classList.remove("is-dragging");
         handle.removeEventListener("pointermove", onMove);
         handle.removeEventListener("pointerup", onUp);
         handle.removeEventListener("pointercancel", onUp);
         if (state.liveDpiPreview) {
-          state.dev.setLiveDpi(lastSnapped).catch(() => {});
+          state.dev
+            .setLiveDpi(lastSnapped)
+            .then(() => {
+              if (state.dpiInfo) {
+                state.dpiInfo.dpiX = lastSnapped;
+                state.dpiInfo.dpiY = lastSnapped;
+              }
+              syncSensitivityLiveIndicators();
+            })
+            .catch(() => {});
         }
         renderSensitivityTab(panel);
       };
@@ -1605,10 +1895,18 @@ function renderLightingTab(panel) {
             <h3>RGB Lighting — ${esc(slotDisplayName(state.editingSlot))}</h3>
             <p class="card-sub">Feature <code>0x8070 ColorLedEffects</code> (${state.ledZones.length} zones)</p>
           </div>
-          <label class="chip-toggle ${state.liveLedPreview ? "is-default" : ""}" style="user-select:none">
-            <input type="checkbox" id="chk-live-led" ${state.liveLedPreview ? "checked" : ""} style="accent-color:var(--accent)" />
-            Live RAM Preview (persistence = 0)
-          </label>
+          <div class="control-with-tip">
+            <label class="chip-toggle ${state.liveLedPreview ? "is-default" : ""}" style="user-select:none">
+              <input type="checkbox" id="chk-live-led" ${state.liveLedPreview ? "checked" : ""} style="accent-color:var(--accent)" />
+              Live RAM Preview (persistence = 0)
+            </label>
+            <button
+              type="button"
+              class="info-tip"
+              aria-label="About Live RAM Preview"
+              data-tip="Applies color and effect edits immediately to volatile RAM (persistence = 0) so you can preview lighting live on the mouse without writing flash until you click Save to Mouse."
+            >?</button>
+          </div>
         </div>
 
         <div class="switch-row">
@@ -1966,6 +2264,14 @@ function renderProfilesTab(panel) {
         await state.dev.setCurrentProfile(entry?.sector ?? slot);
         state.activeSlot = slot;
         state.editingSlot = slot;
+        try {
+          const idx = await state.dev.getCurrentDpiIndex();
+          if (Number.isInteger(idx) && idx >= 0 && idx <= 4) {
+            state.activeDpiIndex = idx;
+          }
+        } catch {
+          // ignore
+        }
         toast(`Activated ${slotDisplayName(slot)} on mouse`, "success");
         renderAll();
       } catch (err) {
