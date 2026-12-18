@@ -49,22 +49,28 @@ import {
 import { renderMouseSvg } from "./svg-mouse.js";
 import {
   BACKUP_PAGE_SIZES,
-  addBackupEntry,
+  appendChangeLogEntry,
   buildPatchedBackupDocument,
   buildUrlViewParams,
-  clearUnpinnedBackups,
-  deleteBackupEntries,
-  deleteBackupEntry,
-  estimateBackupStorageBytes,
-  filterBackups,
+  clearChangeLog,
+  deleteChangeLogEntries,
+  deleteChangeLogEntry,
+  deleteSavedBackup,
+  deleteSavedBackups,
+  diffBackupDocuments,
+  estimateStorageBreakdown,
+  filterRecords,
   formatByteSize,
-  loadBackups,
+  loadChangeLog,
+  loadSavedBackups,
   loadUserSettings,
   paginateBackups,
   parseUrlViewParams,
+  promoteChangeLogToBackup,
+  reconstructChangeLogBackup,
+  renameSavedBackup,
+  saveBackupEntry,
   saveUserSettings,
-  setPinBackups,
-  togglePinBackup,
 } from "./backups.js";
 
 const initialUrlView = parseUrlViewParams(typeof location !== "undefined" ? location.search : "");
@@ -107,9 +113,11 @@ const state = {
   // Safety session backup (auto-captured before first flash write) & browser backup history
   sessionBackup: null,
   latestBackupDoc: null,
-  localBackups: loadBackups(),
+  savedBackups: loadSavedBackups(),
+  changeLog: loadChangeLog().entries,
+  backupView: initialUrlView.view,       // "saved" | "log"
   backupQuery: initialUrlView.query,
-  backupKind: initialUrlView.kind,
+  backupSource: initialUrlView.source,   // "all" | "initial" | "manual" | "promoted" | "imported"
   backupPage: initialUrlView.page,
   backupPageSize: initialUrlView.pageSize,
   backupFilterDeviceOnly: initialUrlView.deviceOnly,
@@ -268,7 +276,7 @@ function clearAutoSaveTimers() {
 function updateBackupsTabBadge() {
   const badge = $("#backups-tab-count");
   if (!badge) return;
-  const count = state.localBackups.length;
+  const count = state.savedBackups.length + state.changeLog.length;
   badge.textContent = String(count);
   badge.hidden = count === 0;
 }
@@ -277,8 +285,9 @@ function syncUrlParams({ push = false } = {}) {
   if (typeof window === "undefined" || typeof history === "undefined" || typeof location === "undefined") return;
   const qs = buildUrlViewParams({
     tab: state.activeTab,
+    view: state.backupView,
     query: state.backupQuery,
-    kind: state.backupKind,
+    source: state.backupSource,
     page: state.backupPage,
     pageSize: state.backupPageSize,
     deviceOnly: state.backupFilterDeviceOnly,
@@ -645,7 +654,8 @@ async function loadDeviceState(dev, { preserveSessionBackup = false } = {}) {
   state.traceLog = [];
   state.activeDpiIndex = null;
   state.isDraggingDpi = false;
-  state.localBackups = loadBackups();
+  state.savedBackups = loadSavedBackups();
+  state.changeLog = loadChangeLog().entries;
   attachTraceListener(dev);
   attachDeviceEventListener(dev);
 
@@ -875,13 +885,51 @@ function describeSavedChanges(slotsToWrite, dirChanged, explicitReason) {
   return parts.join(" ") || "Onboard profile update";
 }
 
-function storeLocalBackupSnapshot({ updatedSectors = null, freshDoc = null, kind = "auto", label = "", pinned = null, dedupeWithLatest = true }) {
+function buildCurrentLiveBackupDoc() {
+  if (!state.info) return null;
+  const activeSector = state.directory?.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
+  if (state.latestBackupDoc) {
+    const patchMap = new Map();
+    if (state.originalDirectoryBytes) patchMap.set(0x0000, state.originalDirectoryBytes);
+    for (const [slot, bytes] of state.originalProfileBytes.entries()) {
+      const sector = state.directory?.entries[slot - 1]?.sector ?? slot;
+      patchMap.set(sector, bytes);
+    }
+    return buildPatchedBackupDocument(state.latestBackupDoc, {
+      updatedSectors: patchMap,
+      currentProfile: activeSector,
+      mode: state.mode,
+      name: state.name || state.dev?.model,
+      firmware: state.firmware.map((e) => e.label),
+    });
+  }
+  const sectors = {};
+  if (state.originalDirectoryBytes) {
+    sectors["0x0000"] = bytesToHex(state.originalDirectoryBytes);
+  }
+  for (const [slot, bytes] of state.originalProfileBytes.entries()) {
+    const sector = state.directory?.entries[slot - 1]?.sector ?? slot;
+    sectors["0x" + sector.toString(16).toUpperCase().padStart(4, "0")] = bytesToHex(bytes);
+  }
+  return {
+    created: new Date().toISOString(),
+    name: state.name || state.dev?.model || "Logitech G502",
+    firmware: state.firmware.map((e) => e.label),
+    mode: state.mode,
+    current_profile: activeSector,
+    sector_size: state.info.sectorSize,
+    sectors,
+  };
+}
+
+function recordChangeLogPatch({ updatedSectors = null, freshDoc = null, label = "", dedupeWithLatest = true }) {
   try {
-    let doc = freshDoc;
-    if (!doc) {
+    const beforeDoc = state.latestBackupDoc ?? freshDoc;
+    let afterDoc = freshDoc;
+    if (!afterDoc) {
       if (!state.latestBackupDoc) return null;
       const activeSector = state.directory?.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
-      doc = buildPatchedBackupDocument(state.latestBackupDoc, {
+      afterDoc = buildPatchedBackupDocument(state.latestBackupDoc, {
         updatedSectors: updatedSectors ?? new Map(),
         currentProfile: activeSector,
         mode: state.mode,
@@ -889,21 +937,20 @@ function storeLocalBackupSnapshot({ updatedSectors = null, freshDoc = null, kind
         firmware: state.firmware.map((e) => e.label),
       });
     }
-    state.latestBackupDoc = doc;
-    const { entry, entries } = addBackupEntry({
-      backup: doc,
+    state.latestBackupDoc = afterDoc;
+    const { entry, entries } = appendChangeLogEntry({
+      beforeDoc: beforeDoc ?? afterDoc,
+      afterDoc,
       deviceId: state.dev?.deviceId ?? null,
-      deviceName: state.name || state.dev?.model || doc.name,
-      kind,
+      deviceName: state.name || state.dev?.model || afterDoc.name,
       label,
-      pinned,
       dedupeWithLatest,
     });
-    state.localBackups = entries;
+    state.changeLog = entries;
     updateBackupsTabBadge();
     return entry;
   } catch (err) {
-    toast(`Could not save backup to browser storage: ${err.message}`, "error", 5000);
+    toast(`Could not record change log entry: ${err.message}`, "error", 5000);
     return null;
   }
 }
@@ -914,17 +961,24 @@ async function captureSessionBackupIfNeeded() {
     if (!state.latestBackupDoc) state.latestBackupDoc = state.sessionBackup;
     return;
   }
-  toast("Capturing initial pre-edit backup to browser storage…", "info", 2200);
+  toast("Capturing original pre-edit backup to browser storage…", "info", 2200);
   const doc = await state.dev.dumpBackup();
   state.sessionBackup = doc;
   state.latestBackupDoc = doc;
-  storeLocalBackupSnapshot({
-    freshDoc: doc,
-    kind: "initial",
-    label: "Initial pre-edit backup",
-    pinned: true,
-    dedupeWithLatest: true,
-  });
+  try {
+    const { entries } = saveBackupEntry({
+      backup: doc,
+      deviceId: state.dev.deviceId,
+      deviceName: state.name || state.dev.model || doc.name,
+      source: "initial",
+      name: "Original (Pre-Edit)",
+      dedupeWithLatest: true,
+    });
+    state.savedBackups = entries;
+    updateBackupsTabBadge();
+  } catch (err) {
+    toast(`Could not store initial backup: ${err.message}`, "error", 5000);
+  }
 }
 
 async function initializeUserFlashFromRom() {
@@ -936,13 +990,12 @@ async function initializeUserFlashFromRom() {
     await state.dev.initUserProfiles();
     await loadDeviceState(state.dev, { preserveSessionBackup: true });
     const postDoc = await state.dev.dumpBackup();
-    storeLocalBackupSnapshot({
+    recordChangeLogPatch({
       freshDoc: postDoc,
-      kind: "auto",
       label: "Initialized user flash from factory ROM",
       dedupeWithLatest: true,
     });
-    toast("Factory ROM profiles copied to writable user flash & backed up!", "success", 5000);
+    toast("Factory ROM profiles copied to writable user flash & logged!", "success", 5000);
   } catch (err) {
     toast(`Initialization failed: ${err.message}`, "error", 6000);
   } finally {
@@ -1022,11 +1075,10 @@ async function saveChangesToMouse({ auto = false } = {}) {
       }
     }
 
-    // Record automatic full backup snapshot to browser localStorage after every change
+    // Record compact anchor-relative patch in browser Change Log after every change
     const changeLabel = describeSavedChanges(slotsToWrite, dirChanged, editReason);
-    storeLocalBackupSnapshot({
+    recordChangeLogPatch({
       updatedSectors,
-      kind: "auto",
       label: changeLabel,
       dedupeWithLatest: true,
     });
@@ -1100,7 +1152,7 @@ function revertChanges() {
   renderAll();
 }
 
-function confirmAndApplyBackup(backupDoc, { title = "Restore Onboard Memory Backup", label = "backup", recordSnapshot = true } = {}) {
+function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", label = "backup", recordSnapshot = true } = {}) {
   if (!state.dev || !state.info) {
     toast("Connect your mouse first to apply a backup.", "error");
     return;
@@ -1116,15 +1168,36 @@ function confirmAndApplyBackup(backupDoc, { title = "Restore Onboard Memory Back
     toast(`Sector size mismatch: backup has ${parsed.sectorSize} B, mouse has ${state.info.sectorSize} B`, "error", 6000);
     return;
   }
-  const userCount = [...parsed.sectors.keys()].filter((s) => s < state.info.sectorCount).length;
+
+  const liveDoc = buildCurrentLiveBackupDoc();
+  const diff = liveDoc
+    ? diffBackupDocuments(liveDoc, backupDoc, {
+        deviceId: state.dev.deviceId,
+        positions: state.dev.modelInfo.positions,
+      })
+    : { changes: [], changedSectorCount: 0, isIdentical: false };
+
+  const diffHtml = diff.isIdentical
+    ? `<div class="diff-preview-box"><div class="diff-preview-same">No flash differences detected — mouse onboard memory already matches this snapshot.</div></div>`
+    : diff.changes.length > 0
+    ? `
+      <div class="diff-preview-box">
+        <div class="diff-preview-head">Changes to apply (${diff.changes.length})</div>
+        <ul class="diff-preview-list">
+          ${diff.changes.map((c) => `<li>${esc(c)}</li>`).join("")}
+        </ul>
+      </div>
+    `
+    : `<div class="diff-preview-box"><div class="diff-preview-same">${diff.changedSectorCount} user ${diff.changedSectorCount === 1 ? "sector" : "sectors"} differ from current mouse flash.</div></div>`;
+
   showModal(
     `
       <h3>${esc(title)}</h3>
-      <p style="color:var(--text-1);margin:8px 0 14px">
-        Apply <strong>${esc(label)}</strong> from <strong>${esc(parsed.name)}</strong> (${esc(formatLocalTimestamp(parsed.created))})
-        containing <strong>${userCount} user sectors</strong> (${parsed.sectorSize} B each).
-        Only changed sectors will be written, with directory <code>0x0000</code> last and full CRC-16 read-back verification.
+      <p style="color:var(--text-1);margin:8px 0 0">
+        Target: <strong>${esc(label)}</strong> · ${esc(parsed.name)} (${esc(formatLocalTimestamp(parsed.created))}).
+        Only changed sectors are written, with directory <code>0x0000</code> last and CRC-16 read-back verification.
       </p>
+      ${diffHtml}
       <div class="btn-row" style="justify-content:flex-end">
         <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
         <button type="button" class="btn btn-primary" id="modal-confirm">Apply to Mouse</button>
@@ -1143,25 +1216,25 @@ function confirmAndApplyBackup(backupDoc, { title = "Restore Onboard Memory Back
           close();
           await loadDeviceState(state.dev, { preserveSessionBackup: true });
           const postDoc = await state.dev.dumpBackup();
-          state.latestBackupDoc = postDoc;
           if (recordSnapshot && written.length > 0) {
-            storeLocalBackupSnapshot({
+            recordChangeLogPatch({
               freshDoc: postDoc,
-              kind: "auto",
-              label: `Restored: ${label}`,
+              label: `Applied: ${label}`,
               dedupeWithLatest: true,
             });
+          } else {
+            state.latestBackupDoc = postDoc;
           }
           toast(
             written.length > 0
-              ? `Backup applied (${written.length} ${written.length === 1 ? "sector" : "sectors"} updated & verified)!`
+              ? `Applied (${written.length} ${written.length === 1 ? "sector" : "sectors"} updated & verified)!`
               : "Mouse onboard memory already matches this backup.",
             "success",
             5000
           );
         } catch (err) {
           close();
-          toast(`Restore failed: ${err.message}`, "error", 7000);
+          toast(`Apply failed: ${err.message}`, "error", 7000);
         } finally {
           state.busy = false;
           renderAll();
@@ -2625,11 +2698,11 @@ function renderProfilesTab(panel) {
       <div class="card">
         <div class="card-head" style="margin-bottom:0">
           <div>
-            <h3>Full Memory Backups &amp; History</h3>
+            <h3>Saved Backups &amp; Change Log</h3>
             <p class="card-sub">
-              Every saved change is automatically backed up to browser storage (${state.localBackups.length} ${
-    state.localBackups.length === 1 ? "snapshot" : "snapshots"
-  } saved, compatible with <code>g502hub restore</code>).
+              ${state.savedBackups.length} permanent <code>g502-hub</code> ${state.savedBackups.length === 1 ? "backup" : "backups"} · ${state.changeLog.length} patch ${
+    state.changeLog.length === 1 ? "entry" : "entries"
+  } in Change Log.
             </p>
           </div>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-backups">
@@ -2703,9 +2776,8 @@ function renderProfilesTab(panel) {
           // ignore
         }
         if (updatedSectors.size > 0) {
-          storeLocalBackupSnapshot({
+          recordChangeLogPatch({
             updatedSectors,
-            kind: "auto",
             label: `Activated ${slotDisplayName(slot)}`,
             dedupeWithLatest: true,
           });
@@ -2826,36 +2898,93 @@ function buildPageNumbers(current, total) {
   return out;
 }
 
+function activeBackupRecords() {
+  return state.backupView === "log" ? state.changeLog : state.savedBackups;
+}
+
 function pruneSelectedBackups() {
-  const validIds = new Set(state.localBackups.map((e) => e.id));
+  const validIds = new Set(activeBackupRecords().map((e) => e.id));
   for (const id of [...state.selectedBackupIds]) {
     if (!validIds.has(id)) state.selectedBackupIds.delete(id);
   }
 }
 
+function promptNameModal({ title, description, placeholder, initialValue, confirmLabel, onSubmit }) {
+  showModal(
+    `
+      <h3>${esc(title)}</h3>
+      ${description ? `<p style="color:var(--text-1);margin:8px 0 12px">${description}</p>` : ""}
+      <div style="margin:10px 0 16px">
+        <input
+          type="text"
+          id="modal-name-input"
+          class="field-input"
+          maxlength="80"
+          placeholder="${esc(placeholder || "Backup name")}"
+          value="${esc(initialValue || "")}"
+        />
+      </div>
+      <div class="btn-row" style="justify-content:flex-end">
+        <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="modal-confirm">${esc(confirmLabel || "Save")}</button>
+      </div>
+    `,
+    (dialog, close) => {
+      const inp = $("#modal-name-input", dialog);
+      const confirmBtn = $("#modal-confirm", dialog);
+      const submit = async () => {
+        const val = inp.value.trim();
+        confirmBtn.disabled = true;
+        try {
+          await onSubmit(val, close);
+        } finally {
+          confirmBtn.disabled = false;
+        }
+      };
+      $("#modal-cancel", dialog).onclick = close;
+      confirmBtn.onclick = submit;
+      inp.onkeydown = (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submit();
+        }
+      };
+      setTimeout(() => {
+        inp.focus();
+        inp.select();
+      }, 0);
+    }
+  );
+}
+
 function renderBackupsListSection(panel) {
-  state.localBackups = loadBackups();
+  state.savedBackups = loadSavedBackups();
+  state.changeLog = loadChangeLog().entries;
   pruneSelectedBackups();
   updateBackupsTabBadge();
 
-  const allEntries = state.localBackups;
+  const isLog = state.backupView === "log";
+  const allEntries = activeBackupRecords();
   const curDevId = state.dev?.deviceId ?? null;
-  const storageBytes = estimateBackupStorageBytes();
-  const unpinnedCount = allEntries.filter((e) => !e.pinned).length;
+  const { savedBytes, logBytes } = estimateStorageBreakdown();
 
   const storagePill = $("#backups-storage-pill", panel);
   if (storagePill) {
-    storagePill.textContent = `${allEntries.length} ${allEntries.length === 1 ? "backup" : "backups"} · ${formatByteSize(storageBytes)}`;
+    storagePill.textContent = `${state.savedBackups.length} saved (${formatByteSize(savedBytes)}) · ${state.changeLog.length} log patches (${formatByteSize(logBytes)})`;
   }
-  const clearBtn = $("#btn-clear-unpinned", panel);
-  if (clearBtn) {
-    clearBtn.disabled = unpinnedCount === 0;
-    clearBtn.textContent = `Clear Unpinned (${unpinnedCount})`;
+  const savedTabBtn = $('[data-backup-view="saved"]', panel);
+  if (savedTabBtn) savedTabBtn.textContent = `Saved Backups (${state.savedBackups.length})`;
+  const logTabBtn = $('[data-backup-view="log"]', panel);
+  if (logTabBtn) logTabBtn.textContent = `Change Log (${state.changeLog.length})`;
+  const clearLogBtn = $("#btn-clear-changelog", panel);
+  if (clearLogBtn) {
+    clearLogBtn.disabled = state.changeLog.length === 0;
+    clearLogBtn.textContent = `Clear Log (${state.changeLog.length})`;
   }
 
-  const filteredEntries = filterBackups(allEntries, {
+  const filteredEntries = filterRecords(allEntries, {
     query: state.backupQuery,
-    kind: state.backupKind,
+    source: isLog ? "all" : state.backupSource,
     deviceId: curDevId,
     deviceOnly: state.backupFilterDeviceOnly,
   });
@@ -2876,13 +3005,11 @@ function renderBackupsListSection(panel) {
 
   const selectedEntries = allEntries.filter((e) => state.selectedBackupIds.has(e.id));
   const selectedCount = selectedEntries.length;
-  const selectedPinnedCount = selectedEntries.filter((e) => e.pinned).length;
-  const selectedUnpinnedCount = selectedCount - selectedPinnedCount;
   const allMatchingSelected =
     filteredEntries.length > 0 && filteredEntries.every((e) => state.selectedBackupIds.has(e.id));
 
   const hasActiveFilter =
-    Boolean(state.backupQuery.trim()) || state.backupKind !== "all" || state.backupFilterDeviceOnly;
+    Boolean(state.backupQuery.trim()) || (!isLog && state.backupSource !== "all") || state.backupFilterDeviceOnly;
 
   const selectBarHtml =
     filteredEntries.length > 0 || selectedCount > 0
@@ -2915,20 +3042,6 @@ function renderBackupsListSection(panel) {
             ${
               selectedCount > 0
                 ? `
-                  ${
-                    selectedUnpinnedCount > 0
-                      ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-bulk-pin">
-                          ★ Pin (${selectedUnpinnedCount})
-                        </button>`
-                      : ""
-                  }
-                  ${
-                    selectedPinnedCount > 0
-                      ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-bulk-unpin">
-                          Unpin (${selectedPinnedCount})
-                        </button>`
-                      : ""
-                  }
                   <button type="button" class="btn btn-danger-ghost btn-sm" id="btn-bulk-delete">
                     Delete (${selectedCount})
                   </button>
@@ -2948,44 +3061,117 @@ function renderBackupsListSection(panel) {
         <div class="backup-empty">
           ${
             allEntries.length === 0
-              ? `<strong>No backups stored in this browser yet.</strong><br />
-                 An automatic <code>Initial</code> snapshot is captured before your first edit, and a new backup is stored after every saved change.
-                 You can also click <strong>Snapshot Mouse Now</strong> above at any time.`
-              : `<strong>No backups match your current search or filter.</strong><br />
+              ? isLog
+                ? `<strong>No changes logged yet.</strong><br />
+                   Every saved edit automatically appends a compact byte-run patch here so you can inspect diffs, revert to any step, or promote a point to a permanent Saved Backup.`
+                : `<strong>No saved backups in this browser yet.</strong><br />
+                   An <code>Original (Pre-Edit)</code> backup is captured automatically before your first write. You can also click <strong>Snapshot Mouse Now</strong> or promote any entry from the <strong>Change Log</strong>.`
+              : `<strong>No ${isLog ? "change log entries" : "saved backups"} match your current search or filter.</strong><br />
                  <button type="button" class="link-btn" id="btn-reset-backup-filters" style="margin-top:6px">Clear search &amp; filters</button>`
           }
         </div>
       `
       : paged.items
           .map((entry) => {
-            const kindClass = `is-${entry.kind || "auto"}`;
-            const kindLabel =
-              entry.kind === "initial"
-                ? "Initial"
-                : entry.kind === "manual"
-                ? "Manual"
-                : entry.kind === "imported"
-                ? "Imported"
-                : "Auto";
             const sizeMismatch = state.info && entry.sectorSize !== state.info.sectorSize;
             const modelMismatch = Boolean(curDevId && entry.deviceId && entry.deviceId !== curDevId);
             const isSelected = state.selectedBackupIds.has(entry.id);
             const rel = formatRelativeTime(entry.createdAt);
             const abs = formatLocalTimestamp(entry.createdAt);
+
+            if (!isLog) {
+              const sourceClass = `is-${entry.source || "manual"}`;
+              const sourceLabel =
+                entry.source === "initial"
+                  ? "Original"
+                  : entry.source === "promoted"
+                  ? "From Log"
+                  : entry.source === "imported"
+                  ? "Imported"
+                  : "Manual";
+              return `
+                <article class="backup-item is-pinned ${isSelected ? "is-selected" : ""}" data-backup-id="${esc(entry.id)}">
+                  <div class="backup-item-head">
+                    <div class="backup-item-head-left">
+                      <input
+                        type="checkbox"
+                        class="backup-item-check"
+                        data-select-backup="${esc(entry.id)}"
+                        aria-label="Select backup ${esc(entry.name)}"
+                        ${isSelected ? "checked" : ""}
+                      />
+                      <div class="backup-badges">
+                        <span class="backup-kind ${sourceClass}">${sourceLabel}</span>
+                        <span class="backup-kind">${esc(entry.deviceName || "Logitech G502")}</span>
+                        ${sizeMismatch ? `<span class="backup-kind is-warn-tag">Sector size mismatch (${entry.sectorSize} B)</span>` : ""}
+                        ${!sizeMismatch && modelMismatch ? `<span class="backup-kind is-warn-tag">Different model (${esc(entry.deviceId)})</span>` : ""}
+                      </div>
+                    </div>
+                    <span class="backup-time" title="${esc(entry.createdAt)}">${esc(abs)}${rel ? ` (${esc(rel)})` : ""}</span>
+                  </div>
+
+                  <div>
+                    <div class="backup-title">${esc(entry.name)}</div>
+                    <div class="backup-summary">${esc(entry.summary)} · ${entry.sectorCount} sectors (${entry.sectorSize} B) · full <code>g502-hub</code> JSON</div>
+                  </div>
+
+                  <div class="backup-actions">
+                    <div class="btn-row">
+                      <button
+                        type="button"
+                        class="btn btn-primary btn-sm"
+                        data-apply-saved="${esc(entry.id)}"
+                        ${state.busy || sizeMismatch ? "disabled" : ""}
+                      >
+                        Apply to Mouse
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-download-saved="${esc(entry.id)}">
+                        Download (.json)
+                      </button>
+                    </div>
+                    <div class="btn-row">
+                      <button type="button" class="btn btn-ghost btn-sm" data-rename-saved="${esc(entry.id)}">
+                        Rename
+                      </button>
+                      <button type="button" class="btn btn-ghost btn-sm" data-delete-saved="${esc(entry.id)}">
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              `;
+            }
+
+            // Change Log patch card
+            const diffChips = Array.isArray(entry.changes) && entry.changes.length > 0
+              ? `<div class="diff-pills">${entry.changes
+                  .slice(0, 8)
+                  .map((c) => `<span class="diff-pill">${esc(c)}</span>`)
+                  .join("")}${
+                  entry.changes.length > 8
+                    ? `<span class="diff-pill">+${entry.changes.length - 8} more</span>`
+                    : ""
+                }</div>`
+              : "";
+            const patchMeta =
+              entry.changedBytes > 0
+                ? `${entry.changedBytes} B delta (${entry.changedSectors} ${entry.changedSectors === 1 ? "sector" : "sectors"})`
+                : "matches anchor";
+
             return `
-              <article class="backup-item ${entry.pinned ? "is-pinned" : ""} ${isSelected ? "is-selected" : ""}" data-backup-id="${esc(entry.id)}">
+              <article class="backup-item ${isSelected ? "is-selected" : ""}" data-backup-id="${esc(entry.id)}">
                 <div class="backup-item-head">
                   <div class="backup-item-head-left">
                     <input
                       type="checkbox"
                       class="backup-item-check"
                       data-select-backup="${esc(entry.id)}"
-                      aria-label="Select backup ${esc(entry.label)}"
+                      aria-label="Select change log entry ${esc(entry.label)}"
                       ${isSelected ? "checked" : ""}
                     />
                     <div class="backup-badges">
-                      <span class="backup-kind ${kindClass}">${kindLabel}</span>
-                      ${entry.pinned ? `<span class="backup-kind is-pin-tag">★ Pinned</span>` : ""}
+                      <span class="backup-kind is-auto">Patch</span>
+                      <span class="backup-kind is-patch-tag">${esc(patchMeta)}</span>
                       <span class="backup-kind">${esc(entry.deviceName || "Logitech G502")}</span>
                       ${sizeMismatch ? `<span class="backup-kind is-warn-tag">Sector size mismatch (${entry.sectorSize} B)</span>` : ""}
                       ${!sizeMismatch && modelMismatch ? `<span class="backup-kind is-warn-tag">Different model (${esc(entry.deviceId)})</span>` : ""}
@@ -2996,7 +3182,8 @@ function renderBackupsListSection(panel) {
 
                 <div>
                   <div class="backup-title">${esc(entry.label)}</div>
-                  <div class="backup-summary">${esc(entry.summary)} · ${entry.sectorCount} sectors (${entry.sectorSize} B)</div>
+                  <div class="backup-summary">${esc(entry.summary)}</div>
+                  ${diffChips}
                 </div>
 
                 <div class="backup-actions">
@@ -3004,27 +3191,20 @@ function renderBackupsListSection(panel) {
                     <button
                       type="button"
                       class="btn btn-primary btn-sm"
-                      data-apply-backup="${esc(entry.id)}"
+                      data-revert-log="${esc(entry.id)}"
                       ${state.busy || sizeMismatch ? "disabled" : ""}
-                      title="${
-                        sizeMismatch
-                          ? `Cannot apply: backup sector size (${entry.sectorSize} B) differs from mouse (${state.info?.sectorSize} B)`
-                          : "Write changed sectors back to mouse onboard flash (directory 0x0000 last, CRC-16 verified)"
-                      }"
                     >
-                      Apply to Mouse
+                      Revert to Here
                     </button>
-                    <button type="button" class="btn btn-secondary btn-sm" data-download-backup="${esc(entry.id)}">
+                    <button type="button" class="btn btn-secondary btn-sm" data-promote-log="${esc(entry.id)}">
+                      Save as Backup…
+                    </button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-download-log="${esc(entry.id)}">
                       Download (.json)
                     </button>
                   </div>
                   <div class="btn-row">
-                    <button type="button" class="btn btn-ghost btn-sm" data-pin-backup="${esc(entry.id)}" title="${
-              entry.pinned ? "Unpin so this backup can be auto-pruned" : "Pin to protect from auto-pruning & Clear Unpinned"
-            }">
-                      ${entry.pinned ? "Unpin" : "Pin"}
-                    </button>
-                    <button type="button" class="btn btn-ghost btn-sm" data-delete-backup="${esc(entry.id)}">
+                    <button type="button" class="btn btn-ghost btn-sm" data-delete-log="${esc(entry.id)}">
                       Delete
                     </button>
                   </div>
@@ -3105,31 +3285,11 @@ function renderBackupsListSection(panel) {
   if (resetFiltersBtn) {
     resetFiltersBtn.onclick = () => {
       state.backupQuery = "";
-      state.backupKind = "all";
+      state.backupSource = "all";
       state.backupFilterDeviceOnly = false;
       state.backupPage = 1;
       syncUrlParams({ push: false });
       renderBackupsTab(panel);
-    };
-  }
-
-  const bulkPinBtn = $("#btn-bulk-pin", host);
-  if (bulkPinBtn) {
-    bulkPinBtn.onclick = () => {
-      const { entries, updatedCount } = setPinBackups(state.selectedBackupIds, true);
-      state.localBackups = entries;
-      toast(`Pinned ${updatedCount} ${updatedCount === 1 ? "backup" : "backups"}.`, "success", 2400);
-      renderBackupsListSection(panel);
-    };
-  }
-
-  const bulkUnpinBtn = $("#btn-bulk-unpin", host);
-  if (bulkUnpinBtn) {
-    bulkUnpinBtn.onclick = () => {
-      const { entries, updatedCount } = setPinBackups(state.selectedBackupIds, false);
-      state.localBackups = entries;
-      toast(`Unpinned ${updatedCount} ${updatedCount === 1 ? "backup" : "backups"}.`, "info", 2400);
-      renderBackupsListSection(panel);
     };
   }
 
@@ -3138,15 +3298,12 @@ function renderBackupsListSection(panel) {
     bulkDeleteBtn.onclick = () => {
       const count = selectedEntries.length;
       if (count === 0) return;
-      const pinnedWarn =
-        selectedPinnedCount > 0
-          ? `<br /><strong style="color:#fcd34d">Includes ${selectedPinnedCount} pinned ${selectedPinnedCount === 1 ? "backup" : "backups"}.</strong>`
-          : "";
+      const noun = isLog ? (count === 1 ? "log entry" : "log entries") : count === 1 ? "saved backup" : "saved backups";
       showModal(
         `
-          <h3>Delete ${count} Selected ${count === 1 ? "Backup" : "Backups"}?</h3>
+          <h3>Delete ${count} Selected ${isLog ? (count === 1 ? "Log Entry" : "Log Entries") : count === 1 ? "Saved Backup" : "Saved Backups"}?</h3>
           <p style="color:var(--text-1);margin:8px 0 14px">
-            Permanently remove <strong>${count}</strong> selected ${count === 1 ? "backup" : "backups"} from browser storage?${pinnedWarn}
+            Permanently remove <strong>${count}</strong> selected ${noun} from browser storage?
           </p>
           <div class="btn-row" style="justify-content:flex-end">
             <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
@@ -3156,12 +3313,18 @@ function renderBackupsListSection(panel) {
         (dialog, close) => {
           $("#modal-cancel", dialog).onclick = close;
           $("#modal-confirm", dialog).onclick = () => {
-            const { entries, removedCount } = deleteBackupEntries(state.selectedBackupIds);
-            state.localBackups = entries;
+            if (isLog) {
+              const { entries, removedCount } = deleteChangeLogEntries(state.selectedBackupIds);
+              state.changeLog = entries;
+              toast(`Deleted ${removedCount} change log ${removedCount === 1 ? "entry" : "entries"}.`, "info", 2600);
+            } else {
+              const { entries, removedCount } = deleteSavedBackups(state.selectedBackupIds);
+              state.savedBackups = entries;
+              toast(`Deleted ${removedCount} saved ${removedCount === 1 ? "backup" : "backups"}.`, "info", 2600);
+            }
             state.selectedBackupIds.clear();
             state.lastCheckedBackupId = null;
             close();
-            toast(`Deleted ${removedCount} ${removedCount === 1 ? "backup" : "backups"}.`, "info", 2600);
             renderBackupsListSection(panel);
           };
         }
@@ -3202,64 +3365,69 @@ function renderBackupsListSection(panel) {
     };
   }
 
-  const findEntry = (id) => state.localBackups.find((e) => e.id === id);
+  // Saved Backups per-card actions
+  const findSaved = (id) => state.savedBackups.find((e) => e.id === id);
 
-  for (const btn of $$("[data-apply-backup]", host)) {
+  for (const btn of $$("[data-apply-saved]", host)) {
     btn.onclick = () => {
-      const entry = findEntry(btn.dataset.applyBackup);
+      const entry = findSaved(btn.dataset.applySaved);
       if (!entry) return;
       confirmAndApplyBackup(entry.backup, {
-        title: "Apply Backup to Mouse",
-        label: entry.label,
+        title: "Apply Saved Backup to Mouse",
+        label: entry.name,
       });
     };
   }
 
-  for (const btn of $$("[data-download-backup]", host)) {
+  for (const btn of $$("[data-download-saved]", host)) {
     btn.onclick = () => {
-      const entry = findEntry(btn.dataset.downloadBackup);
+      const entry = findSaved(btn.dataset.downloadSaved);
       if (!entry) return;
       const stamp = String(entry.createdAt || new Date().toISOString())
         .slice(0, 19)
         .replace(/[:T]/g, "-");
-      const slug = (entry.deviceName || "g502").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-      downloadJson(`${slug}-backup-${stamp}.json`, entry.backup);
-      toast(`Downloaded backup (${entry.sectorCount} sectors)`, "success");
+      const slug = (entry.name || entry.deviceName || "g502")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+      downloadJson(`${slug || "g502-backup"}-${stamp}.json`, entry.backup);
+      toast(`Downloaded g502-hub backup (${entry.sectorCount} sectors)`, "success");
     };
   }
 
-  for (const btn of $$("[data-pin-backup]", host)) {
+  for (const btn of $$("[data-rename-saved]", host)) {
     btn.onclick = () => {
-      const { entry, entries } = togglePinBackup(btn.dataset.pinBackup);
-      state.localBackups = entries;
-      updateBackupsTabBadge();
-      if (entry) {
-        toast(entry.pinned ? "Pinned backup (protected from auto-cleanup)" : "Unpinned backup", "info", 2200);
-      }
-      renderBackupsListSection(panel);
-    };
-  }
-
-  for (const btn of $$("[data-delete-backup]", host)) {
-    btn.onclick = () => {
-      const entry = findEntry(btn.dataset.deleteBackup);
+      const entry = findSaved(btn.dataset.renameSaved);
       if (!entry) return;
-      const doDelete = () => {
-        state.localBackups = deleteBackupEntry(entry.id);
-        state.selectedBackupIds.delete(entry.id);
-        updateBackupsTabBadge();
-        toast("Deleted backup from browser storage.", "info", 2200);
-        renderBackupsListSection(panel);
-      };
-      if (!entry.pinned) {
-        doDelete();
-        return;
-      }
+      promptNameModal({
+        title: "Rename Saved Backup",
+        placeholder: "e.g. Daily Desktop or CS2 FPS",
+        initialValue: entry.name,
+        confirmLabel: "Save Name",
+        onSubmit: (val, close) => {
+          if (!val) {
+            toast("Backup name cannot be empty.", "error", 2500);
+            return;
+          }
+          const { entries } = renameSavedBackup(entry.id, val);
+          state.savedBackups = entries;
+          close();
+          toast(`Renamed backup to "${val}"`, "success", 2200);
+          renderBackupsListSection(panel);
+        },
+      });
+    };
+  }
+
+  for (const btn of $$("[data-delete-saved]", host)) {
+    btn.onclick = () => {
+      const entry = findSaved(btn.dataset.deleteSaved);
+      if (!entry) return;
       showModal(
         `
-          <h3>Delete Pinned Backup?</h3>
+          <h3>Delete Saved Backup?</h3>
           <p style="color:var(--text-1);margin:8px 0 14px">
-            <strong>${esc(entry.label)}</strong> is pinned. Permanently remove it from browser storage?
+            Permanently delete <strong>${esc(entry.name)}</strong> from browser storage?
           </p>
           <div class="btn-row" style="justify-content:flex-end">
             <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
@@ -3269,41 +3437,123 @@ function renderBackupsListSection(panel) {
         (dialog, close) => {
           $("#modal-cancel", dialog).onclick = close;
           $("#modal-confirm", dialog).onclick = () => {
+            state.savedBackups = deleteSavedBackup(entry.id);
+            state.selectedBackupIds.delete(entry.id);
             close();
-            doDelete();
+            toast("Deleted saved backup.", "info", 2200);
+            renderBackupsListSection(panel);
           };
         }
       );
     };
   }
+
+  // Change Log per-card actions
+  for (const btn of $$("[data-revert-log]", host)) {
+    btn.onclick = () => {
+      const rec = reconstructChangeLogBackup(btn.dataset.revertLog);
+      if (!rec) {
+        toast("Could not reconstruct change log snapshot.", "error");
+        return;
+      }
+      confirmAndApplyBackup(rec.backup, {
+        title: "Revert Mouse to Change Log Point",
+        label: rec.entry.label,
+      });
+    };
+  }
+
+  for (const btn of $$("[data-promote-log]", host)) {
+    btn.onclick = () => {
+      const id = btn.dataset.promoteLog;
+      const entry = state.changeLog.find((e) => e.id === id);
+      if (!entry) return;
+      promptNameModal({
+        title: "Save Change Log Point as Backup",
+        description: `Creates a permanent, standalone <code>g502-hub</code> JSON backup in <strong>Saved Backups</strong> that will never be auto-pruned.`,
+        placeholder: "e.g. Daily Desktop or FPS Preset",
+        initialValue: entry.label,
+        confirmLabel: "Save Backup",
+        onSubmit: (val, close) => {
+          try {
+            const { entry: saved, entries } = promoteChangeLogToBackup(id, { name: val || entry.label });
+            state.savedBackups = entries;
+            close();
+            toast(`Saved "${saved.name}" to Saved Backups!`, "success", 3200);
+            renderBackupsListSection(panel);
+          } catch (err) {
+            toast(`Failed to save backup: ${err.message}`, "error");
+          }
+        },
+      });
+    };
+  }
+
+  for (const btn of $$("[data-download-log]", host)) {
+    btn.onclick = () => {
+      const rec = reconstructChangeLogBackup(btn.dataset.downloadLog);
+      if (!rec) {
+        toast("Could not reconstruct change log snapshot.", "error");
+        return;
+      }
+      const stamp = String(rec.entry.createdAt || new Date().toISOString())
+        .slice(0, 19)
+        .replace(/[:T]/g, "-");
+      const slug = (rec.entry.deviceName || "g502").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      downloadJson(`${slug}-log-${stamp}.json`, rec.backup);
+      toast(`Downloaded full g502-hub backup (${rec.entry.sectorCount} sectors)`, "success");
+    };
+  }
+
+  for (const btn of $$("[data-delete-log]", host)) {
+    btn.onclick = () => {
+      const id = btn.dataset.deleteLog;
+      state.changeLog = deleteChangeLogEntry(id);
+      state.selectedBackupIds.delete(id);
+      toast("Removed change log entry.", "info", 2000);
+      renderBackupsListSection(panel);
+    };
+  }
 }
 
 function renderBackupsTab(panel) {
-  state.localBackups = loadBackups();
+  state.savedBackups = loadSavedBackups();
+  state.changeLog = loadChangeLog().entries;
   pruneSelectedBackups();
   updateBackupsTabBadge();
 
-  const allEntries = state.localBackups;
-  const hasMultipleDevices = new Set(allEntries.map((e) => e.deviceId).filter(Boolean)).size > 1;
-  const storageBytes = estimateBackupStorageBytes();
-  const unpinnedCount = allEntries.filter((e) => !e.pinned).length;
+  const isLog = state.backupView === "log";
+  const combinedDevices = new Set(
+    [...state.savedBackups, ...state.changeLog].map((e) => e.deviceId).filter(Boolean)
+  );
+  const hasMultipleDevices = combinedDevices.size > 1;
+  const { savedBytes, logBytes } = estimateStorageBreakdown();
 
   panel.innerHTML = `
     <div class="stack-lg">
       <div class="card stack-lg" style="gap:14px">
         <div class="card-head" style="margin-bottom:0">
           <div>
-            <h3>Onboard Memory Backups (Browser Storage)</h3>
+            <h3>Saved Backups &amp; Change Log</h3>
             <p class="card-sub">
-              Automatically captured before your first edit and after every saved change. Stored locally in <code>localStorage</code> and 100% compatible with desktop <code>g502hub restore FILE</code>.
+              <strong>Saved Backups</strong> keep permanent full <code>g502-hub</code> JSON dumps; <strong>Change Log</strong> records compact byte-run patches after every save.
             </p>
           </div>
           <span class="storage-pill" id="backups-storage-pill">
-            ${allEntries.length} ${allEntries.length === 1 ? "backup" : "backups"} · ${formatByteSize(storageBytes)}
+            ${state.savedBackups.length} saved (${formatByteSize(savedBytes)}) · ${state.changeLog.length} log patches (${formatByteSize(logBytes)})
           </span>
         </div>
 
-        <div class="btn-row" style="justify-content:space-between">
+        <div class="backup-view-row">
+          <div class="segmented" role="tablist" aria-label="Backup view">
+            <button type="button" class="seg-btn ${!isLog ? "is-active" : ""}" data-backup-view="saved">
+              Saved Backups (${state.savedBackups.length})
+            </button>
+            <button type="button" class="seg-btn ${isLog ? "is-active" : ""}" data-backup-view="log">
+              Change Log (${state.changeLog.length})
+            </button>
+          </div>
+
           <div class="btn-row">
             <button type="button" class="btn btn-primary btn-sm" id="btn-snapshot-now" ${state.busy ? "disabled" : ""}>
               Snapshot Mouse Now
@@ -3311,18 +3561,14 @@ function renderBackupsTab(panel) {
             <button type="button" class="btn btn-secondary btn-sm" id="btn-import-backup-file" ${state.busy ? "disabled" : ""}>
               Import Backup (.json)…
             </button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-unpinned" ${unpinnedCount === 0 ? "disabled" : ""}>
-              Clear Unpinned (${unpinnedCount})
-            </button>
+            ${
+              isLog
+                ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-clear-changelog" ${state.changeLog.length === 0 ? "disabled" : ""}>
+                    Clear Log (${state.changeLog.length})
+                  </button>`
+                : ""
+            }
           </div>
-          ${
-            hasMultipleDevices
-              ? `<label class="chip-toggle ${state.backupFilterDeviceOnly ? "is-default" : ""}" style="user-select:none">
-                  <input type="checkbox" id="chk-backup-this-mouse" ${state.backupFilterDeviceOnly ? "checked" : ""} style="accent-color:var(--accent)" />
-                  This mouse only
-                </label>`
-              : ""
-          }
         </div>
 
         <div class="backup-toolbar">
@@ -3332,7 +3578,11 @@ function renderBackupsTab(panel) {
               type="search"
               id="backup-search-input"
               class="backup-search-input"
-              placeholder="Search backups (label, DPI, Hz, slot, model, date)…"
+              placeholder="${
+                isLog
+                  ? "Search change log (diff, DPI, Hz, button, slot, date)…"
+                  : "Search saved backups (name, DPI, Hz, slot, model, date)…"
+              }"
               value="${esc(state.backupQuery)}"
               autocomplete="off"
             />
@@ -3345,17 +3595,20 @@ function renderBackupsTab(panel) {
             >×</button>
           </div>
 
-          <label class="backup-toolbar-select">
-            <span>Type</span>
-            <select id="backup-kind-filter">
-              <option value="all" ${state.backupKind === "all" ? "selected" : ""}>All types</option>
-              <option value="pinned" ${state.backupKind === "pinned" ? "selected" : ""}>★ Pinned</option>
-              <option value="initial" ${state.backupKind === "initial" ? "selected" : ""}>Initial</option>
-              <option value="auto" ${state.backupKind === "auto" ? "selected" : ""}>Auto</option>
-              <option value="manual" ${state.backupKind === "manual" ? "selected" : ""}>Manual</option>
-              <option value="imported" ${state.backupKind === "imported" ? "selected" : ""}>Imported</option>
-            </select>
-          </label>
+          ${
+            !isLog
+              ? `<label class="backup-toolbar-select">
+                  <span>Source</span>
+                  <select id="backup-source-filter">
+                    <option value="all" ${state.backupSource === "all" ? "selected" : ""}>All sources</option>
+                    <option value="initial" ${state.backupSource === "initial" ? "selected" : ""}>Original</option>
+                    <option value="manual" ${state.backupSource === "manual" ? "selected" : ""}>Manual</option>
+                    <option value="promoted" ${state.backupSource === "promoted" ? "selected" : ""}>From Log</option>
+                    <option value="imported" ${state.backupSource === "imported" ? "selected" : ""}>Imported</option>
+                  </select>
+                </label>`
+              : ""
+          }
 
           <label class="backup-toolbar-select">
             <span>Per page</span>
@@ -3365,6 +3618,15 @@ function renderBackupsTab(panel) {
               ).join("")}
             </select>
           </label>
+
+          ${
+            hasMultipleDevices
+              ? `<label class="chip-toggle ${state.backupFilterDeviceOnly ? "is-default" : ""}" style="user-select:none">
+                  <input type="checkbox" id="chk-backup-this-mouse" ${state.backupFilterDeviceOnly ? "checked" : ""} style="accent-color:var(--accent)" />
+                  This mouse only
+                </label>`
+              : ""
+          }
         </div>
 
         <input type="file" id="file-import-backup-store" accept=".json,application/json" hidden />
@@ -3374,28 +3636,56 @@ function renderBackupsTab(panel) {
     </div>
   `;
 
-  $("#btn-snapshot-now", panel).onclick = async () => {
-    if (!state.dev || state.busy) return;
-    state.busy = true;
-    const btn = $("#btn-snapshot-now", panel);
-    btn.disabled = true;
-    btn.textContent = "Reading mouse flash…";
-    try {
-      const doc = await state.dev.dumpBackup();
-      storeLocalBackupSnapshot({
-        freshDoc: doc,
-        kind: "manual",
-        label: "Manual full-flash snapshot",
-        pinned: true,
-        dedupeWithLatest: false,
-      });
-      toast(`Saved full hardware snapshot (${Object.keys(doc.sectors).length} sectors) to Backups!`, "success");
-    } catch (err) {
-      toast(`Snapshot failed: ${err.message}`, "error");
-    } finally {
-      state.busy = false;
+  for (const btn of $$("[data-backup-view]", panel)) {
+    btn.onclick = () => {
+      const nextView = btn.dataset.backupView;
+      if (nextView === state.backupView) return;
+      state.backupView = nextView;
+      state.backupPage = 1;
+      state.selectedBackupIds.clear();
+      state.lastCheckedBackupId = null;
+      syncUrlParams({ push: true });
       renderBackupsTab(panel);
-    }
+    };
+  }
+
+  $("#btn-snapshot-now", panel).onclick = () => {
+    if (!state.dev || state.busy) return;
+    const defaultLabel = `${state.name || state.dev.model} · ${new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+    promptNameModal({
+      title: "Create Saved Backup Snapshot",
+      description: `Reads all onboard & ROM sectors directly from your mouse and stores a permanent <code>g502-hub</code> JSON backup.`,
+      placeholder: "e.g. Daily Desktop or CS2 Config",
+      initialValue: defaultLabel,
+      confirmLabel: "Snapshot Now",
+      onSubmit: async (val, close) => {
+        state.busy = true;
+        try {
+          const doc = await state.dev.dumpBackup();
+          state.latestBackupDoc = doc;
+          const { entry, entries } = saveBackupEntry({
+            backup: doc,
+            deviceId: state.dev.deviceId,
+            deviceName: state.name || state.dev.model || doc.name,
+            source: "manual",
+            name: val || defaultLabel,
+            dedupeWithLatest: false,
+          });
+          state.savedBackups = entries;
+          state.backupView = "saved";
+          state.backupPage = 1;
+          syncUrlParams({ push: false });
+          close();
+          toast(`Saved "${entry.name}" (${entry.sectorCount} sectors) to Saved Backups!`, "success");
+        } catch (err) {
+          close();
+          toast(`Snapshot failed: ${err.message}`, "error");
+        } finally {
+          state.busy = false;
+          renderBackupsTab(panel);
+        }
+      },
+    });
   };
 
   const importInput = $("#file-import-backup-store", panel);
@@ -3410,23 +3700,26 @@ function renderBackupsTab(panel) {
       const rawText = await file.text();
       const parsed = parseBackupDocument(rawText);
       const doc = JSON.parse(rawText);
-      const { entry, entries } = addBackupEntry({
+      const cleanName = file.name.replace(/\.json$/i, "");
+      const { entry, entries } = saveBackupEntry({
         backup: doc,
         deviceId: null,
         deviceName: parsed.name || "Imported G502",
-        kind: "imported",
-        label: `Imported: ${file.name}`,
-        pinned: true,
+        source: "imported",
+        name: cleanName,
         dedupeWithLatest: false,
       });
-      state.localBackups = entries;
+      state.savedBackups = entries;
+      state.backupView = "saved";
+      state.backupPage = 1;
+      syncUrlParams({ push: false });
       updateBackupsTabBadge();
       renderBackupsTab(panel);
-      toast(`Imported "${file.name}" into Backups — click Apply to Mouse to flash it.`, "success", 4500);
+      toast(`Imported "${entry.name}" into Saved Backups!`, "success", 4000);
       if (entry && state.info && entry.sectorSize === state.info.sectorSize) {
         confirmAndApplyBackup(entry.backup, {
           title: "Apply Imported Backup Now?",
-          label: entry.label,
+          label: entry.name,
         });
       }
     } catch (err) {
@@ -3434,34 +3727,37 @@ function renderBackupsTab(panel) {
     }
   };
 
-  $("#btn-clear-unpinned", panel).onclick = () => {
-    const currentUnpinned = state.localBackups.filter((e) => !e.pinned).length;
-    showModal(
-      `
-        <h3>Clear Unpinned Backups?</h3>
-        <p style="color:var(--text-1);margin:8px 0 14px">
-          Remove all <strong>${currentUnpinned}</strong> unpinned automatic backups from browser storage?
-          Pinned and initial backups will be kept.
-        </p>
-        <div class="btn-row" style="justify-content:flex-end">
-          <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
-          <button type="button" class="btn btn-primary" id="modal-confirm">Clear Unpinned</button>
-        </div>
-      `,
-      (dialog, close) => {
-        $("#modal-cancel", dialog).onclick = close;
-        $("#modal-confirm", dialog).onclick = () => {
-          const { entries, removedCount } = clearUnpinnedBackups();
-          state.localBackups = entries;
-          pruneSelectedBackups();
-          updateBackupsTabBadge();
-          close();
-          toast(`Cleared ${removedCount} unpinned ${removedCount === 1 ? "backup" : "backups"}.`, "info");
-          renderBackupsListSection(panel);
-        };
-      }
-    );
-  };
+  const clearLogBtn = $("#btn-clear-changelog", panel);
+  if (clearLogBtn) {
+    clearLogBtn.onclick = () => {
+      const count = state.changeLog.length;
+      showModal(
+        `
+          <h3>Clear Change Log?</h3>
+          <p style="color:var(--text-1);margin:8px 0 14px">
+            Remove all <strong>${count}</strong> patch entries from the Change Log?
+            Your permanent <strong>Saved Backups</strong> will not be touched.
+          </p>
+          <div class="btn-row" style="justify-content:flex-end">
+            <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="modal-confirm">Clear Log</button>
+          </div>
+        `,
+        (dialog, close) => {
+          $("#modal-cancel", dialog).onclick = close;
+          $("#modal-confirm", dialog).onclick = () => {
+            const { entries, removedCount } = clearChangeLog();
+            state.changeLog = entries;
+            state.selectedBackupIds.clear();
+            state.lastCheckedBackupId = null;
+            close();
+            toast(`Cleared ${removedCount} change log ${removedCount === 1 ? "entry" : "entries"}.`, "info");
+            renderBackupsListSection(panel);
+          };
+        }
+      );
+    };
+  }
 
   const searchInput = $("#backup-search-input", panel);
   const searchClear = $("#btn-backup-search-clear", panel);
@@ -3482,12 +3778,15 @@ function renderBackupsTab(panel) {
     renderBackupsListSection(panel);
   };
 
-  $("#backup-kind-filter", panel).onchange = (e) => {
-    state.backupKind = e.target.value;
-    state.backupPage = 1;
-    syncUrlParams({ push: false });
-    renderBackupsListSection(panel);
-  };
+  const sourceSelect = $("#backup-source-filter", panel);
+  if (sourceSelect) {
+    sourceSelect.onchange = (e) => {
+      state.backupSource = e.target.value;
+      state.backupPage = 1;
+      syncUrlParams({ push: false });
+      renderBackupsListSection(panel);
+    };
+  }
 
   $("#backup-page-size", panel).onchange = (e) => {
     state.backupPageSize = Number(e.target.value);
@@ -3728,15 +4027,18 @@ function initApp() {
     btn.onclick = () => setActiveTab(btn.dataset.tab, { pushHistory: true });
   }
 
-  // Browser Back / Forward navigation syncs tab & Backups filters/page
+  // Browser Back / Forward navigation syncs tab & Backups view/filters/page
   window.addEventListener("popstate", () => {
     const view = parseUrlViewParams(location.search);
     state.activeTab = view.tab;
+    state.backupView = view.view;
     state.backupQuery = view.query;
-    state.backupKind = view.kind;
+    state.backupSource = view.source;
     state.backupPage = view.page;
     state.backupPageSize = view.pageSize;
     state.backupFilterDeviceOnly = view.deviceOnly;
+    state.selectedBackupIds.clear();
+    state.lastCheckedBackupId = null;
     state.recordingKey = false;
     renderAll();
   });

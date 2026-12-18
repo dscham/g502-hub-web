@@ -1831,6 +1831,82 @@ button, input, select {
   font-size: 12px;
 }
 
+.backup-kind.is-promoted {
+  color: var(--accent);
+  border-color: rgba(6, 214, 240, 0.45);
+  background: rgba(6, 214, 240, 0.14);
+}
+
+.backup-kind.is-patch-tag {
+  color: var(--text-2);
+  border-color: var(--border);
+  background: var(--bg-0);
+  text-transform: none;
+  font-weight: 600;
+}
+
+.backup-view-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.diff-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.diff-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(6, 214, 240, 0.08);
+  border: 1px solid rgba(6, 214, 240, 0.25);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-1);
+}
+
+.diff-preview-box {
+  margin: 12px 0 16px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.diff-preview-head {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+  margin-bottom: 8px;
+}
+
+.diff-preview-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.diff-preview-same {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
 /* ---------------------------------------------------------------- Diagnostics & Tables */
 
 .kv-grid {
