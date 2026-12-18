@@ -4,212 +4,329 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>G502 Hub Web — WebHID Configurator for Logitech G502</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Oswald:wght@300;400;500&display=swap"
+  />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- Top Header -->
-    <header class="topbar">
-      <div class="topbar-left">
+    <!-- Left Architectural Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-brand">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">G502</span>
           <div class="brand-text">
             <h1>G502 Hub <span class="brand-tag">WEB</span></h1>
-            <span class="brand-sub">Direct WebHID Onboard Configurator</span>
+            <span class="brand-sub">// WEBHID CONSOLE</span>
           </div>
         </div>
+        <button id="btn-sidebar-close" class="sidebar-close-btn" type="button" aria-label="Close navigation menu">
+          ×
+        </button>
+      </div>
+
+      <!-- Device Telemetry & Active Slot Block -->
+      <div class="sidebar-device">
+        <div class="sidebar-section-label">// DEVICE LINK</div>
         <div id="device-status-pill" class="device-pill is-disconnected">
           <span class="status-dot"></span>
-          <span id="device-status-label">No mouse connected</span>
+          <span id="device-status-label" class="device-status-label">No mouse connected</span>
+          <button type="button" class="help-icon" id="device-status-help" aria-label="About connection link" hidden>?</button>
         </div>
-      </div>
 
-      <div class="topbar-center" id="topbar-profile-bar" hidden>
-        <div class="quick-profile-select">
-          <label for="header-profile-select">Editing Slot</label>
-          <select id="header-profile-select"></select>
-        </div>
-        <div id="dpi-pill" class="meta-pill meta-pill-live" hidden></div>
-        <div id="battery-pill" class="meta-pill" hidden></div>
-        <div id="firmware-pill" class="meta-pill" hidden></div>
-      </div>
-
-      <div class="topbar-right">
-        <button id="btn-undo" class="btn btn-ghost btn-sm" type="button" hidden title="Undo last edit (Ctrl+Z)">
-          ↶ Undo
-        </button>
-
-        <div id="autosave-controls" class="autosave-controls" hidden>
-          <span id="save-status-pill" class="save-status-pill" hidden></span>
-          <div class="control-with-tip">
-            <label class="chip-toggle chip-autosave is-default" id="autosave-label" style="user-select:none">
-              <input type="checkbox" id="chk-auto-save" checked style="accent-color:var(--accent)" />
-              Auto-Save
-            </label>
-            <button
-              type="button"
-              class="info-tip"
-              aria-label="About Auto-Save"
-              data-tip="Automatically writes your edits to onboard flash after a short pause (700 ms). Review or selectively revert any edit since the latest backup in the Changes tab, or press Ctrl+Z to undo."
-            >?</button>
+        <div class="sidebar-device-meta" id="topbar-profile-bar" hidden>
+          <div class="quick-profile-select">
+            <label for="header-profile-select">Editing Slot</label>
+            <select id="header-profile-select"></select>
+          </div>
+          <div class="sidebar-telemetry-grid">
+            <div id="dpi-pill" class="meta-pill meta-pill-live" hidden></div>
+            <div id="battery-pill" class="meta-pill" hidden></div>
+            <div id="firmware-pill" class="meta-pill" hidden></div>
           </div>
         </div>
+      </div>
 
-        <div id="dirty-controls" class="dirty-controls" hidden>
-          <span id="dirty-badge" class="dirty-badge">Unsaved changes</span>
-          <button id="btn-revert" class="btn btn-ghost btn-sm" type="button">Revert</button>
-          <button id="btn-save" class="btn btn-primary btn-sm" type="button">
-            <span class="btn-icon">⇪</span> Save to Mouse
+      <!-- Vertical Page Navigation -->
+      <nav class="sidebar-nav" role="tablist" aria-label="Configuration sections">
+        <div class="sidebar-nav-group" id="sidebar-group-offline">
+          <div class="sidebar-section-label">// ENTRY</div>
+          <button type="button" class="nav-item is-active" id="nav-btn-overview" data-offline-nav="welcome">
+            <span class="nav-index">00</span>
+            <span class="nav-icon" aria-hidden="true">◈</span>
+            <span class="nav-label">Overview</span>
           </button>
         </div>
 
-        <button id="btn-connect" class="btn btn-accent" type="button">
-          Connect Mouse
-        </button>
+        <div class="sidebar-nav-group">
+          <div class="sidebar-section-label" id="sidebar-config-label">// CONFIGURATION</div>
+          <button type="button" class="tab-btn nav-item is-active" role="tab" data-tab="sensitivity" aria-selected="true">
+            <span class="nav-index">01</span>
+            <span class="nav-icon" aria-hidden="true">◎</span>
+            <span class="nav-label">Sensitivity</span>
+          </button>
+          <button type="button" class="tab-btn nav-item" role="tab" data-tab="assignments" aria-selected="false">
+            <span class="nav-index">02</span>
+            <span class="nav-icon" aria-hidden="true">⊞</span>
+            <span class="nav-label">Assignments</span>
+          </button>
+          <button type="button" class="tab-btn nav-item" role="tab" data-tab="lighting" id="tab-btn-lighting" aria-selected="false">
+            <span class="nav-index">03</span>
+            <span class="nav-icon" aria-hidden="true">✦</span>
+            <span class="nav-label">Lighting</span>
+          </button>
+          <button type="button" class="tab-btn nav-item" role="tab" data-tab="profiles" aria-selected="false">
+            <span class="nav-index">04</span>
+            <span class="nav-icon" aria-hidden="true">▤</span>
+            <span class="nav-label">Profiles</span>
+          </button>
+        </div>
 
-        <button id="btn-disconnect" class="btn btn-ghost btn-sm" type="button" hidden>
-          Disconnect
-        </button>
+        <div class="sidebar-nav-group sidebar-nav-group-dashed">
+          <div class="sidebar-section-label">// STATE &amp; SYSTEM</div>
+          <button type="button" class="tab-btn nav-item" role="tab" data-tab="changes" id="tab-btn-changes" aria-selected="false">
+            <span class="nav-index">05</span>
+            <span class="nav-icon" aria-hidden="true">±</span>
+            <span class="nav-label">Changes</span>
+            <span class="tab-count is-changes" id="changes-tab-count" hidden>0</span>
+          </button>
+          <button type="button" class="tab-btn nav-item" role="tab" data-tab="backups" id="tab-btn-backups" aria-selected="false">
+            <span class="nav-index">06</span>
+            <span class="nav-icon" aria-hidden="true">⛁</span>
+            <span class="nav-label">Backups</span>
+            <span class="tab-count" id="backups-tab-count" hidden>0</span>
+          </button>
+          <button type="button" class="tab-btn nav-item" role="tab" data-tab="diagnostics" aria-selected="false">
+            <span class="nav-index">07</span>
+            <span class="nav-icon" aria-hidden="true">⌘</span>
+            <span class="nav-label">Diagnostics</span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- Sidebar Footer Actions & Colophon -->
+      <div class="sidebar-footer">
+        <div class="sidebar-actions">
+          <button id="btn-connect" class="btn btn-primary sidebar-action-btn" type="button">
+            Connect Mouse
+          </button>
+          <button id="btn-disconnect" class="btn btn-ghost sidebar-action-btn" type="button" hidden>
+            Disconnect
+          </button>
+        </div>
+        <div class="sidebar-colophon">
+          <span>HID++ 2.0 · LOCAL ONLY</span>
+          <a href="https://github.com/Ahmedxsaad/g502-hub" target="_blank" rel="noopener noreferrer">G502-HUB ↗</a>
+        </div>
       </div>
-    </header>
+    </aside>
 
-    <!-- Main Container -->
-    <main class="main-wrap">
-      <!-- Dev Mode Simulator Bar (only rendered when DEV_MODE / window.G502_DEV_MODE is true) -->
-      <div id="dev-sim-host"></div>
+    <!-- Mobile Sidebar Drawer Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
 
-      <!-- Safety / ROM Banner (dynamically shown when mouse is running ROM profiles or backup is ready) -->
-      <div id="banner-area" class="banner-area"></div>
+    <!-- Main Right Column -->
+    <div class="app-content">
+      <!-- Slim Command Topbar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-sidebar-toggle" class="btn btn-ghost btn-sm sidebar-toggle-btn" type="button" aria-label="Open navigation menu">
+            ☰ Menu
+          </button>
+          <div class="topbar-crumb" id="topbar-crumb">
+            <span class="topbar-crumb-index" id="topbar-crumb-index">// 00</span>
+            <span class="topbar-crumb-title" id="topbar-crumb-title">Overview</span>
+          </div>
+        </div>
 
-      <!-- Disconnected Welcome Landing -->
-      <section id="welcome-view" class="welcome-view">
-        <div class="welcome-hero">
-          <div class="welcome-copy">
-            <div class="eyebrow">ZERO INSTALL · ZERO TELEMETRY · 100% LOCAL WEBHI​D</div>
-            <h2>Configure your Logitech G502 straight from the browser.</h2>
-            <p class="lead">
-              A WebHID browser rewrite of
-              <a href="https://github.com/Ahmedxsaad/g502-hub" target="_blank" rel="noopener noreferrer" class="link-btn">Ahmedxsaad/g502-hub</a>.
-              Read and write onboard flash profiles directly over HID++ 2.0 with byte-exact
-              read-modify-write, CRC-16 verification, full G-Shift layers, page-load backups, and
-              granular selective revert — 100% compatible with desktop <code>g502-hub</code>.
-            </p>
+        <div class="topbar-right">
+          <button id="btn-undo" class="btn btn-ghost btn-sm" type="button" hidden title="Undo last edit (Ctrl+Z)">
+            ↶ Undo
+          </button>
 
-            <div id="webhid-warning" class="alert alert-warn" hidden>
-              <strong>WebHID not detected in this browser.</strong>
-              Direct mouse access requires a Chromium-based browser (Chromium, Chrome, Vivaldi, Edge,
-              Brave) over <code>localhost</code> or HTTPS.
-            </div>
-
-            <div class="welcome-actions">
-              <button id="welcome-connect" class="btn btn-primary btn-lg" type="button">
-                Connect G502 via WebHID
-              </button>
-              <button id="welcome-offline-backups" class="btn btn-secondary btn-lg" type="button">
-                Saved Backups
-              </button>
-            </div>
-            <div style="font-size:12px;color:var(--text-2);margin-top:-6px">
-              Paired to an unlisted LIGHTSPEED receiver?
-              <button id="welcome-connect-all" class="link-btn" type="button">Browse all Logitech HID++ devices →</button>
-            </div>
-
-            <div class="supported-strip">
-              <span>Supported Models:</span>
-              <code>G502 X LIGHTSPEED</code>
-              <code>G502 X</code>
-              <code>G502 X PLUS</code>
-              <code>G502 LIGHTSPEED</code>
-              <code>G502 HERO</code>
-              <code>Proteus Spectrum</code>
-              <code>Proteus Core</code>
+          <div id="autosave-controls" class="autosave-controls" hidden>
+            <span id="save-status-pill" class="save-status-pill" hidden></span>
+            <div class="control-with-tip">
+              <label class="chip-toggle chip-autosave is-default" id="autosave-label" style="user-select:none">
+                <input type="checkbox" id="chk-auto-save" checked style="accent-color:var(--accent)" />
+                Auto-Save
+              </label>
+              <button
+                type="button"
+                class="info-tip"
+                aria-label="About Auto-Save"
+                data-tip="Automatically writes your edits to onboard flash after a short pause (700 ms). Review or selectively revert any edit since the latest backup in the Changes tab, or press Ctrl+Z to undo."
+              >?</button>
             </div>
           </div>
 
-          <div class="welcome-visual" id="welcome-mouse-preview"></div>
+          <div id="dirty-controls" class="dirty-controls" hidden>
+            <span id="dirty-badge" class="dirty-badge">Unsaved changes</span>
+            <button id="btn-revert" class="btn btn-ghost btn-sm" type="button">Revert</button>
+            <button id="btn-save" class="btn btn-primary btn-sm" type="button">
+              <span class="btn-icon">⇪</span> Save to Mouse
+            </button>
+          </div>
         </div>
+        <div id="topbar-activity-bar" class="topbar-activity-bar" aria-hidden="true"></div>
+      </header>
 
-        <div class="welcome-grid">
-          <article class="feature-card">
-            <h3>Full G502 Family Protocol</h3>
-            <p>
-              Speaks legacy <code>0x2201</code>/<code>0x8060</code> and HERO 2 <code>0x2202</code>
-              (up to 44,000 DPI, X/Y &amp; LOD) + <code>0x8061</code>, profile formats 1–5 &amp;
-              10, plus lighting across <code>0x8070</code>, <code>0x8071</code> (X PLUS onboard
-              strip &amp; timers), and <code>0x1300</code> (Proteus Core).
-            </p>
-          </article>
-          <article class="feature-card">
-            <h3>Safe Onboard Flash</h3>
-            <p>
-              Preserves every unknown byte verbatim, verifies CRC-16/CCITT-FALSE before writing,
-              retries on <code>ERR_BUSY</code> or damaged sectors, reads back every write, and
-              captures full <code>g502-hub</code> JSON backups on page load with per-setting revert.
-            </p>
-          </article>
-          <article class="feature-card">
-            <h3>Linux udev Quick Setup</h3>
-            <p>
-              Chromium on Linux needs read/write access to the mouse's <code>/dev/hidraw*</code>
-              node via <code>70-g502-hub.rules</code>.
-              <button id="welcome-toggle-udev" class="link-btn" type="button">Show udev rules ↓</button>
-            </p>
-          </article>
-        </div>
+      <!-- Main Viewport Canvas -->
+      <main class="main-wrap">
+        <!-- Dev Mode Simulator Bar (only rendered when DEV_MODE / window.G502_DEV_MODE is true) -->
+        <div id="dev-sim-host"></div>
 
-        <div id="welcome-udev-drawer" class="card udev-drawer" hidden>
-          <div class="card-head">
-            <h3>Linux udev Permission Rule (<code>/etc/udev/rules.d/70-g502-hub.rules</code>)</h3>
-            <div class="btn-row">
-              <button type="button" class="btn btn-secondary btn-sm" data-copy-udev="rule">Copy Rule</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-copy-udev="cmd">Copy Install Command</button>
+        <!-- Safety / ROM Banner (dynamically shown when mouse is running ROM profiles) -->
+        <div id="banner-area" class="banner-area"></div>
+
+        <!-- Disconnected Welcome Landing -->
+        <section id="welcome-view" class="welcome-view">
+          <div class="welcome-hero hud-frame">
+            <div class="welcome-watermark" aria-hidden="true">G502</div>
+            <div class="welcome-copy">
+              <div class="eyebrow">// ZERO INSTALL · ZERO TELEMETRY · LOCAL WEBHID</div>
+              <h2>Configure your Logitech G502 straight from the browser.</h2>
+              <p class="lead">
+                A WebHID browser rewrite of
+                <a href="https://github.com/Ahmedxsaad/g502-hub" target="_blank" rel="noopener noreferrer" class="link-btn">Ahmedxsaad/g502-hub</a>.
+                Read and write onboard flash profiles directly over HID++ 2.0 with byte-exact
+                read-modify-write, CRC-16 verification, full G-Shift layers, page-load backups, and
+                granular selective revert — 100% compatible with desktop <code>g502-hub</code>.
+              </p>
+
+              <div id="webhid-warning" class="alert alert-warn" hidden>
+                <strong>WebHID not detected in this browser.</strong>
+                Direct mouse access requires a Chromium-based browser (Chromium, Chrome, Vivaldi, Edge,
+                Brave) over <code>localhost</code> or HTTPS.
+              </div>
+
+              <div class="welcome-actions split-cta-pair">
+                <button id="welcome-connect" class="btn btn-primary btn-lg" type="button">
+                  Connect G502 via WebHID
+                </button>
+                <button id="welcome-offline-backups" class="btn btn-secondary btn-lg" type="button">
+                  Saved Backups
+                </button>
+              </div>
+              <div class="welcome-sub-action">
+                <span>Paired to an unlisted LIGHTSPEED receiver?</span>
+                <button id="welcome-connect-all" class="link-btn" type="button">Browse all Logitech HID++ devices →</button>
+              </div>
+
+              <div class="supported-strip">
+                <span class="supported-strip-label">// SUPPORTED HARDWARE</span>
+                <div class="supported-strip-items">
+                  <code>G502 X LIGHTSPEED</code>
+                  <code>G502 X</code>
+                  <code>G502 X PLUS</code>
+                  <code>G502 LIGHTSPEED</code>
+                  <code>G502 HERO</code>
+                  <code>Proteus Spectrum</code>
+                  <code>Proteus Core</code>
+                </div>
+              </div>
+            </div>
+
+            <div class="welcome-visual">
+              <div class="welcome-rays" aria-hidden="true"></div>
+              <div class="welcome-specimen-tag">
+                <span>SPECIMEN // 046D:G502 <button type="button" class="help-icon" aria-label="About USB Vendor ID" data-help="Logitech USB Vendor ID (0x046D) — G502 peripheral series.">?</button></span>
+              </div>
+              <div id="welcome-mouse-preview" class="welcome-mouse-preview"></div>
+              <div class="welcome-specimen-foot">
+                <span>HID++ 2.0 · DIRECT FLASH I/O <button type="button" class="help-icon" aria-label="About HID++ 2.0" data-help="Logitech's HID++ 2.0 binary control protocol speaking directly to onboard flash sectors over WebHID.">?</button></span>
+              </div>
             </div>
           </div>
-          <pre id="welcome-udev-code" class="code-block"></pre>
-        </div>
-      </section>
 
-      <!-- Offline Backups View (when disconnected) -->
-      <section id="offline-backups-view" class="workspace-view" hidden>
-        <div class="offline-bar">
-          <div class="btn-row">
-            <button id="btn-offline-back" class="btn btn-ghost btn-sm" type="button">← Back</button>
+          <div class="welcome-grid">
+            <article class="feature-card">
+              <div class="feature-index">#01 · PROTOCOL</div>
+              <h3>Full G502 Family Protocol</h3>
+              <p>
+                Speaks legacy <code>0x2201</code>/<code>0x8060</code> and HERO 2 <code>0x2202</code>
+                (up to 44,000 DPI, X/Y &amp; LOD) + <code>0x8061</code>
+                <button type="button" class="help-icon" aria-label="About HID++ sensor and rate features" data-help="0x2201 / 0x8060: legacy DPI (up to 25.6K) & polling features on HERO / Proteus.&#10;0x2202 / 0x8061: HERO 2 extended DPI (up to 44K, X/Y, Lift-Off Distance) & polling on G502 X firmware.">?</button>,
+                profile formats 1–5 &amp; 10, plus lighting across <code>0x8070</code>, <code>0x8071</code> (X PLUS onboard
+                strip &amp; timers), and <code>0x1300</code> (Proteus Core)
+                <button type="button" class="help-icon" aria-label="About HID++ lighting features" data-help="0x8070: 2-zone RGB (HERO / LIGHTSPEED / Proteus Spectrum).&#10;0x8071: 8-LED LIGHTSYNC strip + sleep timers & startup toggle (G502 X PLUS).&#10;0x1300: Monochrome blue DPI & logo LEDs (Proteus Core).">?</button>.
+              </p>
+            </article>
+            <article class="feature-card">
+              <div class="feature-index">#02 · INTEGRITY</div>
+              <h3>Safe Onboard Flash</h3>
+              <p>
+                Preserves every unknown byte verbatim, verifies CRC-16/CCITT-FALSE
+                <button type="button" class="help-icon" aria-label="About CRC-16/CCITT-FALSE" data-help="16-bit checksum stored in the final 2 bytes of every onboard profile sector so the mouse verifies flash integrity before loading it.">?</button>
+                before writing, retries on <code>ERR_BUSY</code>
+                <button type="button" class="help-icon" aria-label="About ERR_BUSY" data-help="HID++ error 0x05 (Busy): temporary status returned when the mouse flash controller is busy writing or waking up; retried automatically.">?</button>
+                or damaged sectors, reads back every write, and captures full <code>g502-hub</code> JSON backups on page load with per-setting revert.
+              </p>
+            </article>
+            <article class="feature-card">
+              <div class="feature-index">#03 · PERMISSIONS</div>
+              <h3>Linux udev Quick Setup</h3>
+              <p>
+                Chromium on Linux needs read/write access to the mouse's <code>/dev/hidraw*</code>
+                <button type="button" class="help-icon" aria-label="About /dev/hidraw" data-help="Linux kernel raw HID device nodes used by WebHID to send HID++ packets without root privileges.">?</button>
+                node via <code>70-g502-hub.rules</code>.
+                <button id="welcome-toggle-udev" class="link-btn" type="button">Show udev rules ↓</button>
+              </p>
+            </article>
+          </div>
+
+          <div id="welcome-udev-drawer" class="card udev-drawer" hidden>
+            <div class="card-head">
+              <h3>Linux udev Permission Rule (<code>/etc/udev/rules.d/70-g502-hub.rules</code>)</h3>
+              <div class="btn-row">
+                <button type="button" class="btn btn-secondary btn-sm" data-copy-udev="rule">Copy Rule</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-copy-udev="cmd">Copy Install Command</button>
+              </div>
+            </div>
+            <pre id="welcome-udev-code" class="code-block"></pre>
+          </div>
+        </section>
+
+        <!-- Offline Backups View (when disconnected) -->
+        <section id="offline-backups-view" class="workspace-view" hidden>
+          <div class="page-masthead hud-frame">
+            <div class="page-masthead-watermark" aria-hidden="true">BACKUPS</div>
+            <div class="page-masthead-copy">
+              <div class="eyebrow">// 06 · OFFLINE ARCHIVE</div>
+              <h2 class="page-masthead-title">Backups <span class="page-masthead-glyph" aria-hidden="true">⛁</span></h2>
+            </div>
+            <div class="page-masthead-meta">
+              <button id="btn-offline-back" class="btn btn-ghost btn-sm" type="button">← Overview</button>
+              <button id="btn-offline-connect" class="btn btn-primary btn-sm" type="button">Connect Mouse</button>
+            </div>
+          </div>
+          <div class="offline-bar">
             <span class="offline-bar-note">Offline Backups Manager — inspect, rename, import, download, or delete saved backups without connecting a mouse.</span>
           </div>
-          <button id="btn-offline-connect" class="btn btn-accent btn-sm" type="button">Connect Mouse</button>
-        </div>
-        <div id="offline-backups-panel" class="tab-panel"></div>
-      </section>
+          <div id="offline-backups-panel" class="tab-panel"></div>
+        </section>
 
-      <!-- Connected Workspace -->
-      <section id="workspace-view" class="workspace-view" hidden>
-        <nav class="tab-bar" role="tablist" aria-label="Configuration sections">
-          <button type="button" class="tab-btn is-active" role="tab" data-tab="sensitivity" aria-selected="true">
-            <span class="tab-icon">◎</span> Sensitivity
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="assignments" aria-selected="false">
-            <span class="tab-icon">⊞</span> Assignments
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="lighting" id="tab-btn-lighting" aria-selected="false">
-            <span class="tab-icon">✦</span> Lighting
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="profiles" aria-selected="false">
-            <span class="tab-icon">▤</span> Profiles
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="changes" id="tab-btn-changes" aria-selected="false">
-            <span class="tab-icon">±</span> Changes <span class="tab-count is-changes" id="changes-tab-count" hidden>0</span>
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="backups" id="tab-btn-backups" aria-selected="false">
-            <span class="tab-icon">⛁</span> Backups <span class="tab-count" id="backups-tab-count" hidden>0</span>
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="diagnostics" aria-selected="false">
-            <span class="tab-icon">⌘</span> Device Info &amp; Diagnostics
-          </button>
-        </nav>
+        <!-- Connected Workspace -->
+        <section id="workspace-view" class="workspace-view" hidden>
+          <div class="page-masthead hud-frame" id="workspace-masthead">
+            <div class="page-masthead-watermark" id="masthead-watermark" aria-hidden="true">SENSITIVITY</div>
+            <div class="page-masthead-copy">
+              <div class="eyebrow" id="masthead-eyebrow">// 01 · SENSOR &amp; DPI CURVE</div>
+              <h2 class="page-masthead-title">
+                <span id="masthead-title">Sensitivity</span>
+                <span class="page-masthead-glyph" id="masthead-glyph" aria-hidden="true">◎</span>
+              </h2>
+            </div>
+            <div class="page-masthead-meta" id="masthead-meta"></div>
+          </div>
 
-        <div id="tab-panel" class="tab-panel"></div>
-      </section>
-    </main>
+          <div id="tab-panel" class="tab-panel"></div>
+        </section>
+      </main>
+    </div>
   </div>
 
   <!-- Toast Stack -->
@@ -219,6 +336,9 @@
   <div id="modal-backdrop" class="modal-backdrop" hidden>
     <div id="modal-dialog" class="modal-dialog" role="dialog" aria-modal="true"></div>
   </div>
+
+  <!-- Global Floating Help Tooltip (for [data-help] technical tokens) -->
+  <div id="ui-tooltip" class="ui-tooltip" role="tooltip" hidden></div>
 
   <script type="module" src="./src/app.js"></script>
 </body>

@@ -151,6 +151,10 @@ const FW_TYPE_NAMES = {
   2: "hardware",
   3: "other",
   4: "sensor",
+  5: "softdevice",
+  6: "rf",
+  7: "factory",
+  8: "empty",
 };
 
 const LED_LOCATIONS = {
@@ -471,6 +475,7 @@ export class G502Device {
       const minor = r[5].toString(16).toUpperCase().padStart(2, "0");
       const build = ((r[6] << 8) | r[7]).toString(16).toUpperCase().padStart(4, "0");
       const label = `${prefix} ${major}.${minor}.B${build}`.trim();
+      const isEmpty = !prefix && major === "00" && minor === "00" && build === "0000";
       entities.push({
         index: e,
         typeCode,
@@ -480,6 +485,7 @@ export class G502Device {
         build,
         label,
         active: Boolean(r[8] & 0x01),
+        isEmpty,
       });
     }
     return entities;

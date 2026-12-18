@@ -2,6 +2,8 @@
 
 **Live app:** **https://g502-hub.dslan.at** *(open in Chromium, Chrome, Vivaldi, Edge, or Brave)*
 
+![G502 Hub Web connected to a Logitech G502 X LIGHTSPEED over WebHID](docs/screenshot-hero.png)
+
 A cross-platform, zero-build-dependency **WebHID browser rewrite / port** of [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) for Logitech G502 gaming mice.
 
 Unlike the original Linux-only desktop app, running over WebHID means it works across **Linux, Windows, and macOS** right in any Chromium-based browser — no installer, no Logitech G HUB, no background daemon, no bundler, and no telemetry. It re-implements `g502-hub`'s HID++ 2.0 protocol transport, onboard memory codecs, button maps, safety guarantees, backup/profile JSON formats, and Linux udev rules in plain browser ES modules.
@@ -165,7 +167,7 @@ As with the original `g502-hub`, this project also stands on the shoulders of th
 
 ### Mouse Product Photos
 
-Just like desktop `g502-hub`, the top-down mouse photos displayed in the UI are Logitech's official product images loaded directly from `resource.logitechg.com` by your browser. No Logitech image files are stored or redistributed in this repository.
+Just like desktop `g502-hub`, the top-down mouse photos displayed in the UI are Logitech's official product images loaded directly from `resource.logitechg.com` by your browser. No standalone Logitech product image files are bundled or served by the app itself.
 
 ## License
 

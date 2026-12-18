@@ -80,6 +80,129 @@ const initialUrlView = parseUrlViewParams(typeof location !== "undefined" ? loca
 const AUTO_SAVE_DEBOUNCE_MS = 700;
 const STAGE_COLORS = ["#38bdf8", "#06d6f0", "#10b981", "#f59e0b", "#f43f5e"];
 const COLOR_SWATCHES = ["#06d6f0", "#0088ff", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#ffffff", "#ff6b00"];
+const TAB_META = Object.freeze({
+  sensitivity: { index: "01", title: "Sensitivity", eyebrow: "// 01 · SENSOR & DPI CURVE", glyph: "◎", watermark: "SENSITIVITY" },
+  assignments: { index: "02", title: "Assignments", eyebrow: "// 02 · BUTTON MATRIX & G-SHIFT", glyph: "⊞", watermark: "ASSIGNMENTS" },
+  lighting: { index: "03", title: "Lighting", eyebrow: "// 03 · OPTICAL & RGB TELEMETRY", glyph: "✦", watermark: "LIGHTING" },
+  profiles: { index: "04", title: "Profiles", eyebrow: "// 04 · ONBOARD MEMORY SLOTS", glyph: "▤", watermark: "PROFILES" },
+  changes: { index: "05", title: "Changes", eyebrow: "// 05 · LIVE DIFF & SELECTIVE REVERT", glyph: "±", watermark: "CHANGES" },
+  backups: { index: "06", title: "Backups", eyebrow: "// 06 · FLASH SNAPSHOT ARCHIVE", glyph: "⛁", watermark: "BACKUPS" },
+  diagnostics: { index: "07", title: "Diagnostics", eyebrow: "// 07 · HID++ PROTOCOL & MATRIX", glyph: "⌘", watermark: "DIAGNOSTICS" },
+});
+
+const FW_PREFIX_HELP = Object.freeze({
+  MPM: "Mouse Main Firmware (active application firmware running on wireless/HERO 2 mice)",
+  U1: "USB Main Firmware (active application firmware running on wired Logitech mice)",
+  BL1: "Bootloader Firmware (recovery/update loader — normally inactive during regular use)",
+  BOT: "Bootloader Firmware (recovery/update loader — normally inactive during regular use)",
+  RQM: "LIGHTSPEED Receiver Firmware (radio dongle firmware)",
+  RQ: "Wireless Receiver Firmware",
+  SEN: "Optical Sensor Firmware",
+});
+
+const FEATURE_FLAG_HELP = Object.freeze({
+  obsolete: "Deprecated HID++ feature retained for backward compatibility.",
+  hidden: "Software-hidden feature not intended for standard user configuration.",
+  internal: "Internal Logitech engineering/factory feature.",
+  deactivatable: "Feature that can be temporarily deactivated by firmware.",
+});
+
+function primaryFirmwareEntity(list) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const populated = list.filter((f) => !f.isEmpty);
+  const src = populated.length > 0 ? populated : list;
+  return (
+    src.find((f) => f.type === "main" && f.active) ??
+    src.find((f) => f.active) ??
+    src.find((f) => f.type === "main") ??
+    src[0]
+  );
+}
+
+function describeFirmwareEntity(f) {
+  if (!f) return "";
+  const prefixDesc = FW_PREFIX_HELP[f.prefix] ?? `${f.prefix || "Entity"} (${f.type}) firmware`;
+  const activeTxt = f.active ? "currently running" : "inactive standby";
+  return `${f.label} — ${prefixDesc}.\nVersion ${f.version}, build B${f.build} (${f.type}, ${activeTxt}).`;
+}
+
+function describeRawBindingHelp(binding) {
+  const hex = bytesToHex(binding?.encode() ?? [0xff, 0xff, 0xff, 0xff], " ");
+  if (binding instanceof Disabled) {
+    return `Raw onboard flash bytes (${hex}): 0x80 0x00 FF FF tells the mouse firmware to suppress output completely when pressed.`;
+  }
+  if (!binding || binding instanceof Unassigned) {
+    return `Raw onboard flash bytes (${hex}): FF FF FF FF marks an unassigned slot. On G-Shift layers, unassigned falls back to the Normal layer binding.`;
+  }
+  return `Raw 4-byte onboard flash encoding (${hex}) stored verbatim inside the profile sector for "${binding.humanLabel()}".`;
+}
+
+function helpIcon(text, label = "More information") {
+  if (!text) return "";
+  return `<button type="button" class="help-icon" aria-label="${esc(label)}" data-help="${esc(text)}">?</button>`;
+}
+
+function initHelpTooltips() {
+  const tip = $("#ui-tooltip");
+  if (!tip) return;
+  let activeEl = null;
+
+  const position = (target) => {
+    const rect = target.getBoundingClientRect();
+    const pad = 10;
+    tip.style.left = "0px";
+    tip.style.top = "0px";
+    const tRect = tip.getBoundingClientRect();
+    let left = rect.left;
+    if (left + tRect.width > window.innerWidth - pad) {
+      left = Math.max(pad, window.innerWidth - tRect.width - pad);
+    }
+    let top = rect.bottom + 8;
+    if (top + tRect.height > window.innerHeight - pad) {
+      top = Math.max(pad, rect.top - tRect.height - 8);
+    }
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  };
+
+  const show = (target) => {
+    const text = target?.getAttribute("data-help");
+    if (!text) return;
+    activeEl = target;
+    tip.textContent = text;
+    tip.hidden = false;
+    position(target);
+  };
+
+  const hide = () => {
+    activeEl = null;
+    tip.hidden = true;
+  };
+
+  document.addEventListener("mouseover", (e) => {
+    const target = e.target?.closest?.("[data-help]");
+    if (!target) {
+      if (activeEl) hide();
+      return;
+    }
+    if (target !== activeEl) show(target);
+  });
+
+  document.addEventListener("mouseout", (e) => {
+    if (!activeEl) return;
+    const related = e.relatedTarget?.closest?.("[data-help]");
+    if (!related || related !== activeEl) hide();
+  });
+
+  document.addEventListener("focusin", (e) => {
+    const target = e.target?.closest?.("[data-help]");
+    if (target) show(target);
+  });
+
+  document.addEventListener("focusout", () => hide());
+  window.addEventListener("scroll", hide, true);
+  window.addEventListener("resize", hide);
+}
 const UDEV_INSTALL_CMD =
   `sudo tee /etc/udev/rules.d/70-g502-hub.rules >/dev/null <<'EOF'\n${generateUdevRules()}EOF\nsudo udevadm control --reload-rules && sudo udevadm trigger`;
 
@@ -112,6 +235,7 @@ const state = {
   ledFeature: null,
   ledZones: [],
   startupEffect8071: { supported: false, enabled: false },
+  busyLabel: "",
 
   // Onboard memory state
   usingRom: false,
@@ -163,6 +287,7 @@ const state = {
   selectedZone: 0,
   syncLedZones: false,
   isDraggingDpi: false,
+  ludicrousDpi: false,
 
   // Connection & simulator state
   simulatedPresetId: null,
@@ -418,6 +543,84 @@ function setActiveTab(tab, { pushHistory = true } = {}) {
   renderAll();
 }
 
+const ACTIVITY_BARS_HTML = `<span class="activity-bars" aria-hidden="true"><i></i><i></i><i></i></span>`;
+
+const READONLY_CONTROL_IDS = new Set([
+  "chk-trace-on",
+  "btn-trace-clear",
+  "btn-trace-copy",
+  "btn-copy-udev-rule",
+  "btn-copy-udev-cmd",
+  "backup-search-input",
+  "backup-search-clear",
+  "backup-source-select",
+  "backup-pagesize-select",
+  "chk-backup-device-only",
+  "changes-search-input",
+  "changes-search-clear",
+  "changes-pagesize-select",
+  "btn-goto-changes",
+  "btn-goto-backups",
+]);
+
+function syncBusyUi() {
+  const shell = $("#app");
+  if (shell) {
+    shell.classList.toggle("is-busy", state.busy);
+    shell.setAttribute("aria-busy", state.busy ? "true" : "false");
+  }
+
+  // Lock or restore updating controls cleanly without clobbering pre-existing disabled states
+  const scopes = [
+    $("#topbar-profile-bar"),
+    $("#autosave-controls"),
+    $("#dirty-controls"),
+    $("#tab-panel"),
+    $("#banner-area"),
+    $("#dev-sim-host"),
+  ].filter(Boolean);
+
+  if (state.busy) {
+    for (const el of [$("#btn-undo"), $("#btn-connect"), $("#btn-disconnect")]) {
+      if (el && !el.disabled) {
+        el.dataset.busyLocked = "1";
+        el.disabled = true;
+      }
+    }
+    for (const scope of scopes) {
+      for (const el of $$("button, input, select", scope)) {
+        if (
+          el.classList.contains("help-icon") ||
+          el.classList.contains("info-tip") ||
+          el.classList.contains("page-btn") ||
+          READONLY_CONTROL_IDS.has(el.id) ||
+          el.dataset.downloadBackup ||
+          el.dataset.exportSlot
+        ) {
+          continue;
+        }
+        if (!el.disabled) {
+          el.dataset.busyLocked = "1";
+          el.disabled = true;
+        }
+      }
+    }
+  } else {
+    for (const el of $$("[data-busy-locked]")) {
+      el.disabled = false;
+      delete el.dataset.busyLocked;
+    }
+  }
+
+  renderSaveStatusPill();
+}
+
+function setBusy(busy, label = "Saving…") {
+  state.busy = Boolean(busy);
+  state.busyLabel = state.busy ? label : "";
+  syncBusyUi();
+}
+
 function renderSaveStatusPill() {
   const pill = $("#save-status-pill");
   if (!pill) return;
@@ -425,10 +628,10 @@ function renderSaveStatusPill() {
     pill.hidden = true;
     return;
   }
-  if (state.saveStatus === "saving") {
+  if (state.busy || state.saveStatus === "saving") {
     pill.hidden = false;
     pill.className = "save-status-pill is-saving";
-    pill.textContent = "Saving…";
+    pill.innerHTML = `${ACTIVITY_BARS_HTML}<span>${esc(state.busyLabel || "Saving…")}</span>`;
   } else if (state.saveStatus === "pending" && state.autoSave && !state.usingRom) {
     pill.hidden = false;
     pill.className = "save-status-pill is-pending";
@@ -576,10 +779,12 @@ function renderLiveDpiPill({ pulse = false } = {}) {
   dpiPill.hidden = false;
   const dpiText = dpiVal ? `${dpiVal.toLocaleString()} DPI` : "DPI";
   const stageText = stageNum !== null ? ` · S${stageNum}` : "";
-  dpiPill.innerHTML = `<span class="live-dot" aria-hidden="true"></span>${esc(dpiText)}${esc(stageText)}`;
-  dpiPill.title = `Live on mouse — ${slotDisplayName(state.activeSlot)}${stageNum !== null ? `, Stage ${stageNum}` : ""}${
-    dpiVal ? ` (${dpiVal.toLocaleString()} DPI)` : ""
-  }`;
+  const dpiHelp = `Live hardware sensor reading on ${slotDisplayName(state.activeSlot)}${
+    stageNum !== null ? ` — active DPI stage S${stageNum} of 5` : ""
+  }${dpiVal ? ` (${dpiVal.toLocaleString()} DPI)` : ""}. Updates automatically when you press DPI buttons on the mouse.`;
+  dpiPill.innerHTML = `<span class="meta-pill-text"><span class="live-dot" aria-hidden="true"></span>${esc(dpiText)}${esc(stageText)}</span>${helpIcon(dpiHelp, "About live DPI indicator")}`;
+  dpiPill.removeAttribute("title");
+  dpiPill.removeAttribute("data-help");
   if (pulse) pulseElement(dpiPill);
 }
 
@@ -1054,7 +1259,7 @@ async function performUndo() {
   if (!state.dev || !state.connected || state.busy || state.undoStack.length === 0) return;
   const step = state.undoStack.pop();
   clearAutoSaveTimers();
-  state.busy = true;
+  setBusy(true, "Undoing…");
   updateTabBadges();
   try {
     const written = await state.dev.restoreBackup(step.backupDoc);
@@ -1068,7 +1273,7 @@ async function performUndo() {
     state.undoStack.push(step);
     toast(`Undo failed: ${err.message}`, "error", 6000);
   } finally {
-    state.busy = false;
+    setBusy(false);
     renderAll();
   }
 }
@@ -1128,8 +1333,8 @@ async function capturePageLoadBackup(dev) {
 }
 
 async function initializeUserFlashFromRom() {
-  if (!state.dev || !state.usingRom) return;
-  state.busy = true;
+  if (!state.dev || !state.usingRom || state.busy) return;
+  setBusy(true, "Initializing flash…");
   renderBanners();
   try {
     pushUndoSnapshot("Initialize user flash from factory ROM");
@@ -1139,7 +1344,7 @@ async function initializeUserFlashFromRom() {
   } catch (err) {
     toast(`Initialization failed: ${err.message}`, "error", 6000);
   } finally {
-    state.busy = false;
+    setBusy(false);
     renderAll();
   }
 }
@@ -1166,13 +1371,12 @@ async function saveChangesToMouse({ auto = false } = {}) {
   const changeLabel = describeSavedChanges(slotsToWrite, dirChanged, editReason);
   pushUndoSnapshot(changeLabel);
 
-  state.busy = true;
   state.saveStatus = "saving";
-  renderSaveStatusPill();
+  setBusy(true, "Saving to mouse…");
   const saveBtn = $("#btn-save");
   if (saveBtn) {
     saveBtn.disabled = true;
-    saveBtn.textContent = "Writing & verifying…";
+    saveBtn.innerHTML = `${ACTIVITY_BARS_HTML} Writing &amp; verifying…`;
   }
 
   let succeeded = false;
@@ -1243,7 +1447,7 @@ async function saveChangesToMouse({ auto = false } = {}) {
     state.saveStatus = "error";
     toast(`Save failed: ${err.message}`, "error", 7500);
   } finally {
-    state.busy = false;
+    setBusy(false);
     if (saveBtn) {
       saveBtn.disabled = false;
       saveBtn.innerHTML = `<span class="btn-icon">⇪</span> Save to Mouse`;
@@ -1289,7 +1493,7 @@ async function applySelectiveRevertItems(baselineEntry, items, { label = null } 
   pushUndoSnapshot(undoLabel);
 
   clearAutoSaveTimers();
-  state.busy = true;
+  setBusy(true, "Reverting changes…");
   updateTabBadges();
   try {
     const activeSector = state.directory?.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
@@ -1327,7 +1531,7 @@ async function applySelectiveRevertItems(baselineEntry, items, { label = null } 
     state.undoStack.pop();
     toast(`Revert failed: ${err.message}`, "error", 6500);
   } finally {
-    state.busy = false;
+    setBusy(false);
     renderAll();
   }
 }
@@ -1411,10 +1615,10 @@ function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", lab
       $("#modal-cancel", dialog).onclick = close;
       $("#modal-confirm", dialog).onclick = async () => {
         $("#modal-confirm", dialog).disabled = true;
-        $("#modal-confirm", dialog).textContent = "Applying & verifying…";
+        $("#modal-confirm", dialog).innerHTML = `${ACTIVITY_BARS_HTML} Applying &amp; verifying…`;
         clearAutoSaveTimers();
         pushUndoSnapshot(`${title}: ${label}`);
-        state.busy = true;
+        setBusy(true, "Applying backup…");
         try {
           const written = await state.dev.restoreBackup(backupDoc);
           close();
@@ -1432,7 +1636,7 @@ function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", lab
           close();
           toast(`Apply failed: ${err.message}`, "error", 7000);
         } finally {
-          state.busy = false;
+          setBusy(false);
           renderAll();
         }
       };
@@ -1539,6 +1743,49 @@ function renderDevSimBar() {
 
 // ---------------------------------------------------------------- Top-Level Render
 
+function setSidebarOpen(open) {
+  const sidebar = $("#sidebar");
+  const backdrop = $("#sidebar-backdrop");
+  if (!sidebar || !backdrop) return;
+  sidebar.classList.toggle("is-open", Boolean(open));
+  backdrop.hidden = !open;
+}
+
+function updateTopbarAndMasthead({ showOfflineBackups }) {
+  const crumbIndex = $("#topbar-crumb-index");
+  const crumbTitle = $("#topbar-crumb-title");
+
+  if (!state.connected) {
+    if (crumbIndex) crumbIndex.textContent = showOfflineBackups ? "// 06" : "// 00";
+    if (crumbTitle) crumbTitle.textContent = showOfflineBackups ? "Backups · Offline" : "Overview";
+    return;
+  }
+
+  const meta = TAB_META[state.activeTab] ?? TAB_META.sensitivity;
+  if (crumbIndex) crumbIndex.textContent = `// ${meta.index}`;
+  if (crumbTitle) crumbTitle.textContent = meta.title;
+
+  const wm = $("#masthead-watermark");
+  const eyebrow = $("#masthead-eyebrow");
+  const title = $("#masthead-title");
+  const glyph = $("#masthead-glyph");
+  const metaHost = $("#masthead-meta");
+
+  if (wm) wm.textContent = meta.watermark;
+  if (eyebrow) eyebrow.textContent = meta.eyebrow;
+  if (title) title.textContent = meta.title;
+  if (glyph) glyph.textContent = meta.glyph;
+  if (metaHost && state.dev) {
+    const slotTxt = state.info ? slotDisplayName(state.editingSlot) : "";
+    const connMode = state.dev.wireless ? "LIGHTSPEED" : "USB WIRED";
+    metaHost.innerHTML = `
+      <span class="masthead-chip">DEVICE <strong>${esc(state.dev.model)}</strong></span>
+      <span class="masthead-chip">LINK <strong>${esc(connMode)}</strong></span>
+      ${slotTxt ? `<span class="masthead-chip">SLOT <strong>${esc(slotTxt)}</strong></span>` : ""}
+    `;
+  }
+}
+
 function renderAll() {
   renderDevSimBar();
   renderHeader();
@@ -1551,7 +1798,30 @@ function renderAll() {
   $("#offline-backups-view").hidden = !showOfflineBackups;
   $("#workspace-view").hidden = !state.connected;
 
+  const offlineGroup = $("#sidebar-group-offline");
+  const overviewBtn = $("#nav-btn-overview");
+  const configLabel = $("#sidebar-config-label");
+  if (offlineGroup) offlineGroup.hidden = state.connected;
+  if (overviewBtn) {
+    overviewBtn.classList.toggle("is-active", !state.connected && !showOfflineBackups);
+  }
+  if (configLabel) {
+    configLabel.textContent = state.connected ? "// CONFIGURATION" : "// DEVICE MODULES (OFFLINE)";
+  }
+
+  updateTopbarAndMasthead({ showOfflineBackups });
+
   if (!state.connected) {
+    $("#tab-btn-lighting").hidden = false;
+    for (const btn of $$(".tab-btn")) {
+      const isBackups = btn.dataset.tab === "backups";
+      btn.disabled = !isBackups;
+      btn.classList.toggle("is-locked", !isBackups);
+      const active = isBackups && showOfflineBackups;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.title = isBackups ? "Open Offline Backups Manager" : "Connect a G502 mouse to access";
+    }
     if (showOfflineBackups) {
       renderBackupsTab($("#offline-backups-panel"), { offline: true });
     } else {
@@ -1560,11 +1830,14 @@ function renderAll() {
     return;
   }
 
-  // Hide Lighting tab cleanly when device has no 0x8070 ColorLedEffects
+  // Hide Lighting tab cleanly when device has no lighting zones
   const hasLighting = state.ledZones.length > 0;
   $("#tab-btn-lighting").hidden = !hasLighting;
 
   for (const btn of $$(".tab-btn")) {
+    btn.disabled = false;
+    btn.classList.remove("is-locked");
+    btn.removeAttribute("title");
     const active = btn.dataset.tab === state.activeTab;
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
@@ -1577,6 +1850,7 @@ function renderHeader() {
   const pill = $("#device-status-pill");
   const label = $("#device-status-label");
   const profileBar = $("#topbar-profile-bar");
+  const btnConnect = $("#btn-connect");
   const btnDisconnect = $("#btn-disconnect");
   const batPill = $("#battery-pill");
   const fwPill = $("#firmware-pill");
@@ -1587,11 +1861,21 @@ function renderHeader() {
   if (autoSaveChk) autoSaveChk.checked = state.autoSave;
   if (autoSaveLabel) autoSaveLabel.classList.toggle("is-default", state.autoSave);
 
+  const statusHelp = $("#device-status-help");
   if (!state.connected) {
     pill.className = "device-pill is-disconnected";
+    pill.removeAttribute("data-help");
+    if (statusHelp) {
+      statusHelp.hidden = true;
+      statusHelp.removeAttribute("data-help");
+    }
     label.textContent = "No mouse connected";
     profileBar.hidden = true;
     btnDisconnect.hidden = true;
+    if (btnConnect) {
+      btnConnect.textContent = "Connect Mouse";
+      btnConnect.className = "btn btn-primary sidebar-action-btn";
+    }
     if (autoSaveBox) autoSaveBox.hidden = true;
     $("#dirty-controls").hidden = true;
     renderLiveDpiPill();
@@ -1600,9 +1884,23 @@ function renderHeader() {
   }
 
   if (autoSaveBox) autoSaveBox.hidden = false;
+  if (btnConnect) {
+    btnConnect.textContent = "Switch Mouse";
+    btnConnect.className = "btn btn-secondary sidebar-action-btn";
+  }
 
   const connTag = state.dev.wireless ? `Wireless #${state.dev.index}` : "USB Wired";
   pill.className = "device-pill is-connected";
+  pill.removeAttribute("data-help");
+  if (statusHelp) {
+    statusHelp.hidden = false;
+    statusHelp.setAttribute(
+      "data-help",
+      state.dev.wireless
+        ? `Connected over LIGHTSPEED wireless receiver at HID++ device slot #${state.dev.index} (receivers address paired devices at slots 1–6).`
+        : "Connected directly over USB cable (HID++ corded device index 0xFF)."
+    );
+  }
   label.textContent = `${state.dev.model} · ${connTag}`;
   profileBar.hidden = false;
   btnDisconnect.hidden = false;
@@ -1623,17 +1921,31 @@ function renderHeader() {
 
   if (state.battery) {
     batPill.hidden = false;
-    batPill.textContent = `${state.battery.charging ? "⚡" : "🔋"} ${state.battery.percent}%`;
-    batPill.title = state.battery.status;
+    batPill.removeAttribute("title");
+    batPill.removeAttribute("data-help");
+    const batHelp = `Battery level: ${state.battery.percent}% (${state.battery.status}). Reported live by the mouse over HID++ battery telemetry.`;
+    batPill.innerHTML = `<span class="meta-pill-text">${state.battery.charging ? "⚡" : "🔋"} ${state.battery.percent}%</span>${helpIcon(batHelp, "About battery telemetry")}`;
   } else {
     batPill.hidden = true;
+    batPill.innerHTML = "";
   }
 
-  if (state.firmware.length > 0) {
+  const primaryFw = primaryFirmwareEntity(state.firmware);
+  if (primaryFw) {
     fwPill.hidden = false;
-    fwPill.textContent = state.firmware[0].label;
+    fwPill.removeAttribute("title");
+    fwPill.removeAttribute("data-help");
+    const populatedFw = state.firmware.filter((f) => !f.isEmpty);
+    const emptyFwCount = state.firmware.length - populatedFw.length;
+    const allEntities = populatedFw
+      .map((f) => `• ${f.label} (${FW_PREFIX_HELP[f.prefix]?.split(" (")[0] ?? f.type}${f.active ? ", active" : ""})`)
+      .join("\n");
+    const emptyNote = emptyFwCount > 0 ? `\n(${emptyFwCount} unused firmware table slots omitted)` : "";
+    const fwHelp = `${describeFirmwareEntity(primaryFw)}${populatedFw.length > 1 ? `\n\nFirmware entities (0x0003):\n${allEntities}${emptyNote}` : ""}`;
+    fwPill.innerHTML = `<span class="meta-pill-text">${esc(primaryFw.label)}</span>${helpIcon(fwHelp, "About firmware version")}`;
   } else {
     fwPill.hidden = true;
+    fwPill.innerHTML = "";
   }
 
   updateDirtyHeader({ edited: false });
@@ -1704,6 +2016,7 @@ function renderActiveTab() {
       renderDiagnosticsTab(panel);
       break;
   }
+  if (state.busy) syncBusyUi();
 }
 
 // ---------------------------------------------------------------- TAB 1: SENSITIVITY
@@ -1722,13 +2035,123 @@ function logPercentToDpi(pct, min, max) {
   return Math.exp(lo + (clamped / 100) * (hi - lo));
 }
 
+function factoryDefaultDpiStops(min, max, segments) {
+  const romStops = state.romProfiles[0]?.dpiLevels().map((l) => l.dpi) ?? [];
+  const raw = romStops.length > 0 ? romStops : [400, 800, 1600, 3200, 6400];
+  return [...new Set(raw.map((v) => snapDpi(v, segments)).filter((v) => v >= min && v <= max))];
+}
+
+function buildDpiVernierTicks(min, max, segments, majorTicks, defaultStops) {
+  // Stepped DPI ruler aligned directly to the mouse sensor's hardware step segments:
+  //   - Generates clean human stepped stops scaling with each sensor band (~10x fine HERO 2 steps,
+  //     always exact multiples of the sensor's hardware step so values like 113 DPI never appear on the slider).
+  //   - Every stepped stop renders as a tick mark on the rail AND acts as an exact drag detent stop!
+  //   - Tiers:
+  //       4 = mouse's 5 factory-default ROM DPI stops (strongest cyan + caps)
+  //       3 = labeled anchor landmarks (100, 200, 400, 800, 1.6k, 3.2k, 6.4k, 12.8k, 25.6k, 44k)
+  //       2 = major round stops (200, 500, 1000, 1200, 2000, 2400, 4000, 5000, 8000, 10k, 16k, 20k, 32k)
+  //       1 = intermediate landmarks (150, 300, 600, 700, 900, 1400, 1800, 2800, 3600, 4400, 5600, 6000, ...)
+  //       0 = every remaining stepped slider stop
+  const tierMap = new Map();
+  const addStop = (rawVal, tier) => {
+    const val = snapDpi(rawVal, segments);
+    if (val < min || val > max) return;
+    const prev = tierMap.get(val);
+    if (prev === undefined || tier > prev) tierMap.set(val, tier);
+  };
+
+  // Build stepped stops scaled cleanly with the sensor's hardware steps per band
+  const sliderBands = [
+    [100, 200, 10],
+    [200, 500, 20],
+    [500, 1000, 50],
+    [1000, 2000, 100],
+    [2000, 5000, 200],
+    [5000, 6400, 200],
+    [6400, 10000, 400],
+    [10000, 20000, 1000],
+    [20000, 32000, 1000],
+    [32000, 44000, 2000],
+  ];
+
+  for (const [bandLo, bandHi, targetStep] of sliderBands) {
+    const lo = Math.max(min, bandLo);
+    const hi = Math.min(max, bandHi);
+    if (lo > hi) continue;
+    const hwStep = stepForDpi(lo, segments);
+    // Always use an exact multiple of the sensor's hardware step in this band
+    const effectiveStep = Math.max(hwStep, Math.ceil(targetStep / hwStep) * hwStep);
+    const first = Math.ceil(lo / effectiveStep) * effectiveStep;
+    for (let v = first; v <= hi; v += effectiveStep) {
+      addStop(v, 0);
+    }
+  }
+
+  // Tier 1: intermediate logical landmarks
+  for (const v of [
+    150, 300, 600, 700, 900, 1400, 1800, 2800, 3600, 4400, 4800, 5600, 6000, 7200, 8800, 9600, 12000, 14000, 18000,
+    24000, 28000, 36000, 40000,
+  ]) {
+    addStop(v, 1);
+  }
+
+  // Tier 2: round landmark stops
+  for (const v of [200, 500, 1000, 1200, 2000, 2400, 4000, 5000, 8000, 10000, 16000, 20000, 32000]) {
+    addStop(v, 2);
+  }
+
+  // Tier 3: labeled anchor marks
+  for (const v of majorTicks) {
+    addStop(v, 3);
+  }
+
+  // Tier 4: the mouse's 5 factory-default ROM DPI stops
+  for (const v of defaultStops) {
+    addStop(v, 4);
+  }
+
+  // Deduplicate ultra-close stops (e.g. 12800 vs 13000 in Ludicrous mode) keeping the higher-tier stop
+  const sorted = [...tierMap.entries()]
+    .map(([dpi, tier]) => ({ dpi, tier, pct: dpiToLogPercent(dpi, min, max) }))
+    .sort((a, b) => a.pct - b.pct);
+
+  const kept = [];
+  const minVisualGapPct = 0.52;
+  for (const item of sorted) {
+    const prev = kept[kept.length - 1];
+    if (prev && item.pct - prev.pct < minVisualGapPct) {
+      if (item.tier > prev.tier) kept[kept.length - 1] = item;
+    } else {
+      kept.push(item);
+    }
+  }
+  return kept;
+}
+
+const SENSIBLE_MAX_DPI = 6400;
+
 function renderSensitivityTab(panel) {
   const profile = currentProfile();
-  const { min, max, segments, lod, hasLod } = state.dpiInfo;
+  const { min, max: sensorMax, segments, lod, hasLod } = state.dpiInfo;
 
-  const ticks = [100, 400, 800, 1600, 3200, 6400, 12800, 25600, 44000].filter((t) => t >= min && t <= max);
+  // Normal rail covers the sensible 100 – 6,400 DPI range; Ludicrous Mode unlocks the full sensor ceiling
+  const hasLudicrousRange = sensorMax > SENSIBLE_MAX_DPI;
+  const profileHasHighDpi = profile.dpiLevels().some((l) => l.dpi > SENSIBLE_MAX_DPI);
+  if (profileHasHighDpi && hasLudicrousRange) {
+    state.ludicrousDpi = true;
+  }
+  const ludicrousActive = hasLudicrousRange && state.ludicrousDpi;
+  const max = ludicrousActive ? sensorMax : Math.min(sensorMax, SENSIBLE_MAX_DPI);
+
+  const anchorCandidates = ludicrousActive
+    ? [100, 400, 800, 1600, 3200, 6400, 12800, 25600, 44000]
+    : [100, 200, 400, 800, 1600, 3200, 6400];
+  const ticks = anchorCandidates.filter((t) => t >= min && t <= max);
   if (!ticks.includes(min)) ticks.unshift(min);
   if (!ticks.includes(max)) ticks.push(max);
+  const defaultStops = factoryDefaultDpiStops(min, max, segments);
+  const defaultStopSet = new Set(defaultStops);
+  const vernierTicks = buildDpiVernierTicks(min, max, segments, ticks, defaultStops);
 
   const isLiveProfile = state.editingSlot === state.activeSlot;
 
@@ -1758,6 +2181,23 @@ function renderSensitivityTab(panel) {
           <span class="dpi-handle-tip">${val}${tags ? " " + tags : ""}</span>
         </div>
       `;
+    })
+    .join("");
+
+  // Bidirectional symmetric half-heights around y=17 (center of 34px SVG):
+  //   T0: 3.5 -> T1: 5.5 -> T2: 8 -> T3: 10.5 -> T4 (5 factory defaults): 14.5 + top/bottom caps
+  const tierHalfLen = [3.5, 5.5, 8, 10.5, 14.5];
+  const railTicksHtml = vernierTicks
+    .map(({ pct, tier }) => {
+      const half = tierHalfLen[tier] ?? 3.5;
+      const x = `${pct.toFixed(3)}%`;
+      const y1 = (17 - half).toFixed(1);
+      const y2 = (17 + half).toFixed(1);
+      const line = `<line class="tick-t${tier}" data-tick-pct="${pct.toFixed(3)}" x1="${x}" x2="${x}" y1="${y1}" y2="${y2}" />`;
+      if (tier === 4) {
+        return `${line}<circle class="tick-default-cap" cx="${x}" cy="${y1}" r="1.5" /><circle class="tick-default-cap" cx="${x}" cy="${y2}" r="1.5" />`;
+      }
+      return line;
     })
     .join("");
 
@@ -1815,7 +2255,9 @@ function renderSensitivityTab(panel) {
                   <input type="number" data-dpi-input="${i}" value="${val}" min="${min}" max="${max}" ${state.usingRom ? "disabled" : ""} />
                   <button type="button" data-dpi-step="1" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Increase by ${stepHere} DPI">+</button>
                 </div>
-                <div class="dpi-stage-meta">step ${stepHere} DPI</div>
+                <div class="dpi-stage-meta">
+                  step ${stepHere} DPI${helpIcon("Hardware sensor DPI granularity at this range. HERO 2 uses finer steps at low DPI (e.g. 5 DPI) and wider steps at very high DPI.", "About DPI step size")}
+                </div>
                 <div class="dpi-stage-chips">
                   <button type="button" class="chip-toggle ${isDefault ? "is-default" : ""}" data-set-default="${i}" ${state.usingRom ? "disabled" : ""} title="Default DPI stage when profile loads">
                     ★ Default
@@ -1875,8 +2317,8 @@ function renderSensitivityTab(panel) {
     ? `
       <div class="switch-row" style="margin-top:10px">
         <div>
-          <strong>Lift-Off Distance (LOD)</strong>
-          <div style="font-size:12px;color:var(--text-2)">Sensor tracking height reported by <code>0x2202</code></div>
+          <strong>Lift-Off Distance (LOD)${helpIcon("How high you can lift the mouse off the mousepad before the optical sensor stops tracking (Low / Med / High).", "About Lift-Off Distance")}</strong>
+          <div style="font-size:12px;color:var(--text-2)">Sensor tracking height reported by <code>0x2202</code>${helpIcon("HID++ feature 0x2202 (ExtendedAdjustableDpi): controls sensor DPI and Lift-Off Distance on HERO 2 firmware.", "About 0x2202")}</div>
         </div>
         <div class="segmented">
           ${[
@@ -1901,14 +2343,50 @@ function renderSensitivityTab(panel) {
           <div>
             <h3>DPI Stages — ${esc(slotDisplayName(state.editingSlot))}</h3>
             <p class="card-sub">
-              Logarithmic track (${min.toLocaleString()} – ${max.toLocaleString()} DPI, piecewise snapping via <code>${esc(state.dpiInfo.featureName)}</code>). Drag handles or edit stages below; click a stage badge on the active profile to switch to it.
+              Logarithmic track (${min.toLocaleString()} – ${max.toLocaleString()} DPI${
+                hasLudicrousRange && !ludicrousActive ? ` · sensor max ${sensorMax.toLocaleString()}` : ""
+              }, piecewise snapping via <code>${esc(state.dpiInfo.featureName)}</code>${helpIcon("Logitech HID++ 2.0 sensor feature used to query valid DPI steps and apply live sensor sensitivity.", "About DPI feature")}). Drag handles or edit stages below; click a stage badge on the active profile to switch to it.
             </p>
           </div>
         </div>
 
         <div class="dpi-track-wrap">
+          <div class="dpi-track-header">
+            <div class="dpi-scale-readout">
+              RAIL SCALE: <strong>${min.toLocaleString()} – ${max.toLocaleString()} DPI</strong>
+              ${ludicrousActive ? `<span style="color:var(--amber);margin-left:8px">// LUDICROUS</span>` : ""}
+            </div>
+            ${
+              hasLudicrousRange
+                ? `
+                  <div class="dpi-ludicrous-toggle ${ludicrousActive ? "is-active" : ""}">
+                    <span>Ludicrous DPI (${sensorMax >= 1000 ? `${(sensorMax / 1000).toFixed(sensorMax % 1000 === 0 ? 0 : 1)}K` : sensorMax})</span>
+                    <label class="switch" title="${
+                      profileHasHighDpi
+                        ? "A DPI stage in this profile exceeds 6,400 DPI — lower it first to return to the 100–6,400 scale"
+                        : `Expand slider beyond 6,400 DPI up to ${sensorMax.toLocaleString()} DPI`
+                    }">
+                      <input type="checkbox" id="chk-ludicrous-dpi" ${ludicrousActive ? "checked" : ""} ${
+                        profileHasHighDpi ? "disabled" : ""
+                      } />
+                      <span class="switch-slider"></span>
+                    </label>
+                    ${helpIcon(
+                      `Normal mode focuses the slider on the sensible 100 – 6,400 DPI range for finer visual spacing. Toggle Ludicrous Mode to unlock the full sensor ceiling (${sensorMax.toLocaleString()} DPI). Slider drags click cleanly onto sensor-scaled steps; hold Shift while dragging for raw single-step hardware precision.`,
+                      "About Ludicrous DPI mode"
+                    )}
+                  </div>
+                `
+                : ""
+            }
+          </div>
           <div class="dpi-track" id="dpi-track">
             <div class="dpi-track-rail" id="dpi-track-rail">
+              <div class="dpi-rail-glow" id="dpi-rail-glow" aria-hidden="true"></div>
+              <svg class="dpi-rail-svg" width="100%" height="34" aria-hidden="true">${railTicksHtml}</svg>
+              <div class="dpi-hover-cursor" id="dpi-hover-cursor" aria-hidden="true">
+                <span class="dpi-hover-tip" id="dpi-hover-tip"></span>
+              </div>
               ${handlesHtml}
             </div>
           </div>
@@ -1925,7 +2403,7 @@ function renderSensitivityTab(panel) {
             <div>
               <h3>Polling Rate</h3>
               <p class="card-sub">
-                Saved in profile byte 0 (${currentProfileHz} Hz / ${profile.reportIntervalMs} ms) · Feature <code>${esc(state.rateInfo.featureName)}</code>
+                Saved in profile byte 0 (${currentProfileHz} Hz / ${profile.reportIntervalMs} ms)${helpIcon("Byte 0 of each onboard profile sector stores the USB/wireless polling interval in milliseconds (1 ms = 1000 Hz, 2 ms = 500 Hz, 4 ms = 250 Hz, 8 ms = 125 Hz).", "About profile byte 0")} · Feature <code>${esc(state.rateInfo.featureName)}</code>${helpIcon("Logitech HID++ 2.0 feature used to query supported USB/LIGHTSPEED polling rates.", "About report rate feature")}
               </p>
             </div>
           </div>
@@ -1957,7 +2435,7 @@ function renderSensitivityTab(panel) {
 
   // Bind Sensitivity events
   const applyDpiChange = (stageIdx, rawValue, { rerender = true } = {}) => {
-    if (state.usingRom) return;
+    if (state.usingRom || state.busy) return;
     ensureSlotSeeded(state.editingSlot);
     const p = currentProfile();
     const snapped = snapDpi(rawValue, segments);
@@ -1966,11 +2444,128 @@ function renderSensitivityTab(panel) {
     if (rerender) renderSensitivityTab(panel);
   };
 
-  // Draggable handles on log-scale rail
+  // Draggable handles on log-scale rail + live hover rail glow, reticle, snapped DPI tooltip & vernier wave
+  const track = $("#dpi-track", panel);
   const rail = $("#dpi-track-rail", panel);
+  const railGlow = $("#dpi-rail-glow", panel);
+  const hoverCursor = $("#dpi-hover-cursor", panel);
+  const hoverTip = $("#dpi-hover-tip", panel);
+  const tierBaseWidth = [0.65, 0.8, 0.95, 1.15, 1.65];
+  const tickLines = $$(".dpi-rail-svg line[data-tick-pct]", rail).map((el) => {
+    const tierMatch = el.getAttribute("class")?.match(/tick-t(\d)/);
+    const tier = tierMatch ? Number(tierMatch[1]) : 0;
+    return {
+      el,
+      pct: Number(el.dataset.tickPct),
+      baseWidth: tierBaseWidth[tier] ?? 0.65,
+    };
+  });
+  const handleEls = $$(".dpi-handle", rail);
+
+  // Stepped slider snapping during drag: locks crisply onto the nearest rail step (scaled to sensor steps).
+  // Holding Shift while dragging bypasses the stepped stops for raw 1-step sensor precision.
+  const resolveDraggedStep = (pct, { bypassSteps = false } = {}) => {
+    if (bypassSteps || vernierTicks.length === 0) {
+      const raw = logPercentToDpi(pct, min, max);
+      const snapped = snapDpi(raw, segments);
+      return { dpi: snapped, pct: dpiToLogPercent(snapped, min, max), tier: 0 };
+    }
+    let best = vernierTicks[0];
+    let bestDist = Math.abs(pct - best.pct);
+    for (let i = 1; i < vernierTicks.length; i++) {
+      const d = Math.abs(pct - vernierTicks[i].pct);
+      if (d < bestDist) {
+        bestDist = d;
+        best = vernierTicks[i];
+      }
+    }
+    return best;
+  };
+
+  const updateRailLighting = (pct) => {
+    const t = Math.min(1, Math.max(0, pct / 100));
+    // Goldilocks brightness ramp: clearly visible at 100 DPI (0.44), ramping smoothly to crisp cyan at 44k DPI (1.0)
+    const intensity = 0.44 + Math.pow(t, 1.15) * 0.56;
+    if (railGlow) {
+      railGlow.style.setProperty("--hover-x", `${pct.toFixed(2)}%`);
+      railGlow.style.setProperty("--hover-intensity", intensity.toFixed(3));
+      railGlow.classList.add("is-visible");
+    }
+    const radiusPct = 4.8;
+    for (const item of tickLines) {
+      const dist = Math.abs(item.pct - pct);
+      if (dist < radiusPct) {
+        const factor = Math.cos((dist / radiusPct) * (Math.PI / 2));
+        const scaleY = (1 + factor * 0.38).toFixed(3);
+        const widthPx = (item.baseWidth + factor * 0.52).toFixed(2);
+        const tickAlpha = Math.min(0.98, (0.48 + t * 0.46) * (0.65 + factor * 0.48)).toFixed(2);
+        item.el.style.transform = `scaleY(${scaleY})`;
+        item.el.style.strokeWidth = `${widthPx}px`;
+        item.el.style.stroke = `rgba(74, 224, 248, ${tickAlpha})`;
+      } else {
+        if (item.el.style.transform) item.el.style.transform = "";
+        if (item.el.style.strokeWidth) item.el.style.strokeWidth = "";
+        if (item.el.style.stroke) item.el.style.stroke = "";
+      }
+    }
+  };
+
+  const clearHoverWave = () => {
+    if (railGlow) railGlow.classList.remove("is-visible");
+    if (hoverCursor) hoverCursor.classList.remove("is-visible");
+    for (const item of tickLines) {
+      if (item.el.style.transform) item.el.style.transform = "";
+      if (item.el.style.strokeWidth) item.el.style.strokeWidth = "";
+      if (item.el.style.stroke) item.el.style.stroke = "";
+    }
+  };
+
+  if (track && rail && hoverCursor && hoverTip) {
+    track.addEventListener("pointermove", (ev) => {
+      if (state.busy) {
+        clearHoverWave();
+        return;
+      }
+      if (state.isDraggingDpi) return;
+      const onHandle = Boolean(ev.target?.closest?.(".dpi-handle"));
+      const rect = rail.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = Math.min(100, Math.max(0, ((ev.clientX - rect.left) / rect.width) * 100));
+      const { dpi: previewDpi } = resolveDraggedStep(pct, { bypassSteps: ev.shiftKey });
+
+      updateRailLighting(pct);
+
+      const cursorPx = (pct / 100) * rect.width;
+      const nearStage =
+        onHandle ||
+        handleEls.some((h) => {
+          const hRect = h.getBoundingClientRect();
+          const hCenter = hRect.left - rect.left + hRect.width / 2;
+          return Math.abs(cursorPx - hCenter) < 48;
+        });
+
+      if (nearStage) {
+        hoverCursor.classList.remove("is-visible");
+      } else {
+        hoverCursor.style.left = `${pct.toFixed(2)}%`;
+        const isDef = defaultStopSet.has(previewDpi);
+        const stepHere = stepForDpi(previewDpi, segments);
+        hoverTip.innerHTML = `${previewDpi.toLocaleString()} DPI<span class="dpi-hover-tip-sub">${
+          isDef ? "DEFAULT" : `±${stepHere}`
+        }</span>`;
+        hoverCursor.classList.add("is-visible");
+      }
+    });
+
+    track.addEventListener("pointerleave", () => {
+      if (!state.isDraggingDpi) clearHoverWave();
+    });
+  }
+
   for (const handle of $$(".dpi-handle", rail)) {
     handle.addEventListener("pointerdown", (e) => {
-      if (state.usingRom) return;
+      if (state.usingRom || state.busy) return;
+      if (hoverCursor) hoverCursor.classList.remove("is-visible");
       e.preventDefault();
       const stageIdx = Number(handle.dataset.stage);
       handle.setPointerCapture(e.pointerId);
@@ -1980,14 +2575,15 @@ function renderSensitivityTab(panel) {
       const input = $(`[data-dpi-input="${stageIdx}"]`, panel);
 
       let lastSnapped = currentProfile().dpi[stageIdx];
+      updateRailLighting(dpiToLogPercent(lastSnapped, min, max));
       const onMove = (ev) => {
         const rect = rail.getBoundingClientRect();
-        const pct = ((ev.clientX - rect.left) / rect.width) * 100;
-        const raw = logPercentToDpi(pct, min, max);
-        const snapped = snapDpi(raw, segments);
+        const pct = Math.min(100, Math.max(0, ((ev.clientX - rect.left) / rect.width) * 100));
+        const { dpi: snapped, pct: snappedPct, tier } = resolveDraggedStep(pct, { bypassSteps: ev.shiftKey });
+        updateRailLighting(snappedPct);
+        handle.classList.toggle("is-detent", tier >= 3);
         if (snapped !== lastSnapped) {
           lastSnapped = snapped;
-          const snappedPct = dpiToLogPercent(snapped, min, max);
           handle.style.left = `${snappedPct.toFixed(2)}%`;
           if (tip) tip.textContent = String(snapped);
           if (input) input.value = String(snapped);
@@ -1998,7 +2594,8 @@ function renderSensitivityTab(panel) {
       };
       const onUp = () => {
         state.isDraggingDpi = false;
-        handle.classList.remove("is-dragging");
+        handle.classList.remove("is-dragging", "is-detent");
+        clearHoverWave();
         handle.removeEventListener("pointermove", onMove);
         handle.removeEventListener("pointerup", onUp);
         handle.removeEventListener("pointercancel", onUp);
@@ -2009,6 +2606,18 @@ function renderSensitivityTab(panel) {
       handle.addEventListener("pointerup", onUp);
       handle.addEventListener("pointercancel", onUp);
     });
+  }
+
+  const ludicrousChk = $("#chk-ludicrous-dpi", panel);
+  if (ludicrousChk) {
+    ludicrousChk.onchange = () => {
+      if (profileHasHighDpi && !ludicrousChk.checked) {
+        ludicrousChk.checked = true;
+        return;
+      }
+      state.ludicrousDpi = ludicrousChk.checked;
+      renderSensitivityTab(panel);
+    };
   }
 
   for (const btn of $$("[data-dpi-step]", panel)) {
@@ -2166,13 +2775,12 @@ function renderAssignmentsTab(panel) {
     .map(({ slot, meta }) => {
       const b = layerBindings[slot];
       const isSelected = slot === state.selectedSlot;
+      const tip = `${meta.name} (Hardware slot ${slot} — ${meta.description})`;
+      const compactName = meta.name.replace(/^G\d+\s*·\s*/i, "");
       return `
-        <div class="button-row ${isSelected ? "is-selected" : ""} ${state.gshiftLayer ? "is-gshift" : ""}" data-row-slot="${slot}">
+        <div class="button-row ${isSelected ? "is-selected" : ""} ${state.gshiftLayer ? "is-gshift" : ""}" data-row-slot="${slot}" title="${esc(tip)}">
           <span class="btn-badge">${esc(meta.badge)}</span>
-          <div>
-            <div style="font-weight:600;font-size:13px">${esc(meta.name)}</div>
-            <div style="font-size:11px;color:var(--text-3)">Hardware slot ${slot} · ${esc(meta.description)}</div>
-          </div>
+          <span class="button-row-name">${esc(compactName)}</span>
           <span class="binding-pill kind-${b?.type ?? "unassigned"}">${esc(b?.humanLabel() ?? "Not set")}</span>
         </div>
       `;
@@ -2216,12 +2824,12 @@ function renderAssignmentsTab(panel) {
       </div>
 
       <div class="stack-lg">
-        <div class="card">
+        <div class="card assignments-panel-card">
           <div class="card-head">
             <div>
               <h3>Button Assignments — ${esc(slotDisplayName(state.editingSlot))}</h3>
               <p class="card-sub">
-                Model layout: <code>${esc(state.dev.model)}</code> (${positions === HERO_POSITIONS ? "HERO slot map" : "G502 X slot map"})
+                Model layout: <code>${esc(state.dev.model)}</code> (${positions === HERO_POSITIONS ? "HERO slot map" : "G502 X slot map"}${helpIcon(positions === HERO_POSITIONS ? "HERO / LIGHTSPEED / Proteus flash button slot ordering (slots 0–10 map to physical G1–G9 and wheel tilts)." : "G502 X family flash button slot ordering: swaps several hardware slot indices (G5/G6/G7/G8/wheel tilts) compared to older HERO models.", "About button slot map")})
               </p>
             </div>
             <span class="slot-tag">${state.gshiftLayer ? "G-SHIFT LAYER" : "PRIMARY LAYER"}</span>
@@ -2372,7 +2980,7 @@ function renderBindingEditorHtml(meta, binding) {
       <div class="switch-row">
         <div>
           <strong>Switch directly to Profile Slot</strong>
-          <div style="font-size:12px;color:var(--text-2)">Special function <code>0x0D</code> (profile-select)</div>
+          <div style="font-size:12px;color:var(--text-2)">Special function <code>0x0D</code> (profile-select)${helpIcon("Logitech HID++ onboard button special code 0x0D: jumps directly to a specific onboard profile slot (1–5) instead of cycling.", "About 0x0D")}</div>
         </div>
         <div class="btn-row">
           ${Array.from({ length: state.info.profileCount }, (_, i) => i + 1)
@@ -2402,6 +3010,7 @@ function renderBindingEditorHtml(meta, binding) {
     }>
           Unassigned / Pass-through (<code>FF FF FF FF</code>)
         </button>
+        ${helpIcon("Raw 4-byte onboard flash codes:\n• 80 00 FF FF — explicitly disables the button (blocks output).\n• FF FF FF FF — leaves the slot unassigned (on G-Shift layers, falls back to the Normal layer binding).", "About Disable and Unassigned flash codes")}
       </div>
       <p style="font-size:12px;color:var(--text-2);margin:10px 0 0">
         On G-Shift layers, <strong>Unassigned</strong> falls back to the button's Normal action, while <strong>Disabled</strong> blocks output completely.
@@ -2417,7 +3026,7 @@ function renderBindingEditorHtml(meta, binding) {
           <p class="card-sub">Current: <strong>${esc(binding?.humanLabel() ?? "Not set")}</strong> · Raw: <code>${bytesToHex(
             binding?.encode() ?? [0xff, 0xff, 0xff, 0xff],
             " "
-          )}</code></p>
+          )}</code>${helpIcon(describeRawBindingHelp(binding), "About raw binding bytes")}</p>
         </div>
       </div>
       ${macroNotice}
@@ -2441,7 +3050,7 @@ function renderBindingEditorHtml(meta, binding) {
 }
 
 function setSelectedButtonBinding(newBinding) {
-  if (state.usingRom) return;
+  if (state.usingRom || state.busy) return;
   ensureSlotSeeded(state.editingSlot);
   const p = currentProfile();
   if (state.gshiftLayer) {
@@ -2715,7 +3324,7 @@ function renderLighting8071Tab(panel) {
         <div class="card-head" style="margin-bottom:0">
           <div>
             <h3>RGB Strip Lighting — ${esc(slotDisplayName(state.editingSlot))}</h3>
-            <p class="card-sub">Feature <code>0x8071 RgbEffects</code> + Onboard Format 5 (8-LED LIGHTSYNC strip)</p>
+            <p class="card-sub">Feature <code>0x8071 RgbEffects</code> + Onboard Format 5 (8-LED LIGHTSYNC strip)${helpIcon("HID++ feature 0x8071 controls the G502 X PLUS 8-LED LIGHTSYNC strip and startup config. Onboard Format 5 stores active effects, idle lighting, and dim/sleep timers inside each 255-byte profile sector.", "About 0x8071 and Format 5")}</p>
           </div>
         </div>
 
@@ -2930,7 +3539,7 @@ function renderLighting8071Tab(panel) {
             <div class="lighting-section-box">
               <div class="lighting-section-head">
                 <div>
-                  <div class="lighting-section-title">Device Startup Animation (<code>0x8071</code> NvConfig)</div>
+                  <div class="lighting-section-title">Device Startup Animation (<code>0x8071</code> NvConfig)${helpIcon("Non-volatile device configuration inside HID++ feature 0x8071 (function 3): toggles the wake/power-on LED sweep globally across all profiles.", "About 0x8071 NvConfig")}</div>
                   <div style="font-size:12px;color:var(--text-2);margin-top:2px">
                     Firmware wake/power-on animation stored globally on the mouse across all profiles.
                   </div>
@@ -3168,7 +3777,7 @@ function renderLighting1300Tab(panel) {
         <div class="card-head" style="margin-bottom:0">
           <div>
             <h3>Blue LED Control — ${esc(state.dev.model)}</h3>
-            <p class="card-sub">Feature <code>0x1300 LedControl</code> (${state.ledZones.length} monochrome blue LED zones)</p>
+            <p class="card-sub">Feature <code>0x1300 LedControl</code> (${state.ledZones.length} monochrome blue LED zones)${helpIcon("HID++ feature 0x1300 (LedControl): hardware controller for the G502 Proteus Core's monochrome blue DPI and G logo LEDs.", "About 0x1300 LedControl")}</p>
           </div>
         </div>
 
@@ -3306,7 +3915,7 @@ function renderLighting8070Tab(panel) {
         <div class="card-head" style="margin-bottom:0">
           <div>
             <h3>RGB Lighting — ${esc(slotDisplayName(state.editingSlot))}</h3>
-            <p class="card-sub">Feature <code>0x8070 ColorLedEffects</code> (${state.ledZones.length} zones)</p>
+            <p class="card-sub">Feature <code>0x8070 ColorLedEffects</code> (${state.ledZones.length} zones)${helpIcon("HID++ feature 0x8070 (ColorLedEffects): controls the 2-zone RGB lighting (DPI indicator + G logo) on HERO, LIGHTSPEED, and Proteus Spectrum.", "About 0x8070 ColorLedEffects")}</p>
           </div>
         </div>
 
@@ -3509,7 +4118,7 @@ function renderProfilesTab(panel) {
             <span class="slot-tag ${isActive ? "is-live" : ""}">SLOT ${slot}${isActive ? " · ACTIVE" : ""}</span>
             ${isEditing ? `<span class="slot-tag" style="color:var(--accent)">EDITING</span>` : ""}
             ${isDirty ? `<span class="slot-tag" style="color:var(--amber)">MODIFIED</span>` : ""}
-            ${isEmpty ? `<span class="slot-tag">BLANK FLASH</span>` : ""}
+            ${isEmpty ? `<span class="slot-tag">BLANK FLASH${helpIcon("This user flash sector has never been written (erased 0xFF bytes). Editing it seeds a clean copy from factory ROM automatically.", "About Blank Flash")}</span>` : ""}
           </div>
           <label class="switch" title="Include slot ${slot} in G9 profile cycle">
             <input type="checkbox" data-slot-enabled="${slot}" ${enabled ? "checked" : ""} ${
@@ -3520,7 +4129,7 @@ function renderProfilesTab(panel) {
         </div>
 
         <div>
-          <label style="font-size:11px;color:var(--text-3);display:block;margin-bottom:4px">Profile Name (max 24 UTF-16 chars)</label>
+          <label style="font-size:11px;color:var(--text-3);display:block;margin-bottom:4px">Profile Name (max 24 UTF-16 chars${helpIcon("Onboard flash allocates 48 bytes (24 UTF-16LE code units) per profile slot for the profile label.", "About UTF-16 profile name limit")})</label>
           <input type="text" class="field-input" maxlength="24" data-slot-name="${slot}"
             value="${esc(p?.label ?? "")}" placeholder="Profile ${slot} (default)" ${state.usingRom ? "disabled" : ""} />
         </div>
@@ -3859,7 +4468,7 @@ function openSnapshotNowModal({ onSaved = null } = {}) {
     initialValue: defaultLabel,
     confirmLabel: "Snapshot Now",
     onSubmit: async (val, close) => {
-      state.busy = true;
+      setBusy(true, "Snapshotting…");
       try {
         const doc = await state.dev.dumpBackup();
         state.latestBackupDoc = doc;
@@ -3884,7 +4493,7 @@ function openSnapshotNowModal({ onSaved = null } = {}) {
         close();
         toast(`Snapshot failed: ${err.message}`, "error");
       } finally {
-        state.busy = false;
+        setBusy(false);
         renderAll();
       }
     },
@@ -4956,45 +5565,52 @@ function renderDiagnosticsTab(panel) {
         <div class="card-head">
           <div>
             <h3>Hardware Identity &amp; Onboard Geometry</h3>
-            <p class="card-sub">Live HID++ 2.0 discovery &amp; <code>0x8100 getDescription</code></p>
+            <p class="card-sub">Live HID++ 2.0 discovery &amp; <code>0x8100 getDescription</code>${helpIcon("HID++ feature 0x8100 (OnboardProfiles) function 0: reports the mouse's flash sector count, byte size, profile format version, and physical button capabilities.", "About 0x8100 getDescription")}</p>
           </div>
         </div>
         <div class="kv-grid">
           <div class="kv-box"><div class="k">Model</div><div class="v">${esc(state.dev.model)}</div></div>
-          <div class="kv-box"><div class="k">Device Name (0x0005)</div><div class="v">${esc(state.name)}</div></div>
-          <div class="kv-box"><div class="k">Profile Device ID</div><div class="v">${esc(state.dev.deviceId)}</div></div>
-          <div class="kv-box"><div class="k">USB VID:PID</div><div class="v">046d:${state.dev.productId.toString(16).padStart(4, "0")}</div></div>
-          <div class="kv-box"><div class="k">Connection</div><div class="v">${state.dev.wireless ? `Wireless (idx ${state.dev.index})` : "USB Wired (0xFF)"}</div></div>
-          <div class="kv-box"><div class="k">HID++ Protocol</div><div class="v">HID++ ${esc(proto)}</div></div>
-          <div class="kv-box"><div class="k">Profile Format</div><div class="v">${info.profileFormat} (0x${info.profileFormat.toString(16).toUpperCase().padStart(2, "0")}) ${info.isSupportedFormat ? "✓" : "⚠"}</div></div>
-          <div class="kv-box"><div class="k">Flash Geometry</div><div class="v">${info.sectorCount} × ${info.sectorSize} B (${info.profileCount} user / ${info.romProfileCount} ROM)</div></div>
-          <div class="kv-box"><div class="k">Mechanical Layout</div><div class="v">0x${info.mechanicalLayout.toString(16).toUpperCase().padStart(2, "0")} (${info.hasGshift ? "G-Shift" : "No G-Shift"}, ${info.hasDpiShift ? "DPI-Shift" : "No DPI-Shift"})</div></div>
+          <div class="kv-box"><div class="k">Device Name (0x0005)${helpIcon("Marketing name string read directly from mouse firmware via HID++ feature 0x0005 (GetDeviceNameType).", "About Device Name")}</div><div class="v">${esc(state.name)}</div></div>
+          <div class="kv-box"><div class="k">Profile Device ID${helpIcon("Canonical Logitech USB Vendor:Product ID stored inside g502-hub backup & .g502profile JSON files to identify the exact mouse model.", "About Profile Device ID")}</div><div class="v">${esc(state.dev.deviceId)}</div></div>
+          <div class="kv-box"><div class="k">USB VID:PID${helpIcon("USB Vendor ID (046d = Logitech) and Product ID of the connected USB cable or LIGHTSPEED wireless receiver.", "About USB VID:PID")}</div><div class="v">046d:${state.dev.productId.toString(16).padStart(4, "0")}</div></div>
+          <div class="kv-box"><div class="k">Connection${helpIcon(state.dev.wireless ? `Wireless pairing slot #${state.dev.index} on the LIGHTSPEED receiver (receivers address paired devices at indices 1–6).` : "Direct USB cable connection (HID++ uses special device index 0xFF for corded devices).", "About Connection index")}</div><div class="v">${state.dev.wireless ? `Wireless (idx ${state.dev.index})` : "USB Wired (0xFF)"}</div></div>
+          <div class="kv-box"><div class="k">HID++ Protocol${helpIcon("Logitech HID++ wire protocol version reported by Root feature 0x0000 ping (4.2 / 4.5 are modern HID++ 2.0 revisions).", "About HID++ Protocol")}</div><div class="v">HID++ ${esc(proto)}</div></div>
+          <div class="kv-box"><div class="k">Profile Format${helpIcon("Binary layout version of each onboard profile sector in flash (formats 1–5 & 10 are supported byte-for-byte).", "About Profile Format")}</div><div class="v">${info.profileFormat} (0x${info.profileFormat.toString(16).toUpperCase().padStart(2, "0")}) ${info.isSupportedFormat ? "✓" : "⚠"}</div></div>
+          <div class="kv-box"><div class="k">Flash Geometry${helpIcon("Total onboard flash sectors × bytes per sector (plus how many writable user profile slots and factory read-only ROM profiles exist).", "About Flash Geometry")}</div><div class="v">${info.sectorCount} × ${info.sectorSize} B (${info.profileCount} user / ${info.romProfileCount} ROM)</div></div>
+          <div class="kv-box"><div class="k">Mechanical Layout${helpIcon("Bitmask reported by 0x8100 indicating hardware support for G-Shift secondary layers and DPI-Shift (sniper) buttons.", "About Mechanical Layout")}</div><div class="v">0x${info.mechanicalLayout.toString(16).toUpperCase().padStart(2, "0")} (${info.hasGshift ? "G-Shift" : "No G-Shift"}, ${info.hasDpiShift ? "DPI-Shift" : "No DPI-Shift"})</div></div>
           <div class="kv-box"><div class="k">Battery</div><div class="v">${state.battery ? `${state.battery.percent}% (${esc(state.battery.status)})` : "None (wired)"}</div></div>
-          <div class="kv-box"><div class="k">DPI Feature</div><div class="v">${esc(state.dpiInfo.featureName)}</div></div>
-          <div class="kv-box"><div class="k">Report Rate Feature</div><div class="v">${esc(state.rateInfo.featureName)}</div></div>
+          <div class="kv-box"><div class="k">DPI Feature${helpIcon("HID++ feature controlling sensor DPI stages and capabilities (0x2201 = legacy up to 25.6K; 0x2202 = HERO 2 up to 44K + LOD).", "About DPI Feature")}</div><div class="v">${esc(state.dpiInfo.featureName)}</div></div>
+          <div class="kv-box"><div class="k">Report Rate Feature${helpIcon("HID++ feature controlling USB/wireless polling rate (0x8060 = legacy; 0x8061 = HERO 2 extended report rates).", "About Report Rate Feature")}</div><div class="v">${esc(state.rateInfo.featureName)}</div></div>
         </div>
       </div>
 
       <div class="grid-2">
         <div class="card">
-          <div class="card-head"><h3>Firmware Entities (<code>0x0003</code>)</h3></div>
+          <div class="card-head"><h3>Firmware Entities (<code>0x0003</code>)${helpIcon("HID++ feature 0x0003 (FirmwareVersion): lists each firmware image on the mouse (e.g. MPM = active main firmware, BL1 = bootloader, RQM = receiver).", "About Firmware Entities")}</h3></div>
           <table class="data-table">
             <thead><tr><th>#</th><th>Type</th><th>Version</th><th>Active</th></tr></thead>
             <tbody>
               ${state.firmware
+                .filter((f) => !f.isEmpty)
                 .map(
-                  (f) => `<tr><td class="mono">${f.index}</td><td>${esc(f.type)}</td><td class="mono">${esc(f.label)}</td><td>${f.active ? "Yes" : "—"}</td></tr>`
+                  (f) => `<tr><td class="mono">${f.index}</td><td>${esc(f.type)}</td><td class="mono">${esc(f.label)}${helpIcon(describeFirmwareEntity(f), `About ${f.label}`)}</td><td>${f.active ? "Yes" : "—"}</td></tr>`
                 )
                 .join("")}
             </tbody>
           </table>
+          ${(() => {
+            const emptyCount = state.firmware.filter((f) => f.isEmpty).length;
+            return emptyCount > 0
+              ? `<div style="margin-top:10px;font-family:var(--font-mono);font-size:11px;color:var(--text-3)">+ ${emptyCount} unused reserved firmware table slots (type 8 · 00.00.B0000)</div>`
+              : "";
+          })()}
         </div>
 
         <div class="card">
           <div class="card-head">
             <div>
               <h3>Live HID++ Traffic Log</h3>
-              <p class="card-sub">Browser equivalent of <code>G502HUB_TRACE=1</code></p>
+              <p class="card-sub">Browser equivalent of <code>G502HUB_TRACE=1</code>${helpIcon("Shows raw HID++ 2.0 hex packets in real time:\n• > TX = packet sent from browser to mouse\n• < RX = reply or live hardware event from mouse", "About HID++ Trace Log")}</p>
             </div>
             <div class="btn-row">
               <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
@@ -5015,12 +5631,12 @@ function renderDiagnosticsTab(panel) {
         <div class="card-head">
           <div>
             <h3>HID++ Feature Table (${state.features.length} features)</h3>
-            <p class="card-sub">Hidden engineering &amp; DFU features (<code>0x00C2</code>, <code>0x18xx</code>, <code>0x1Exx</code>) are strictly blocked in code.</p>
+            <p class="card-sub">Hidden engineering &amp; DFU features (<code>0x00C2</code>, <code>0x18xx</code>, <code>0x1Exx</code>)${helpIcon("Blocked safety denylist:\n• 0x00C2 — DFUControl2 (firmware flashing / bootloader mode)\n• 0x18xx — Logitech factory manufacturing & calibration tests\n• 0x1Exx — Internal engineering & debug features", "About blocked safety features")} are strictly blocked in code.</p>
           </div>
         </div>
         <div style="overflow-x:auto">
           <table class="data-table">
-            <thead><tr><th>Idx</th><th>Feature ID</th><th>Name</th><th>Ver</th><th>Flags / Safety</th></tr></thead>
+            <thead><tr><th>Idx</th><th>Feature ID${helpIcon("16-bit Logitech HID++ 2.0 feature identifier mapped to its runtime table index (Idx).", "About Feature ID")}</th><th>Name</th><th>Ver</th><th>Flags / Safety${helpIcon("Feature flags reported by the mouse:\n• hidden — non-user feature\n• internal — factory/engineering feature\n• obsolete — legacy compatibility feature\n• BLOCKED — refused in code for hardware safety", "About Feature Flags")}</th></tr></thead>
             <tbody>
               ${state.features
                 .map(
@@ -5083,15 +5699,19 @@ function renderDiagnosticsTab(panel) {
                   const rxTxt = m.receivers.length
                     ? `rx: ${m.receivers.map((p) => p.toString(16).padStart(4, "0")).join(", ")}`
                     : "";
-                  const rxTitle = m.receivers
-                    .map((p) => `046d:${p.toString(16).padStart(4, "0")} — ${LIGHTSPEED_RECEIVERS[p] ?? "LIGHTSPEED"}`)
-                    .join("\n");
+                  const pidHelpLines = [
+                    ...m.cable.map((p) => `046d:${p.toString(16).padStart(4, "0")} — USB cable PID`),
+                    ...m.nodes.map((p) => `046d:${p.toString(16).padStart(4, "0")} — Linux wireless child hidraw node PID`),
+                    ...m.receivers.map(
+                      (p) => `046d:${p.toString(16).padStart(4, "0")} — ${LIGHTSPEED_RECEIVERS[p] ?? "LIGHTSPEED receiver"}`
+                    ),
+                  ].join("\n");
                   const isCurrent = state.dev?.modelInfo?.deviceId === m.deviceId;
                   return `
                     <tr ${isCurrent ? 'style="background:rgba(6,214,240,0.08)"' : ""}>
                       <td><strong>${esc(m.name)}</strong>${isCurrent ? ' <span class="badge-flag">Connected</span>' : ""}</td>
-                      <td class="mono" style="font-size:11.5px" ${rxTitle ? `title="${esc(rxTitle)}"` : ""}>
-                        ${esc(cableTxt)}${nodeTxt ? ` · ${esc(nodeTxt)}` : ""}${rxTxt ? `<br /><span style="color:var(--text-2)">${esc(rxTxt)}</span>` : ""}
+                      <td class="mono" style="font-size:11.5px">
+                        ${esc(cableTxt)}${nodeTxt ? ` · ${esc(nodeTxt)}` : ""}${helpIcon(pidHelpLines, `USB and receiver PIDs for ${m.name}`)}${rxTxt ? `<br /><span style="color:var(--text-2)">${esc(rxTxt)}</span>` : ""}
                       </td>
                       <td>${esc(m.sensorSummary)}</td>
                       <td>${esc(m.profilesSummary)}</td>
@@ -5208,9 +5828,46 @@ function initApp() {
     };
   }
 
-  // Tabs
+  // Mobile sidebar drawer controls
+  const sidebarToggleBtn = $("#btn-sidebar-toggle");
+  const sidebarCloseBtn = $("#btn-sidebar-close");
+  const sidebarBackdrop = $("#sidebar-backdrop");
+  if (sidebarToggleBtn) sidebarToggleBtn.onclick = () => setSidebarOpen(true);
+  if (sidebarCloseBtn) sidebarCloseBtn.onclick = () => setSidebarOpen(false);
+  if (sidebarBackdrop) sidebarBackdrop.onclick = () => setSidebarOpen(false);
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") setSidebarOpen(false);
+  });
+
+  // Offline Overview nav button
+  const overviewBtn = $("#nav-btn-overview");
+  if (overviewBtn) {
+    overviewBtn.onclick = () => {
+      if (state.connected) return;
+      state.offlineBackupsOpen = false;
+      state.activeTab = "sensitivity";
+      setSidebarOpen(false);
+      syncUrlParams({ push: true });
+      renderAll();
+    };
+  }
+
+  // Sidebar Tabs
   for (const btn of $$(".tab-btn")) {
-    btn.onclick = () => setActiveTab(btn.dataset.tab, { pushHistory: true });
+    btn.onclick = () => {
+      if (!state.connected) {
+        if (btn.dataset.tab === "backups") {
+          state.offlineBackupsOpen = true;
+          state.activeTab = "backups";
+          setSidebarOpen(false);
+          syncUrlParams({ push: true });
+          renderAll();
+        }
+        return;
+      }
+      setSidebarOpen(false);
+      setActiveTab(btn.dataset.tab, { pushHistory: true });
+    };
   }
 
   // Browser Back / Forward navigation syncs tab & Changes / Backups filters/page
@@ -5266,6 +5923,7 @@ function initApp() {
   };
   window.connectSimulatedG502 = (presetId) => connectSimulatedModel(presetId);
 
+  initHelpTooltips();
   renderAll();
   // Auto-connect any G502 previously granted permission in this browser
   tryAutoConnectWebHid();

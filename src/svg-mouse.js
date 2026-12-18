@@ -375,19 +375,21 @@ export function renderMouseSvg({
               const { x, y, anchorX, anchorY } = hs.callout;
               badgeSvg = `
                 <line class="hotspot-leader" x1="${x + 42}" y1="${y}" x2="${anchorX}" y2="${anchorY}" />
-                <circle class="hotspot-anchor" cx="${anchorX}" cy="${anchorY}" r="6.5" />
+                <rect class="hotspot-anchor" x="${anchorX - 5}" y="${anchorY - 5}" width="10" height="10" transform="rotate(45 ${anchorX} ${anchorY})" />
                 <g class="hotspot-badge-pill">
-                  <rect x="${x - 42}" y="${y - 24}" width="84" height="48" rx="18" />
-                  <text x="${x}" y="${y + 8}" text-anchor="middle">${escapeXml(meta.badge)}</text>
+                  <rect x="${x - 42}" y="${y - 22}" width="84" height="44" rx="0" />
+                  <text x="${x}" y="${y + 7}" text-anchor="middle">${escapeXml(meta.badge)}</text>
                 </g>
               `;
             } else if (hs.badge) {
               const { x, y } = hs.badge;
               const isArrow = meta.badge.length === 1;
+              const size = isArrow ? 40 : 48;
+              const half = size / 2;
               badgeSvg = `
                 <g class="hotspot-badge-dot ${isArrow ? "is-arrow" : ""}">
-                  <circle cx="${x}" cy="${y}" r="${isArrow ? 23 : 27}" />
-                  <text x="${x}" y="${y + (isArrow ? 9 : 8)}" text-anchor="middle">${escapeXml(meta.badge)}</text>
+                  <rect x="${x - half}" y="${y - half}" width="${size}" height="${size}" rx="0" />
+                  <text x="${x}" y="${y + (isArrow ? 9 : 7)}" text-anchor="middle">${escapeXml(meta.badge)}</text>
                 </g>
               `;
             }
@@ -438,8 +440,18 @@ export function renderMouseSvg({
         </filter>
       </defs>
 
-      <!-- Soft ambient studio halo behind Logitech product photo -->
+      <!-- Soft ambient studio halo & faint optical calibration axes behind Logitech product photo -->
       <circle cx="${photo.halo.cx}" cy="${photo.halo.cy}" r="${photo.halo.r}" fill="url(#mouseHalo-${uid})" />
+      ${
+        mode !== "plain"
+          ? `
+            <g class="specimen-reticle" pointer-events="none" opacity="0.22">
+              <line x1="${photo.halo.cx}" y1="0" x2="${photo.halo.cx}" y2="${photo.height}" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6 10" />
+              <line x1="0" y1="${photo.halo.cy}" x2="${photo.width}" y2="${photo.halo.cy}" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6 10" />
+            </g>
+          `
+          : ""
+      }
 
       <!-- Real top-down Logitech product photo (loaded directly from resource.logitechg.com) -->
       <image
