@@ -13,6 +13,7 @@ import {
   HERO_POSITIONS,
   KEYS,
   LED_1300_MODES,
+  LIGHTSPEED_RECEIVERS,
   MODIFIERS,
   MODIFIER_LABELS,
   buttonMetaForSlot,
@@ -894,9 +895,9 @@ async function connectFirstResponding(hidDevices, { silent = false } = {}) {
   return null;
 }
 
-async function connectWebHid() {
+async function connectWebHid({ includeAllLogitech = false } = {}) {
   try {
-    const hidDevices = await requestWebHidDevices();
+    const hidDevices = await requestWebHidDevices({ includeAllLogitech });
     if (!hidDevices.length) return; // user cancelled chooser
     if (state.dev) await disconnectDevice(true);
     toast("Connecting to mouse over WebHID…", "info", 2200);
@@ -5077,16 +5078,21 @@ function renderDiagnosticsTab(panel) {
               <thead><tr><th>Model</th><th>USB / Wireless PIDs</th><th>Sensor &amp; DPI</th><th>Profiles</th><th>Lighting</th><th>Battery</th></tr></thead>
               <tbody>
                 ${ALL_MODELS.map((m) => {
-                  const pids = [
-                    ...m.cable.map((p) => p.toString(16).padStart(4, "0")),
-                    ...m.nodes.map((p) => `${p.toString(16).padStart(4, "0")} (node)`),
-                    ...m.receivers.map((p) => `${p.toString(16).padStart(4, "0")} (rx)`),
-                  ].join(", ");
+                  const cableTxt = m.cable.map((p) => p.toString(16).padStart(4, "0")).join(", ");
+                  const nodeTxt = m.nodes.map((p) => `${p.toString(16).padStart(4, "0")} (node)`).join(", ");
+                  const rxTxt = m.receivers.length
+                    ? `rx: ${m.receivers.map((p) => p.toString(16).padStart(4, "0")).join(", ")}`
+                    : "";
+                  const rxTitle = m.receivers
+                    .map((p) => `046d:${p.toString(16).padStart(4, "0")} — ${LIGHTSPEED_RECEIVERS[p] ?? "LIGHTSPEED"}`)
+                    .join("\n");
                   const isCurrent = state.dev?.modelInfo?.deviceId === m.deviceId;
                   return `
                     <tr ${isCurrent ? 'style="background:rgba(6,214,240,0.08)"' : ""}>
                       <td><strong>${esc(m.name)}</strong>${isCurrent ? ' <span class="badge-flag">Connected</span>' : ""}</td>
-                      <td class="mono" style="font-size:11.5px">${esc(pids)}</td>
+                      <td class="mono" style="font-size:11.5px" ${rxTitle ? `title="${esc(rxTitle)}"` : ""}>
+                        ${esc(cableTxt)}${nodeTxt ? ` · ${esc(nodeTxt)}` : ""}${rxTxt ? `<br /><span style="color:var(--text-2)">${esc(rxTxt)}</span>` : ""}
+                      </td>
                       <td>${esc(m.sensorSummary)}</td>
                       <td>${esc(m.profilesSummary)}</td>
                       <td>${esc(m.lightingSummary)}</td>
@@ -5124,9 +5130,10 @@ function renderDiagnosticsTab(panel) {
 
 function initApp() {
   // Header controls
-  $("#btn-connect").onclick = connectWebHid;
-  $("#welcome-connect").onclick = connectWebHid;
-  $("#btn-offline-connect").onclick = connectWebHid;
+  $("#btn-connect").onclick = () => connectWebHid();
+  $("#welcome-connect").onclick = () => connectWebHid();
+  $("#welcome-connect-all").onclick = () => connectWebHid({ includeAllLogitech: true });
+  $("#btn-offline-connect").onclick = () => connectWebHid();
   $("#btn-disconnect").onclick = () => disconnectDevice(false);
   $("#btn-save").onclick = () => saveChangesToMouse({ auto: false });
   $("#btn-revert").onclick = revertChanges;

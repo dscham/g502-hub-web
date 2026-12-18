@@ -396,11 +396,32 @@ test("Model resolution and udev rule generation cover all 7 G502 models & receiv
   assert.equal(resolveModel(0xc098).name, "G502 X LIGHTSPEED");
   assert.deepEqual(resolveModel(0xc098).positions, X_POSITIONS);
   assert.equal(resolveModel(0xc547, "G502 X PLUS").name, "G502 X PLUS");
+  assert.equal(resolveModel(0xc545, "G502 X PLUS").name, "G502 X PLUS");
+  assert.equal(resolveModel(0xc539, "G502 LIGHTSPEED Wireless Gaming Mouse").name, "G502 LIGHTSPEED");
   assert.equal(resolveModel(0xc53a, "G502 LIGHTSPEED Wireless Gaming Mouse").name, "G502 LIGHTSPEED");
+  // Unlisted future receiver PID resolves longest-name match first (G502 X PLUS != G502 X!)
+  assert.equal(resolveModel(0xc55f, "G502 X PLUS").name, "G502 X PLUS");
+  assert.equal(resolveModel(0xc55f, "G502 X LIGHTSPEED").name, "G502 X LIGHTSPEED");
   assert.deepEqual(resolveModel(0xc08b).positions, HERO_POSITIONS);
 
   const udev = generateUdevRules();
-  for (const pid of ["c08b", "c332", "c07d", "c08d", "c098", "c099", "c095", "c53a", "c547"]) {
+  for (const pid of [
+    "c08b",
+    "c332",
+    "c07d",
+    "c08d",
+    "c098",
+    "c099",
+    "c095",
+    "c539",
+    "c53a",
+    "c53f",
+    "c541",
+    "c543",
+    "c545",
+    "c547",
+    "c54d",
+  ]) {
     assert.ok(udev.includes(`ATTRS{idProduct}=="${pid}"`), `udev missing PID ${pid}`);
   }
   for (const node of ["407F", "409F", "4099"]) {

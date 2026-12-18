@@ -26,6 +26,20 @@ export const HERO_BUTTONS = Object.freeze([
   { heroSlot: 10, key: "tilt-left", badge: "‹", short: "Tilt L", name: "Wheel tilt left", description: "Scroll wheel tilt left" },
 ]);
 
+export const LIGHTSPEED_RECEIVERS = Object.freeze({
+  0xc539: "LIGHTSPEED (G502 LIGHTSPEED / G Pro)",
+  0xc53a: "POWERPLAY Wireless Charging Pad",
+  0xc53f: "LIGHTSPEED 1.1",
+  0xc541: "LIGHTSPEED 1.6 (G915 2:1)",
+  0xc543: "LIGHTSPEED 1.2",
+  0xc545: "LIGHTSPEED 1.5 (G915 TKL / G715 2:1)",
+  0xc547: "LIGHTSPEED 1.3 (G502 X / G515 / PRO X TKL 2:1)",
+  0xc54d: "LIGHTSPEED 1.4 (Gen-2 / 2:1)",
+});
+
+export const X_RECEIVER_PIDS = Object.freeze([0xc547, 0xc53a, 0xc545, 0xc54d, 0xc541, 0xc543]);
+export const LIGHTSPEED_GEN1_RECEIVER_PIDS = Object.freeze([0xc539, 0xc53a, 0xc53f]);
+
 export const ALL_MODELS = Object.freeze([
   {
     name: "G502 HERO",
@@ -88,7 +102,7 @@ export const ALL_MODELS = Object.freeze([
     batterySummary: "0x1001 Voltage",
     cable: [0xc08d],
     nodes: [0x407f],
-    receivers: [0xc53a],
+    receivers: LIGHTSPEED_GEN1_RECEIVER_PIDS,
     deviceName: "G502 LIGHTSPEED Wireless Gaming Mouse",
   },
   {
@@ -104,7 +118,7 @@ export const ALL_MODELS = Object.freeze([
     batterySummary: "0x1004 Unified",
     cable: [0xc098],
     nodes: [0x409f],
-    receivers: [0xc547, 0xc53a],
+    receivers: X_RECEIVER_PIDS,
     deviceName: "G502 X LIGHTSPEED",
   },
   {
@@ -136,7 +150,7 @@ export const ALL_MODELS = Object.freeze([
     batterySummary: "0x1004 Unified",
     cable: [0xc095],
     nodes: [0x4099],
-    receivers: [0xc547, 0xc53a],
+    receivers: X_RECEIVER_PIDS,
     deviceName: "G502 X PLUS",
   },
 ]);
@@ -161,6 +175,19 @@ for (const model of ALL_MODELS) {
   }
 }
 
+const MODELS_BY_NAME_LENGTH_DESC = Object.freeze(
+  [...ALL_MODELS].sort((a, b) => b.name.length - a.name.length)
+);
+
+export function isG502DeviceName(reportedName) {
+  if (!reportedName) return false;
+  const lower = String(reportedName).toLowerCase();
+  if (/\bg502\b/.test(lower)) return true;
+  return ALL_MODELS.some(
+    (m) => lower === m.deviceName.toLowerCase() || lower === m.name.toLowerCase()
+  );
+}
+
 export function resolveModel(productId, reportedName = null) {
   if (MODELS_BY_PID.has(productId)) {
     return MODELS_BY_PID.get(productId);
@@ -170,7 +197,8 @@ export function resolveModel(productId, reportedName = null) {
     if (reportedName) {
       if (byReceiver.has(reportedName)) return byReceiver.get(reportedName);
       const lower = reportedName.toLowerCase();
-      for (const [k, m] of byReceiver.entries()) {
+      const sorted = [...byReceiver.entries()].sort((a, b) => b[0].length - a[0].length);
+      for (const [k, m] of sorted) {
         if (lower.includes(k.toLowerCase()) || k.toLowerCase().includes(lower)) {
           return m;
         }
@@ -180,8 +208,8 @@ export function resolveModel(productId, reportedName = null) {
   }
   if (reportedName) {
     const lower = reportedName.toLowerCase();
-    for (const m of ALL_MODELS) {
-      if (lower.includes(m.name.toLowerCase()) || lower === m.deviceName.toLowerCase()) {
+    for (const m of MODELS_BY_NAME_LENGTH_DESC) {
+      if (lower === m.deviceName.toLowerCase() || lower.includes(m.name.toLowerCase())) {
         return m;
       }
     }

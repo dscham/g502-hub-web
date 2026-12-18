@@ -30,15 +30,30 @@ Every Logitech G502 model is supported with full onboard DPI, report rate, 11-bu
 
 | Model | USB Cable PID | Wireless Node PID | Receiver PID(s) | Sensor & DPI | Onboard Profiles | Button Map | Lighting | Battery |
 |---|---|---|---|---|---|---|---|---|
-| **G502 X LIGHTSPEED** | `046d:c098` | `046d:409f` | `c547`, `c53a`\* | HERO 25K / HERO 2 up to 44K (`0x2201` / `0x2202`) | 5 × 255 B (fmt 3 / 10) | G502 X | None *(no RGB hardware)* | `0x1004` Unified |
-| **G502 X** (wired) | `046d:c099` | — | — | HERO 25K (`0x2201`) | 5 × 255 B (fmt 4) | G502 X | None *(no RGB hardware)* | Wired |
-| **G502 X PLUS** | `046d:c095` | `046d:4099` | `c547`, `c53a`\* | HERO 25K / HERO 2 up to 44K (`0x2201` / `0x2202` + LOD) | 5 × 255 B (fmt 5) | G502 X | **`0x8071` Onboard RGB Strip** *(Off, Fixed, Breathing, Cycle, Color Wave, Pulsar Point, Neutron Null, idle timers & startup toggle)* | `0x1004` Unified |
-| **G502 LIGHTSPEED** | `046d:c08d` | `046d:407f` | `c53a`\* | HERO 25K (`0x2201`) | 5 × 255 B (fmt 3) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | `0x1001` Voltage |
-| **G502 HERO** | `046d:c08b` | — | — | HERO 25K (`0x2201`) | 5 × 255 B (fmt 2) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | Wired |
-| **G502 Proteus Spectrum** | `046d:c332` | — | — | PMW3366 12K (`0x2201`) | 3 × 256 B (fmt 2) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | Wired |
-| **G502 Proteus Core** | `046d:c07d` | — | — | PMW3366 12K (`0x2201`) | 3 × 256 B (fmt 1) | HERO | **`0x1300` Blue LEDs** *(DPI & G Logo: Off, On, Breathing)* | Wired |
+| **G502 X LIGHTSPEED** | `046d:c098` | `046d:409f` | `c547`, `c53a`, `c545`, `c54d`, `c541`, `c543` | HERO 25K / HERO 2 up to 44K (`0x2201` / `0x2202`) | 5 × 255 B (fmt 3 / 10) | G502 X | None *(no RGB hardware)* | `0x1004` Unified |
+| **G502 X** (wired) | `046d:c099` | — *(wired only)* | — *(wired only)* | HERO 25K (`0x2201`) | 5 × 255 B (fmt 4) | G502 X | None *(no RGB hardware)* | Wired |
+| **G502 X PLUS** | `046d:c095` | `046d:4099` | `c547`, `c53a`, `c545`, `c54d`, `c541`, `c543` | HERO 25K / HERO 2 up to 44K (`0x2201` / `0x2202` + LOD) | 5 × 255 B (fmt 5) | G502 X | **`0x8071` Onboard RGB Strip** *(Off, Fixed, Breathing, Cycle, Color Wave, Pulsar Point, Neutron Null, idle timers & startup toggle)* | `0x1004` Unified |
+| **G502 LIGHTSPEED** | `046d:c08d` | `046d:407f` | `c539`, `c53a`, `c53f` | HERO 25K (`0x2201`) | 5 × 255 B (fmt 3) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | `0x1001` Voltage |
+| **G502 HERO** | `046d:c08b` | — *(wired only)* | — *(wired only)* | HERO 25K (`0x2201`) | 5 × 255 B (fmt 2) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | Wired |
+| **G502 Proteus Spectrum** | `046d:c332` | — *(wired only)* | — *(wired only)* | PMW3366 12K (`0x2201`) | 3 × 256 B (fmt 2) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | Wired |
+| **G502 Proteus Core** | `046d:c07d` | — *(wired only)* | — *(wired only)* | PMW3366 12K (`0x2201`) | 3 × 256 B (fmt 1) | HERO | **`0x1300` Blue LEDs** *(DPI & G Logo: Off, On, Breathing)* | Wired |
 
-*\* `046d:c53a` covers both the G502 LIGHTSPEED receiver and the Logitech POWERPLAY (1st-gen) charging mousepad's built-in receiver.*
+### Supported LIGHTSPEED & POWERPLAY Receivers
+
+The default WebHID picker filters strictly to G502 cables, wireless child nodes, and all known Logitech LIGHTSPEED / POWERPLAY receivers (hiding unrelated office Unifying `c52b`/`c532`, Logi Bolt `c548`, and Nano `c52f`/`c534` dongles). On 2:1 multi-device keyboard receivers, `probeDeviceIndex()` inspects `DeviceName (0x0005)` across slots `1–6` so paired keyboards (e.g. G915 TKL) or POWERPLAY pads are skipped cleanly.
+
+| Receiver PID | Role / Hardware |
+|---|---|
+| `046d:c539` | Bundled G502 LIGHTSPEED / G Pro Wireless LIGHTSPEED receiver |
+| `046d:c53a` | Logitech POWERPLAY (1st-gen) charging mousepad built-in receiver |
+| `046d:c53f` | LIGHTSPEED 1.1 receiver |
+| `046d:c541` | LIGHTSPEED 1.6 receiver (G915 2:1) |
+| `046d:c543` | LIGHTSPEED 1.2 receiver |
+| `046d:c545` | LIGHTSPEED 1.5 receiver (G915 TKL / G715 2:1 multi-device) |
+| `046d:c547` | Bundled G502 X LIGHTSPEED & G502 X PLUS receiver (also G515 / PRO X TKL 2:1) |
+| `046d:c54d` | LIGHTSPEED 1.4 Gen-2 / 2:1 receiver |
+
+*Using a newer or unlisted LIGHTSPEED receiver?* Click **Browse all Logitech HID++ devices →** on the Welcome screen to open WebHID for any `046d` `0xFF00` device — the app still verifies `DeviceName` identifies a G502 before connecting.
 
 > **Hardware testing note:** Direct hardware testing was performed on a physical **G502 X LIGHTSPEED** (`MPM 30.01.B0019`). Support for **G502 X PLUS** (`0x8071` / format 5 onboard lighting), **G502 Proteus Core** (`0x1300`), and the remaining G502 models is implemented from verified real-device wire captures & G HUB dumps and covered by automated protocol tests — real-hardware feedback via issues is very welcome.
 
@@ -65,9 +80,15 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0003:046D:407F.*", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0003:046D:409F.*", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0003:046D:4099.*", TAG+="uaccess"
-# Receivers
+# LIGHTSPEED & POWERPLAY receivers
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c539", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c53a", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c53f", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c547", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c545", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c54d", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c541", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c543", TAG+="uaccess"
 EOF
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```

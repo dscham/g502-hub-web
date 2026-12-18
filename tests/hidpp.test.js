@@ -274,16 +274,20 @@ test("webHidFilters restricts picker strictly to G502 models & LIGHTSPEED receiv
   const filters = webHidFilters();
   const pids = new Set(filters.map((f) => f.productId));
   assert.equal(filters.every((f) => f.vendorId === 0x046d && f.usagePage === 0xff00), true);
-  // G502 X LIGHTSPEED cable, child node, and LIGHTSPEED receivers included
+  // G502 X LIGHTSPEED cable, child node, and all known LIGHTSPEED / POWERPLAY receivers included
   assert.equal(pids.has(0xc098), true);
   assert.equal(pids.has(0x409f), true);
-  assert.equal(pids.has(0xc547), true);
-  assert.equal(pids.has(0xc53a), true);
-  // Unrelated Logitech receivers (Unifying / older) excluded
-  assert.equal(pids.has(0xc531), false);
-  assert.equal(pids.has(0xc534), false);
-  assert.equal(isSupportedG502HidDevice({ vendorId: 0x046d, productId: 0xc534 }), false);
-  assert.equal(isSupportedG502HidDevice({ vendorId: 0x046d, productId: 0xc547 }), true);
+  for (const rpid of [0xc539, 0xc53a, 0xc53f, 0xc541, 0xc543, 0xc545, 0xc547, 0xc54d]) {
+    assert.equal(pids.has(rpid), true, `missing LIGHTSPEED receiver 0x${rpid.toString(16)}`);
+    assert.equal(isSupportedG502HidDevice({ vendorId: 0x046d, productId: rpid }), true);
+  }
+  // Unrelated Logitech receivers (Unifying / Bolt / Nano office) excluded from default filter
+  for (const officePid of [0xc52b, 0xc531, 0xc532, 0xc534, 0xc548]) {
+    assert.equal(pids.has(officePid), false);
+    assert.equal(isSupportedG502HidDevice({ vendorId: 0x046d, productId: officePid }), false);
+  }
+  // Unlisted-receiver fallback exposes vendor-wide HID++ 0xFF00 filter
+  assert.deepEqual(webHidFilters({ includeAllLogitech: true }), [{ vendorId: 0x046d, usagePage: 0xff00 }]);
 
   const longColl = [{ usagePage: 0xff00, outputReports: [{ reportId: LONG }] }];
   const shortColl = [{ usagePage: 0xff00, outputReports: [{ reportId: SHORT }] }];
@@ -302,4 +306,72 @@ test("webHidFilters restricts picker strictly to G502 models & LIGHTSPEED receiv
       [0xc547, false],
     ]
   );
+});
+
+test("probeDeviceIndex skips paired non-G502 keyboards on 2:1 receivers and supports unlisted future receivers", async () => {
+  const makeMultiDeviceReceiver = (productId, slots) =>
+    new MockWebHidDevice({
+      productId,
+      onSend: (_reportId, payload, dev) => {
+        const devIdx = payload[0];
+        const featIdx = payload[1];
+        const funcSw = payload[2];
+        const fn = (funcSw >> 4) & 0x0f;
+        const slot = slots[devIdx];
+        if (!slot) {
+          const err10 = new Uint8Array([devIdx, 0x8f, featIdx, funcSw, 0x08, 0x00]);
+          queueMicrotask(() => dev.emitInput(SHORT, err10));
+          return;
+        }
+        const reply = new Uint8Array(19);
+        reply[0] = devIdx;
+        reply[1] = featIdx;
+        reply[2] = funcSw;
+        if (featIdx === 0 && fn === 1) {
+          reply.set([4, 2, payload[5] ?? 0], 3);
+        } else if (featIdx === 0 && fn === 0) {
+          const wanted = (payload[3] << 8) | payload[4];
+          reply.set(wanted === 0x0005 ? [3, 0, 0] : [0, 0, 0], 3);
+        } else if (featIdx === 3 && fn === 0) {
+          reply[3] = slot.name.length;
+        } else if (featIdx === 3 && fn === 1) {
+          const enc = new TextEncoder().encode(slot.name);
+          reply.set(enc.subarray(payload[3], payload[3] + 16), 3);
+        }
+        queueMicrotask(() => dev.emitInput(LONG, reply));
+      },
+    });
+
+  // 1. 2:1 receiver (0xC545): slot 1 is G915 TKL keyboard, slot 2 is G502 X PLUS -> MUST pick slot 2!
+  const rx2to1 = makeMultiDeviceReceiver(0xc545, {
+    1: { name: "G915 TKL LIGHTSPEED Wireless RGB Mechanical Gaming Keyboard" },
+    2: { name: "G502 X PLUS" },
+  });
+  const t1 = new HidppTransport(rx2to1);
+  await t1.open();
+  const p1 = await probeDeviceIndex(t1, { timeout: 100 });
+  assert.equal(p1.index, 2);
+  assert.equal(p1.name, "G502 X PLUS");
+  await t1.close();
+
+  // 2. 2:1 receiver where G502 is asleep and only G915 TKL keyboard answers -> MUST NOT connect to keyboard!
+  const rxOnlyKbd = makeMultiDeviceReceiver(0xc545, {
+    1: { name: "G915 TKL LIGHTSPEED" },
+  });
+  const t2 = new HidppTransport(rxOnlyKbd);
+  await t2.open();
+  await assert.rejects(() => probeDeviceIndex(t2, { timeout: 100 }), /G915 TKL LIGHTSPEED.*no awake G502/);
+  await t2.close();
+
+  // 3. Unlisted future receiver PID (0xC55F) -> probes 1..6 and identifies G502 X LIGHTSPEED cleanly
+  const rxFuture = makeMultiDeviceReceiver(0xc55f, {
+    1: { name: "G502 X LIGHTSPEED" },
+  });
+  const t3 = new HidppTransport(rxFuture);
+  await t3.open();
+  const p3 = await probeDeviceIndex(t3, { timeout: 100 });
+  assert.equal(p3.index, 1);
+  assert.equal(p3.name, "G502 X LIGHTSPEED");
+  assert.equal(p3.wireless, true);
+  await t3.close();
 });

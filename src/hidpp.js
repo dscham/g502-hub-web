@@ -21,6 +21,7 @@ import {
   USAGE_PAGE,
   VID,
   WIRELESS_NODE_PIDS,
+  isG502DeviceName,
 } from "./constants.js";
 import { bytesToHex } from "./onboard.js";
 
@@ -498,38 +499,54 @@ export class HidppTransport {
 
 /**
  * Determine which device indices to probe for a given WebHID device, then locate the active G502.
- * - Behind a receiver (0xC53A / 0xC547): probe 1..6 via protocolVersion + DeviceName (0x0005).
+ * - Behind a known LIGHTSPEED / POWERPLAY receiver (0xC539, 0xC53A, 0xC53F, 0xC541, 0xC543,
+ *   0xC545, 0xC547, 0xC54D) or an unlisted Logitech receiver: probe indices 1..6 (and 0xFF for
+ *   unlisted devices), verify DeviceName (0x0005) identifies a G502 so 2:1 paired keyboards
+ *   (e.g. G915 TKL) or POWERPLAY pads are never mistakenly opened as a mouse.
  * - Wireless child HID collection (0x407F / 0x409F / 0x4099): probe 1..6 starting at 1
  *   (since WebHID doesn't expose Linux HID_PHYS), with 0xFF as last fallback.
  * - Corded mouse: try 0xFF first, then 1..6 as fallback.
  */
 export async function probeDeviceIndex(transport, { timeout = 300 } = {}) {
   const pid = transport.productId;
-  const isReceiver = RECEIVER_PIDS.has(pid);
+  const isKnownModelPid = MODELS_BY_PID.has(pid);
+  const isKnownReceiver = RECEIVER_PIDS.has(pid);
   const isWirelessNode = WIRELESS_NODE_PIDS.has(pid);
+  const isReceiverOrUnlisted = isKnownReceiver || !isKnownModelPid;
 
-  if (isReceiver) {
+  if (isReceiverOrUnlisted) {
     const knownNames = RECEIVERS.get(pid);
-    let fallbackHit = null;
-    for (let idx = 1; idx <= 6; idx++) {
+    const probeOrder = isKnownReceiver ? [1, 2, 3, 4, 5, 6] : [1, 2, 3, 4, 5, 6, CORDED];
+    const nonG502Names = [];
+    for (const idx of probeOrder) {
       transport.setDeviceIndex(idx);
       try {
         const ver = await transport.protocolVersion({ timeout, retries: 0 });
         if (ver.major < 2) continue;
-        const name = await transport.readDeviceName({ timeout, retries: 0 });
-        if (name && knownNames && (knownNames.has(name) || [...knownNames.keys()].some((k) => name.includes(k)))) {
-          return { index: idx, protocol: ver, name, wireless: true };
+        let name = null;
+        try {
+          name = await transport.readDeviceName({ timeout, retries: 0 });
+        } catch {
+          name = null;
         }
-        if (!fallbackHit) {
-          fallbackHit = { index: idx, protocol: ver, name, wireless: true };
+        const matchesKnown =
+          Boolean(name) &&
+          Boolean(knownNames) &&
+          (knownNames.has(name) || [...knownNames.keys()].some((k) => name.toLowerCase().includes(k.toLowerCase())));
+        if (matchesKnown || isG502DeviceName(name)) {
+          return { index: idx, protocol: ver, name, wireless: idx !== CORDED };
+        }
+        if (name) {
+          nonG502Names.push(name);
         }
       } catch {
         continue;
       }
     }
-    if (fallbackHit) {
-      transport.setDeviceIndex(fallbackHit.index);
-      return fallbackHit;
+    if (nonG502Names.length > 0) {
+      throw new Error(
+        `Found ${nonG502Names.join(", ")} on this receiver, but no awake G502 mouse answered (indices 1–6). Move your G502 to wake it up and try again.`
+      );
     }
     throw new Error(
       "No awake G502 answered behind this receiver (indices 1–6). Move the mouse to wake it up and try again."
@@ -567,11 +584,17 @@ export function isWebHidSupported() {
 
 /**
  * Explicit WebHID chooser filters for all supported G502 models (cable, wireless child nodes,
- * and LIGHTSPEED receivers) on the HID++ vendor usage page (0xFF00).
- * Filtering by exact productId hides unrelated Logitech Unifying/Bolt/older receivers (e.g. c531, c534)
- * and non-G502 mice/keyboards in the browser device picker.
+ * and LIGHTSPEED / POWERPLAY receivers) on the HID++ vendor usage page (0xFF00).
+ * Filtering by exact productId hides unrelated Logitech Unifying/Bolt/older receivers (e.g. c52b,
+ * c534, c548) and non-G502 mice/keyboards in the default browser device picker.
+ *
+ * Pass `{ includeAllLogitech: true }` to fall back to any Logitech HID++ 0xFF00 interface
+ * (useful if Logitech ships a newer LIGHTSPEED receiver PID not yet listed).
  */
-export function webHidFilters() {
+export function webHidFilters({ includeAllLogitech = false } = {}) {
+  if (includeAllLogitech) {
+    return [{ vendorId: VID, usagePage: USAGE_PAGE }];
+  }
   const pids = new Set();
   for (const model of ALL_MODELS) {
     for (const pid of model.cable) pids.add(pid);
@@ -624,15 +647,16 @@ export async function getPermittedWebHidDevices() {
 }
 
 /**
- * Open browser WebHID chooser filtered strictly to supported G502 models and their LIGHTSPEED receivers
- * on HID++ usage page 0xFF00. Returns ranked matching HIDDevice list (empty if cancelled).
+ * Open browser WebHID chooser filtered to supported G502 models and their LIGHTSPEED receivers
+ * on HID++ usage page 0xFF00 (or all Logitech HID++ devices when `includeAllLogitech` is true).
+ * Returns ranked matching HIDDevice list (empty if cancelled).
  */
-export async function requestWebHidDevices() {
+export async function requestWebHidDevices({ includeAllLogitech = false } = {}) {
   if (!isWebHidSupported()) {
     throw new Error("WebHID is not supported in this browser. Use Chromium, Chrome, Vivaldi, Edge, or Brave.");
   }
   const devices = await navigator.hid.requestDevice({
-    filters: webHidFilters(),
+    filters: webHidFilters({ includeAllLogitech }),
   });
   if (!devices || devices.length === 0) {
     return [];
@@ -640,7 +664,7 @@ export async function requestWebHidDevices() {
   return rankWebHidDevices(devices);
 }
 
-export async function requestWebHidDevice() {
-  const ranked = await requestWebHidDevices();
+export async function requestWebHidDevice(options = {}) {
+  const ranked = await requestWebHidDevices(options);
   return ranked[0] ?? null;
 }
