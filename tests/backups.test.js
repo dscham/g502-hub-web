@@ -46,13 +46,15 @@ function createMockStorage() {
   };
 }
 
-test("User settings default autoSave=true and persist toggles", () => {
+test("User settings default autoSave=true, soundEnabled=true and persist toggles", () => {
   const storage = createMockStorage();
-  assert.deepEqual(loadUserSettings(storage), { autoSave: true });
+  assert.deepEqual(loadUserSettings(storage), { autoSave: true, soundEnabled: true });
   saveUserSettings({ autoSave: false }, storage);
-  assert.deepEqual(loadUserSettings(storage), { autoSave: false });
-  saveUserSettings({ autoSave: true }, storage);
-  assert.deepEqual(loadUserSettings(storage), { autoSave: true });
+  assert.deepEqual(loadUserSettings(storage), { autoSave: false, soundEnabled: true });
+  saveUserSettings({ soundEnabled: false }, storage);
+  assert.deepEqual(loadUserSettings(storage), { autoSave: false, soundEnabled: false });
+  saveUserSettings({ autoSave: true, soundEnabled: true }, storage);
+  assert.deepEqual(loadUserSettings(storage), { autoSave: true, soundEnabled: true });
 });
 
 test("computeDetailedChanges detects granular fields across profiles, directory, and raw unknown bytes", async () => {

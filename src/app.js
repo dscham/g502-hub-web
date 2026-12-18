@@ -53,6 +53,7 @@ import {
 } from "./onboard.js";
 import { renderMouseSvg } from "./svg-mouse.js";
 import { isDevMode } from "./config.js";
+import { createSoundEngine } from "./sound.js";
 import { SIMULATOR_PRESETS, createSimulatedDevice } from "./simulator.js";
 import {
   BACKUP_PAGE_SIZES,
@@ -77,6 +78,8 @@ import {
 } from "./backups.js";
 
 const initialUrlView = parseUrlViewParams(typeof location !== "undefined" ? location.search : "");
+const initialUserSettings = loadUserSettings();
+const sound = createSoundEngine({ enabled: initialUserSettings.soundEnabled });
 const AUTO_SAVE_DEBOUNCE_MS = 700;
 const STAGE_COLORS = ["#38bdf8", "#06d6f0", "#10b981", "#f59e0b", "#f43f5e"];
 const COLOR_SWATCHES = ["#06d6f0", "#0088ff", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#ffffff", "#ff6b00"];
@@ -270,8 +273,9 @@ const state = {
   selectedChangeIds: new Set(),
   lastCheckedChangeId: null,
 
-  // Auto-save state (enabled by default, persisted in localStorage)
-  autoSave: loadUserSettings().autoSave,
+  // Auto-save & tactile audio state (enabled by default, persisted in localStorage)
+  autoSave: initialUserSettings.autoSave,
+  soundEnabled: initialUserSettings.soundEnabled,
   autoSaveTimer: null,
   savedBadgeTimer: null,
   saveStatus: "idle",            // "idle" | "pending" | "saving" | "saved" | "error"
@@ -2521,8 +2525,11 @@ function renderSensitivityTab(panel) {
   };
 
   if (track && rail && hoverCursor && hoverTip) {
+    let lastHoverTickDpi = null;
+
     track.addEventListener("pointermove", (ev) => {
       if (state.busy) {
+        lastHoverTickDpi = null;
         clearHoverWave();
         return;
       }
@@ -2531,7 +2538,9 @@ function renderSensitivityTab(panel) {
       const rect = rail.getBoundingClientRect();
       if (rect.width <= 0) return;
       const pct = Math.min(100, Math.max(0, ((ev.clientX - rect.left) / rect.width) * 100));
-      const { dpi: previewDpi } = resolveDraggedStep(pct, { bypassSteps: ev.shiftKey });
+      const { dpi: previewDpi, pct: previewPct, tier: previewTier } = resolveDraggedStep(pct, {
+        bypassSteps: ev.shiftKey,
+      });
 
       updateRailLighting(pct);
 
@@ -2545,8 +2554,13 @@ function renderSensitivityTab(panel) {
         });
 
       if (nearStage) {
+        lastHoverTickDpi = null;
         hoverCursor.classList.remove("is-visible");
       } else {
+        if (lastHoverTickDpi !== null && previewDpi !== lastHoverTickDpi) {
+          sound.playRailTick({ t: previewPct / 100, tier: previewTier, mode: "hover" });
+        }
+        lastHoverTickDpi = previewDpi;
         hoverCursor.style.left = `${pct.toFixed(2)}%`;
         const isDef = defaultStopSet.has(previewDpi);
         const stepHere = stepForDpi(previewDpi, segments);
@@ -2558,6 +2572,7 @@ function renderSensitivityTab(panel) {
     });
 
     track.addEventListener("pointerleave", () => {
+      lastHoverTickDpi = null;
       if (!state.isDraggingDpi) clearHoverWave();
     });
   }
@@ -2575,7 +2590,10 @@ function renderSensitivityTab(panel) {
       const input = $(`[data-dpi-input="${stageIdx}"]`, panel);
 
       let lastSnapped = currentProfile().dpi[stageIdx];
-      updateRailLighting(dpiToLogPercent(lastSnapped, min, max));
+      let movedDuringDrag = false;
+      const startPct = dpiToLogPercent(lastSnapped, min, max);
+      updateRailLighting(startPct);
+      sound.playRailTick({ t: startPct / 100, tier: 2, mode: "grab" });
       const onMove = (ev) => {
         const rect = rail.getBoundingClientRect();
         const pct = Math.min(100, Math.max(0, ((ev.clientX - rect.left) / rect.width) * 100));
@@ -2584,6 +2602,8 @@ function renderSensitivityTab(panel) {
         handle.classList.toggle("is-detent", tier >= 3);
         if (snapped !== lastSnapped) {
           lastSnapped = snapped;
+          movedDuringDrag = true;
+          sound.playRailTick({ t: snappedPct / 100, tier, mode: "drag" });
           handle.style.left = `${snappedPct.toFixed(2)}%`;
           if (tip) tip.textContent = String(snapped);
           if (input) input.value = String(snapped);
@@ -2599,6 +2619,9 @@ function renderSensitivityTab(panel) {
         handle.removeEventListener("pointermove", onMove);
         handle.removeEventListener("pointerup", onUp);
         handle.removeEventListener("pointercancel", onUp);
+        if (movedDuringDrag) {
+          sound.playRailTick({ t: dpiToLogPercent(lastSnapped, min, max) / 100, tier: 1, mode: "release" });
+        }
         updateDirtyHeader({ edited: true, reason: `DPI Stage ${stageIdx + 1} → ${lastSnapped} DPI on ${slotDisplayName(state.editingSlot)}` });
         renderSensitivityTab(panel);
       };
@@ -5924,9 +5947,120 @@ function initApp() {
   window.connectSimulatedG502 = (presetId) => connectSimulatedModel(presetId);
 
   initHelpTooltips();
+  initSoundControls();
   renderAll();
   // Auto-connect any G502 previously granted permission in this browser
   tryAutoConnectWebHid();
+}
+
+function initSoundControls() {
+  const toggleBtn = $("#btn-sound-toggle");
+  const syncToggle = () => {
+    if (!toggleBtn) return;
+    const on = Boolean(state.soundEnabled);
+    toggleBtn.classList.toggle("is-on", on);
+    toggleBtn.classList.toggle("is-muted", !on);
+    toggleBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    toggleBtn.setAttribute("aria-label", on ? "Mute interface sound effects" : "Unmute interface sound effects");
+    toggleBtn.title = on
+      ? "Tactile UI clicks & rail sounds active (click to mute)"
+      : "Interface sound effects muted (click to unmute)";
+    const lbl = $(".sound-toggle-label", toggleBtn);
+    if (lbl) lbl.textContent = on ? "SFX" : "MUTE";
+  };
+
+  syncToggle();
+
+  if (toggleBtn) {
+    toggleBtn.onclick = () => {
+      const next = !state.soundEnabled;
+      state.soundEnabled = next;
+      saveUserSettings({ soundEnabled: next });
+      if (next) {
+        sound.setEnabled(true);
+        sound.playButtonClick("toggleOn", { force: true });
+      } else {
+        sound.playButtonClick("toggleOff", { force: true });
+        sound.setEnabled(false);
+      }
+      syncToggle();
+    };
+  }
+
+  const classifyClickable = (target) => {
+    if (!target || typeof target.closest !== "function") return null;
+    if (target.closest("input, select, textarea, label.switch, label.chip-toggle")) return null;
+    const el = target.closest('button, [role="button"], .button-row, .swatch, .key-recorder');
+    if (!el) return null;
+    if (el.id === "btn-sound-toggle") return null;
+    if (el.classList.contains("dpi-handle")) return null;
+    if (
+      el.disabled ||
+      el.getAttribute("aria-disabled") === "true" ||
+      el.classList.contains("is-locked") ||
+      el.classList.contains("is-disabled")
+    ) {
+      return null;
+    }
+    if (state.busy && el.closest("#tab-panel, .quick-profile-select, .chip-autosave")) return null;
+
+    if (el.hasAttribute("data-dpi-step")) {
+      return Number(el.dataset.dpiStep) > 0 ? "stepUp" : "stepDown";
+    }
+    if (el.classList.contains("btn-primary")) return "primary";
+    if (el.matches(".help-icon, .info-tip, .swatch, .page-btn, .stage-chip, .chip-toggle")) return "subtle";
+    return "default";
+  };
+
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      sound.unlock();
+      const kind = classifyClickable(e.target);
+      if (kind) sound.playButtonClick(kind);
+    },
+    true
+  );
+
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.repeat) return;
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const kind = classifyClickable(e.target);
+      if (kind) sound.playButtonClick(kind);
+    },
+    true
+  );
+
+  document.addEventListener(
+    "change",
+    (e) => {
+      const el = e.target;
+      if (!el || el.disabled) return;
+      if (el.matches('input[type="checkbox"]')) {
+        sound.playButtonClick(el.checked ? "toggleOn" : "toggleOff");
+      } else if (el.matches('input[type="radio"], select')) {
+        sound.playButtonClick("subtle");
+      }
+    },
+    true
+  );
+
+  document.addEventListener(
+    "input",
+    (e) => {
+      const el = e.target;
+      if (!el || el.disabled || !el.matches('input[type="range"]')) return;
+      const min = Number(el.min);
+      const max = Number(el.max);
+      const val = Number(el.value);
+      const t = Number.isFinite(min) && Number.isFinite(max) && max > min ? (val - min) / (max - min) : 0.5;
+      sound.playRailTick({ t, tier: 1, mode: "drag" });
+    },
+    true
+  );
 }
 
 initApp();

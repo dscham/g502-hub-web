@@ -51,7 +51,7 @@ function defaultStorage() {
 }
 
 export function loadUserSettings(storage = defaultStorage()) {
-  const defaults = { autoSave: true };
+  const defaults = { autoSave: true, soundEnabled: true };
   if (!storage) return defaults;
   try {
     const raw = storage.getItem(SETTINGS_STORAGE_KEY);
@@ -59,6 +59,7 @@ export function loadUserSettings(storage = defaultStorage()) {
     const parsed = JSON.parse(raw);
     return {
       autoSave: typeof parsed?.autoSave === "boolean" ? parsed.autoSave : true,
+      soundEnabled: typeof parsed?.soundEnabled === "boolean" ? parsed.soundEnabled : true,
     };
   } catch {
     return defaults;

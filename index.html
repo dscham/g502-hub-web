@@ -170,6 +170,26 @@
               <span class="btn-icon">⇪</span> Save to Mouse
             </button>
           </div>
+
+          <button
+            id="btn-sound-toggle"
+            class="sound-toggle-btn is-on"
+            type="button"
+            aria-pressed="true"
+            aria-label="Mute interface sound effects"
+            title="Tactile UI clicks & rail sounds (click to mute)"
+          >
+            <svg class="sound-icon sound-icon-on" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="M2 6h2.8L8.5 3v10L4.8 10H2V6Z" />
+              <path d="M11 5.6a3.4 3.4 0 0 1 0 4.8" />
+              <path d="M13 3.8a6 6 0 0 1 0 8.4" />
+            </svg>
+            <svg class="sound-icon sound-icon-off" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+              <path d="M2 6h2.8L8.5 3v10L4.8 10H2V6Z" />
+              <path d="M11 6l3.5 4M14.5 6L11 10" />
+            </svg>
+            <span class="sound-toggle-label">SFX</span>
+          </button>
         </div>
         <div id="topbar-activity-bar" class="topbar-activity-bar" aria-hidden="true"></div>
       </header>
