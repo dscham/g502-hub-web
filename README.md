@@ -10,6 +10,18 @@ Unlike the original Linux-only desktop app, running over WebHID means it works a
 
 > **Looking for the full Linux desktop experience?** Use the original [Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub) app, which also supports background per-app/game profile switching, software macros/toggles (`uinput`), screen/audio LightSync, CS2/Dota 2 GSI, and the Proton `LogitechLed.dll` bridge.
 
+## Screenshots
+
+*Captured live over WebHID on a physical Logitech G502 X LIGHTSPEED (`MPM 30.01.B0019`). Click any image to view full size.*
+
+| Sensitivity & Stepped DPI Rail | Onboard Profile Slots |
+|---|---|
+| ![Sensitivity — Stepped logarithmic DPI rail with Ludicrous 44K toggle, horizontal stage cards, and polling rate](docs/screenshot-sensitivity.png) | ![Profiles — 5 onboard flash slots with cycle switches, rename, copy, factory ROM reset, and .g502profile import/export](docs/screenshot-profiles.png) |
+
+| Saved Backups Archive | Live HID++ 2.0 Diagnostics & Trace |
+|---|---|
+| ![Backups — Automatic page-load g502-hub JSON backups with search, filtering, and diff preview](docs/screenshot-backups.png) | ![Diagnostics — Hardware identity, HID++ 2.0 geometry, firmware entities, and live TX/RX traffic trace](docs/screenshot-diagnostics.png) |
+
 ## Quick Start
 
 ### Use the hosted version
