@@ -48,18 +48,26 @@ import {
 } from "./onboard.js";
 import { renderMouseSvg } from "./svg-mouse.js";
 import {
+  BACKUP_PAGE_SIZES,
   addBackupEntry,
   buildPatchedBackupDocument,
+  buildUrlViewParams,
   clearUnpinnedBackups,
+  deleteBackupEntries,
   deleteBackupEntry,
   estimateBackupStorageBytes,
+  filterBackups,
   formatByteSize,
   loadBackups,
   loadUserSettings,
+  paginateBackups,
+  parseUrlViewParams,
   saveUserSettings,
+  setPinBackups,
   togglePinBackup,
 } from "./backups.js";
 
+const initialUrlView = parseUrlViewParams(typeof location !== "undefined" ? location.search : "");
 const AUTO_SAVE_DEBOUNCE_MS = 700;
 const STAGE_COLORS = ["#38bdf8", "#06d6f0", "#10b981", "#f59e0b", "#f43f5e"];
 const COLOR_SWATCHES = ["#06d6f0", "#0088ff", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#ffffff", "#ff6b00"];
@@ -100,7 +108,13 @@ const state = {
   sessionBackup: null,
   latestBackupDoc: null,
   localBackups: loadBackups(),
-  backupFilterDeviceOnly: false,
+  backupQuery: initialUrlView.query,
+  backupKind: initialUrlView.kind,
+  backupPage: initialUrlView.page,
+  backupPageSize: initialUrlView.pageSize,
+  backupFilterDeviceOnly: initialUrlView.deviceOnly,
+  selectedBackupIds: new Set(),
+  lastCheckedBackupId: null,
 
   // Auto-save state (enabled by default, persisted in localStorage)
   autoSave: loadUserSettings().autoSave,
@@ -110,7 +124,7 @@ const state = {
   lastEditReason: null,
 
   // UI view state
-  activeTab: "sensitivity",
+  activeTab: initialUrlView.tab,
   selectedSlot: 5,               // default selected button slot on Assignments
   hoveredSlot: null,
   gshiftLayer: false,
@@ -257,6 +271,34 @@ function updateBackupsTabBadge() {
   const count = state.localBackups.length;
   badge.textContent = String(count);
   badge.hidden = count === 0;
+}
+
+function syncUrlParams({ push = false } = {}) {
+  if (typeof window === "undefined" || typeof history === "undefined" || typeof location === "undefined") return;
+  const qs = buildUrlViewParams({
+    tab: state.activeTab,
+    query: state.backupQuery,
+    kind: state.backupKind,
+    page: state.backupPage,
+    pageSize: state.backupPageSize,
+    deviceOnly: state.backupFilterDeviceOnly,
+  });
+  const nextUrl = `${location.pathname}${qs}${location.hash}`;
+  const currentUrl = `${location.pathname}${location.search}${location.hash}`;
+  if (nextUrl === currentUrl) return;
+  try {
+    if (push) history.pushState(null, "", nextUrl);
+    else history.replaceState(null, "", nextUrl);
+  } catch {
+    // ignore restricted history environments
+  }
+}
+
+function setActiveTab(tab, { pushHistory = true } = {}) {
+  state.activeTab = tab;
+  state.recordingKey = false;
+  syncUrlParams({ push: pushHistory });
+  renderAll();
 }
 
 function renderSaveStatusPill() {
@@ -2679,8 +2721,7 @@ function renderProfilesTab(panel) {
   for (const btn of $$("[data-edit-slot]", panel)) {
     btn.onclick = () => {
       state.editingSlot = Number(btn.dataset.editSlot);
-      state.activeTab = "sensitivity";
-      renderAll();
+      setActiveTab("sensitivity");
     };
   }
 
@@ -2765,40 +2806,157 @@ function renderProfilesTab(panel) {
 
   const gotoBackups = $("#btn-goto-backups", panel);
   if (gotoBackups) {
-    gotoBackups.onclick = () => {
-      state.activeTab = "backups";
-      renderAll();
-    };
+    gotoBackups.onclick = () => setActiveTab("backups");
   }
 }
 
 // ---------------------------------------------------------------- TAB 5: BACKUPS (localStorage History)
 
-function renderBackupsTab(panel) {
+function buildPageNumbers(current, total) {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, i) => i + 1);
+  }
+  const pages = new Set([1, total, current - 1, current, current + 1]);
+  const sorted = [...pages].filter((p) => p >= 1 && p <= total).sort((a, b) => a - b);
+  const out = [];
+  for (let i = 0; i < sorted.length; i++) {
+    if (i > 0 && sorted[i] - sorted[i - 1] > 1) out.push("…");
+    out.push(sorted[i]);
+  }
+  return out;
+}
+
+function pruneSelectedBackups() {
+  const validIds = new Set(state.localBackups.map((e) => e.id));
+  for (const id of [...state.selectedBackupIds]) {
+    if (!validIds.has(id)) state.selectedBackupIds.delete(id);
+  }
+}
+
+function renderBackupsListSection(panel) {
   state.localBackups = loadBackups();
+  pruneSelectedBackups();
   updateBackupsTabBadge();
 
   const allEntries = state.localBackups;
   const curDevId = state.dev?.deviceId ?? null;
-  const hasMultipleDevices = new Set(allEntries.map((e) => e.deviceId).filter(Boolean)).size > 1;
-  const visibleEntries =
-    state.backupFilterDeviceOnly && curDevId
-      ? allEntries.filter((e) => !e.deviceId || e.deviceId === curDevId)
-      : allEntries;
-
   const storageBytes = estimateBackupStorageBytes();
   const unpinnedCount = allEntries.filter((e) => !e.pinned).length;
 
-  const listHtml =
-    visibleEntries.length === 0
+  const storagePill = $("#backups-storage-pill", panel);
+  if (storagePill) {
+    storagePill.textContent = `${allEntries.length} ${allEntries.length === 1 ? "backup" : "backups"} · ${formatByteSize(storageBytes)}`;
+  }
+  const clearBtn = $("#btn-clear-unpinned", panel);
+  if (clearBtn) {
+    clearBtn.disabled = unpinnedCount === 0;
+    clearBtn.textContent = `Clear Unpinned (${unpinnedCount})`;
+  }
+
+  const filteredEntries = filterBackups(allEntries, {
+    query: state.backupQuery,
+    kind: state.backupKind,
+    deviceId: curDevId,
+    deviceOnly: state.backupFilterDeviceOnly,
+  });
+
+  const paged = paginateBackups(filteredEntries, {
+    page: state.backupPage,
+    pageSize: state.backupPageSize,
+  });
+  if (paged.page !== state.backupPage) {
+    state.backupPage = paged.page;
+    syncUrlParams({ push: false });
+  }
+
+  const pageIds = paged.items.map((e) => e.id);
+  const selectedOnPage = pageIds.filter((id) => state.selectedBackupIds.has(id));
+  const allOnPageSelected = pageIds.length > 0 && selectedOnPage.length === pageIds.length;
+  const someOnPageSelected = selectedOnPage.length > 0 && !allOnPageSelected;
+
+  const selectedEntries = allEntries.filter((e) => state.selectedBackupIds.has(e.id));
+  const selectedCount = selectedEntries.length;
+  const selectedPinnedCount = selectedEntries.filter((e) => e.pinned).length;
+  const selectedUnpinnedCount = selectedCount - selectedPinnedCount;
+  const allMatchingSelected =
+    filteredEntries.length > 0 && filteredEntries.every((e) => state.selectedBackupIds.has(e.id));
+
+  const hasActiveFilter =
+    Boolean(state.backupQuery.trim()) || state.backupKind !== "all" || state.backupFilterDeviceOnly;
+
+  const selectBarHtml =
+    filteredEntries.length > 0 || selectedCount > 0
       ? `
-        <div class="backup-empty">
-          <strong>No backups stored in this browser yet.</strong><br />
-          An automatic <code>Initial</code> snapshot is captured before your first edit, and a new backup is stored after every saved change.
-          You can also click <strong>Snapshot Mouse Now</strong> above at any time.
+        <div class="backup-select-bar ${selectedCount > 0 ? "has-selection" : ""}">
+          <div class="btn-row" style="gap:10px">
+            <label class="backup-check-label">
+              <input type="checkbox" id="chk-select-backup-page" ${allOnPageSelected ? "checked" : ""} ${
+        pageIds.length === 0 ? "disabled" : ""
+      } />
+              <span>${selectedCount > 0 ? `${selectedCount} selected` : "Select page"}</span>
+            </label>
+            ${
+              allOnPageSelected && filteredEntries.length > pageIds.length && !allMatchingSelected
+                ? `<button type="button" class="link-btn" id="btn-select-all-matching" style="font-size:12px">
+                    Select all ${filteredEntries.length} matching
+                  </button>`
+                : ""
+            }
+            ${
+              selectedCount > 0
+                ? `<button type="button" class="link-btn" id="btn-clear-selection" style="font-size:12px;color:var(--text-2)">
+                    Clear selection
+                  </button>`
+                : ""
+            }
+          </div>
+
+          <div class="btn-row">
+            ${
+              selectedCount > 0
+                ? `
+                  ${
+                    selectedUnpinnedCount > 0
+                      ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-bulk-pin">
+                          ★ Pin (${selectedUnpinnedCount})
+                        </button>`
+                      : ""
+                  }
+                  ${
+                    selectedPinnedCount > 0
+                      ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-bulk-unpin">
+                          Unpin (${selectedPinnedCount})
+                        </button>`
+                      : ""
+                  }
+                  <button type="button" class="btn btn-danger-ghost btn-sm" id="btn-bulk-delete">
+                    Delete (${selectedCount})
+                  </button>
+                `
+                : `<span class="pagination-info">Showing ${paged.from}–${paged.to} of ${paged.totalItems}${
+                    hasActiveFilter ? ` matching (${allEntries.length} total)` : ""
+                  }</span>`
+            }
+          </div>
         </div>
       `
-      : visibleEntries
+      : "";
+
+  const listHtml =
+    paged.items.length === 0
+      ? `
+        <div class="backup-empty">
+          ${
+            allEntries.length === 0
+              ? `<strong>No backups stored in this browser yet.</strong><br />
+                 An automatic <code>Initial</code> snapshot is captured before your first edit, and a new backup is stored after every saved change.
+                 You can also click <strong>Snapshot Mouse Now</strong> above at any time.`
+              : `<strong>No backups match your current search or filter.</strong><br />
+                 <button type="button" class="link-btn" id="btn-reset-backup-filters" style="margin-top:6px">Clear search &amp; filters</button>`
+          }
+        </div>
+      `
+      : paged.items
           .map((entry) => {
             const kindClass = `is-${entry.kind || "auto"}`;
             const kindLabel =
@@ -2811,17 +2969,27 @@ function renderBackupsTab(panel) {
                 : "Auto";
             const sizeMismatch = state.info && entry.sectorSize !== state.info.sectorSize;
             const modelMismatch = Boolean(curDevId && entry.deviceId && entry.deviceId !== curDevId);
+            const isSelected = state.selectedBackupIds.has(entry.id);
             const rel = formatRelativeTime(entry.createdAt);
             const abs = formatLocalTimestamp(entry.createdAt);
             return `
-              <article class="backup-item ${entry.pinned ? "is-pinned" : ""}" data-backup-id="${esc(entry.id)}">
+              <article class="backup-item ${entry.pinned ? "is-pinned" : ""} ${isSelected ? "is-selected" : ""}" data-backup-id="${esc(entry.id)}">
                 <div class="backup-item-head">
-                  <div class="backup-badges">
-                    <span class="backup-kind ${kindClass}">${kindLabel}</span>
-                    ${entry.pinned ? `<span class="backup-kind is-pin-tag">★ Pinned</span>` : ""}
-                    <span class="backup-kind">${esc(entry.deviceName || "Logitech G502")}</span>
-                    ${sizeMismatch ? `<span class="backup-kind is-warn-tag">Sector size mismatch (${entry.sectorSize} B)</span>` : ""}
-                    ${!sizeMismatch && modelMismatch ? `<span class="backup-kind is-warn-tag">Different model (${esc(entry.deviceId)})</span>` : ""}
+                  <div class="backup-item-head-left">
+                    <input
+                      type="checkbox"
+                      class="backup-item-check"
+                      data-select-backup="${esc(entry.id)}"
+                      aria-label="Select backup ${esc(entry.label)}"
+                      ${isSelected ? "checked" : ""}
+                    />
+                    <div class="backup-badges">
+                      <span class="backup-kind ${kindClass}">${kindLabel}</span>
+                      ${entry.pinned ? `<span class="backup-kind is-pin-tag">★ Pinned</span>` : ""}
+                      <span class="backup-kind">${esc(entry.deviceName || "Logitech G502")}</span>
+                      ${sizeMismatch ? `<span class="backup-kind is-warn-tag">Sector size mismatch (${entry.sectorSize} B)</span>` : ""}
+                      ${!sizeMismatch && modelMismatch ? `<span class="backup-kind is-warn-tag">Different model (${esc(entry.deviceId)})</span>` : ""}
+                    </div>
                   </div>
                   <span class="backup-time" title="${esc(entry.createdAt)}">${esc(abs)}${rel ? ` (${esc(rel)})` : ""}</span>
                 </div>
@@ -2866,17 +3034,271 @@ function renderBackupsTab(panel) {
           })
           .join("");
 
+  const pageTokens = buildPageNumbers(paged.page, paged.totalPages);
+  const paginationHtml =
+    filteredEntries.length > 0
+      ? `
+        <div class="pagination-bar">
+          <span class="pagination-info">
+            Page ${paged.page} of ${paged.totalPages} · Showing ${paged.from}–${paged.to} of ${paged.totalItems}
+          </span>
+          <div class="pagination-pages">
+            <button type="button" class="page-btn" data-backup-page="${paged.page - 1}" ${paged.page <= 1 ? "disabled" : ""}>
+              ‹ Prev
+            </button>
+            ${pageTokens
+              .map((tok) =>
+                tok === "…"
+                  ? `<span class="page-ellipsis">…</span>`
+                  : `<button type="button" class="page-btn ${tok === paged.page ? "is-active" : ""}" data-backup-page="${tok}" aria-current="${
+                      tok === paged.page ? "page" : "false"
+                    }">${tok}</button>`
+              )
+              .join("")}
+            <button type="button" class="page-btn" data-backup-page="${paged.page + 1}" ${paged.page >= paged.totalPages ? "disabled" : ""}>
+              Next ›
+            </button>
+          </div>
+        </div>
+      `
+      : "";
+
+  const host = $("#backups-dynamic-host", panel);
+  if (!host) return;
+  host.innerHTML = `
+    ${selectBarHtml}
+    <div class="backup-list">${listHtml}</div>
+    ${paginationHtml}
+  `;
+
+  const selectPageChk = $("#chk-select-backup-page", host);
+  if (selectPageChk) {
+    selectPageChk.indeterminate = someOnPageSelected;
+    selectPageChk.onchange = () => {
+      if (selectPageChk.checked) {
+        for (const id of pageIds) state.selectedBackupIds.add(id);
+      } else {
+        for (const id of pageIds) state.selectedBackupIds.delete(id);
+      }
+      renderBackupsListSection(panel);
+    };
+  }
+
+  const selectAllMatchingBtn = $("#btn-select-all-matching", host);
+  if (selectAllMatchingBtn) {
+    selectAllMatchingBtn.onclick = () => {
+      for (const e of filteredEntries) state.selectedBackupIds.add(e.id);
+      renderBackupsListSection(panel);
+    };
+  }
+
+  const clearSelBtn = $("#btn-clear-selection", host);
+  if (clearSelBtn) {
+    clearSelBtn.onclick = () => {
+      state.selectedBackupIds.clear();
+      state.lastCheckedBackupId = null;
+      renderBackupsListSection(panel);
+    };
+  }
+
+  const resetFiltersBtn = $("#btn-reset-backup-filters", host);
+  if (resetFiltersBtn) {
+    resetFiltersBtn.onclick = () => {
+      state.backupQuery = "";
+      state.backupKind = "all";
+      state.backupFilterDeviceOnly = false;
+      state.backupPage = 1;
+      syncUrlParams({ push: false });
+      renderBackupsTab(panel);
+    };
+  }
+
+  const bulkPinBtn = $("#btn-bulk-pin", host);
+  if (bulkPinBtn) {
+    bulkPinBtn.onclick = () => {
+      const { entries, updatedCount } = setPinBackups(state.selectedBackupIds, true);
+      state.localBackups = entries;
+      toast(`Pinned ${updatedCount} ${updatedCount === 1 ? "backup" : "backups"}.`, "success", 2400);
+      renderBackupsListSection(panel);
+    };
+  }
+
+  const bulkUnpinBtn = $("#btn-bulk-unpin", host);
+  if (bulkUnpinBtn) {
+    bulkUnpinBtn.onclick = () => {
+      const { entries, updatedCount } = setPinBackups(state.selectedBackupIds, false);
+      state.localBackups = entries;
+      toast(`Unpinned ${updatedCount} ${updatedCount === 1 ? "backup" : "backups"}.`, "info", 2400);
+      renderBackupsListSection(panel);
+    };
+  }
+
+  const bulkDeleteBtn = $("#btn-bulk-delete", host);
+  if (bulkDeleteBtn) {
+    bulkDeleteBtn.onclick = () => {
+      const count = selectedEntries.length;
+      if (count === 0) return;
+      const pinnedWarn =
+        selectedPinnedCount > 0
+          ? `<br /><strong style="color:#fcd34d">Includes ${selectedPinnedCount} pinned ${selectedPinnedCount === 1 ? "backup" : "backups"}.</strong>`
+          : "";
+      showModal(
+        `
+          <h3>Delete ${count} Selected ${count === 1 ? "Backup" : "Backups"}?</h3>
+          <p style="color:var(--text-1);margin:8px 0 14px">
+            Permanently remove <strong>${count}</strong> selected ${count === 1 ? "backup" : "backups"} from browser storage?${pinnedWarn}
+          </p>
+          <div class="btn-row" style="justify-content:flex-end">
+            <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="modal-confirm">Delete ${count}</button>
+          </div>
+        `,
+        (dialog, close) => {
+          $("#modal-cancel", dialog).onclick = close;
+          $("#modal-confirm", dialog).onclick = () => {
+            const { entries, removedCount } = deleteBackupEntries(state.selectedBackupIds);
+            state.localBackups = entries;
+            state.selectedBackupIds.clear();
+            state.lastCheckedBackupId = null;
+            close();
+            toast(`Deleted ${removedCount} ${removedCount === 1 ? "backup" : "backups"}.`, "info", 2600);
+            renderBackupsListSection(panel);
+          };
+        }
+      );
+    };
+  }
+
+  for (const chk of $$("[data-select-backup]", host)) {
+    chk.onclick = (e) => {
+      const id = chk.dataset.selectBackup;
+      if (e.shiftKey && state.lastCheckedBackupId && pageIds.includes(state.lastCheckedBackupId)) {
+        const a = pageIds.indexOf(state.lastCheckedBackupId);
+        const b = pageIds.indexOf(id);
+        const [lo, hi] = a <= b ? [a, b] : [b, a];
+        for (let i = lo; i <= hi; i++) {
+          if (chk.checked) state.selectedBackupIds.add(pageIds[i]);
+          else state.selectedBackupIds.delete(pageIds[i]);
+        }
+      } else if (chk.checked) {
+        state.selectedBackupIds.add(id);
+      } else {
+        state.selectedBackupIds.delete(id);
+      }
+      state.lastCheckedBackupId = id;
+      renderBackupsListSection(panel);
+    };
+  }
+
+  for (const btn of $$("[data-backup-page]", host)) {
+    btn.onclick = () => {
+      const targetPage = Number(btn.dataset.backupPage);
+      if (!Number.isInteger(targetPage) || targetPage < 1 || targetPage > paged.totalPages) return;
+      state.backupPage = targetPage;
+      state.lastCheckedBackupId = null;
+      syncUrlParams({ push: true });
+      renderBackupsListSection(panel);
+      panel.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+  }
+
+  const findEntry = (id) => state.localBackups.find((e) => e.id === id);
+
+  for (const btn of $$("[data-apply-backup]", host)) {
+    btn.onclick = () => {
+      const entry = findEntry(btn.dataset.applyBackup);
+      if (!entry) return;
+      confirmAndApplyBackup(entry.backup, {
+        title: "Apply Backup to Mouse",
+        label: entry.label,
+      });
+    };
+  }
+
+  for (const btn of $$("[data-download-backup]", host)) {
+    btn.onclick = () => {
+      const entry = findEntry(btn.dataset.downloadBackup);
+      if (!entry) return;
+      const stamp = String(entry.createdAt || new Date().toISOString())
+        .slice(0, 19)
+        .replace(/[:T]/g, "-");
+      const slug = (entry.deviceName || "g502").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      downloadJson(`${slug}-backup-${stamp}.json`, entry.backup);
+      toast(`Downloaded backup (${entry.sectorCount} sectors)`, "success");
+    };
+  }
+
+  for (const btn of $$("[data-pin-backup]", host)) {
+    btn.onclick = () => {
+      const { entry, entries } = togglePinBackup(btn.dataset.pinBackup);
+      state.localBackups = entries;
+      updateBackupsTabBadge();
+      if (entry) {
+        toast(entry.pinned ? "Pinned backup (protected from auto-cleanup)" : "Unpinned backup", "info", 2200);
+      }
+      renderBackupsListSection(panel);
+    };
+  }
+
+  for (const btn of $$("[data-delete-backup]", host)) {
+    btn.onclick = () => {
+      const entry = findEntry(btn.dataset.deleteBackup);
+      if (!entry) return;
+      const doDelete = () => {
+        state.localBackups = deleteBackupEntry(entry.id);
+        state.selectedBackupIds.delete(entry.id);
+        updateBackupsTabBadge();
+        toast("Deleted backup from browser storage.", "info", 2200);
+        renderBackupsListSection(panel);
+      };
+      if (!entry.pinned) {
+        doDelete();
+        return;
+      }
+      showModal(
+        `
+          <h3>Delete Pinned Backup?</h3>
+          <p style="color:var(--text-1);margin:8px 0 14px">
+            <strong>${esc(entry.label)}</strong> is pinned. Permanently remove it from browser storage?
+          </p>
+          <div class="btn-row" style="justify-content:flex-end">
+            <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="modal-confirm">Delete</button>
+          </div>
+        `,
+        (dialog, close) => {
+          $("#modal-cancel", dialog).onclick = close;
+          $("#modal-confirm", dialog).onclick = () => {
+            close();
+            doDelete();
+          };
+        }
+      );
+    };
+  }
+}
+
+function renderBackupsTab(panel) {
+  state.localBackups = loadBackups();
+  pruneSelectedBackups();
+  updateBackupsTabBadge();
+
+  const allEntries = state.localBackups;
+  const hasMultipleDevices = new Set(allEntries.map((e) => e.deviceId).filter(Boolean)).size > 1;
+  const storageBytes = estimateBackupStorageBytes();
+  const unpinnedCount = allEntries.filter((e) => !e.pinned).length;
+
   panel.innerHTML = `
     <div class="stack-lg">
-      <div class="card">
-        <div class="card-head">
+      <div class="card stack-lg" style="gap:14px">
+        <div class="card-head" style="margin-bottom:0">
           <div>
             <h3>Onboard Memory Backups (Browser Storage)</h3>
             <p class="card-sub">
               Automatically captured before your first edit and after every saved change. Stored locally in <code>localStorage</code> and 100% compatible with desktop <code>g502hub restore FILE</code>.
             </p>
           </div>
-          <span class="storage-pill">
+          <span class="storage-pill" id="backups-storage-pill">
             ${allEntries.length} ${allEntries.length === 1 ? "backup" : "backups"} · ${formatByteSize(storageBytes)}
           </span>
         </div>
@@ -2902,10 +3324,53 @@ function renderBackupsTab(panel) {
               : ""
           }
         </div>
+
+        <div class="backup-toolbar">
+          <div class="backup-search-wrap">
+            <span class="backup-search-icon" aria-hidden="true">⌕</span>
+            <input
+              type="search"
+              id="backup-search-input"
+              class="backup-search-input"
+              placeholder="Search backups (label, DPI, Hz, slot, model, date)…"
+              value="${esc(state.backupQuery)}"
+              autocomplete="off"
+            />
+            <button
+              type="button"
+              id="btn-backup-search-clear"
+              class="backup-search-clear"
+              aria-label="Clear search"
+              ${state.backupQuery ? "" : "hidden"}
+            >×</button>
+          </div>
+
+          <label class="backup-toolbar-select">
+            <span>Type</span>
+            <select id="backup-kind-filter">
+              <option value="all" ${state.backupKind === "all" ? "selected" : ""}>All types</option>
+              <option value="pinned" ${state.backupKind === "pinned" ? "selected" : ""}>★ Pinned</option>
+              <option value="initial" ${state.backupKind === "initial" ? "selected" : ""}>Initial</option>
+              <option value="auto" ${state.backupKind === "auto" ? "selected" : ""}>Auto</option>
+              <option value="manual" ${state.backupKind === "manual" ? "selected" : ""}>Manual</option>
+              <option value="imported" ${state.backupKind === "imported" ? "selected" : ""}>Imported</option>
+            </select>
+          </label>
+
+          <label class="backup-toolbar-select">
+            <span>Per page</span>
+            <select id="backup-page-size">
+              ${BACKUP_PAGE_SIZES.map(
+                (sz) => `<option value="${sz}" ${state.backupPageSize === sz ? "selected" : ""}>${sz}</option>`
+              ).join("")}
+            </select>
+          </label>
+        </div>
+
         <input type="file" id="file-import-backup-store" accept=".json,application/json" hidden />
       </div>
 
-      <div class="backup-list">${listHtml}</div>
+      <div id="backups-dynamic-host" class="stack-lg" style="gap:12px"></div>
     </div>
   `;
 
@@ -2970,11 +3435,12 @@ function renderBackupsTab(panel) {
   };
 
   $("#btn-clear-unpinned", panel).onclick = () => {
+    const currentUnpinned = state.localBackups.filter((e) => !e.pinned).length;
     showModal(
       `
         <h3>Clear Unpinned Backups?</h3>
         <p style="color:var(--text-1);margin:8px 0 14px">
-          Remove all <strong>${unpinnedCount}</strong> unpinned automatic backups from browser storage?
+          Remove all <strong>${currentUnpinned}</strong> unpinned automatic backups from browser storage?
           Pinned and initial backups will be kept.
         </p>
         <div class="btn-row" style="justify-content:flex-end">
@@ -2987,96 +3453,60 @@ function renderBackupsTab(panel) {
         $("#modal-confirm", dialog).onclick = () => {
           const { entries, removedCount } = clearUnpinnedBackups();
           state.localBackups = entries;
+          pruneSelectedBackups();
           updateBackupsTabBadge();
           close();
           toast(`Cleared ${removedCount} unpinned ${removedCount === 1 ? "backup" : "backups"}.`, "info");
-          renderBackupsTab(panel);
+          renderBackupsListSection(panel);
         };
       }
     );
+  };
+
+  const searchInput = $("#backup-search-input", panel);
+  const searchClear = $("#btn-backup-search-clear", panel);
+  searchInput.oninput = () => {
+    state.backupQuery = searchInput.value;
+    state.backupPage = 1;
+    searchClear.hidden = !state.backupQuery;
+    syncUrlParams({ push: false });
+    renderBackupsListSection(panel);
+  };
+  searchClear.onclick = () => {
+    state.backupQuery = "";
+    state.backupPage = 1;
+    searchInput.value = "";
+    searchClear.hidden = true;
+    searchInput.focus();
+    syncUrlParams({ push: false });
+    renderBackupsListSection(panel);
+  };
+
+  $("#backup-kind-filter", panel).onchange = (e) => {
+    state.backupKind = e.target.value;
+    state.backupPage = 1;
+    syncUrlParams({ push: false });
+    renderBackupsListSection(panel);
+  };
+
+  $("#backup-page-size", panel).onchange = (e) => {
+    state.backupPageSize = Number(e.target.value);
+    state.backupPage = 1;
+    syncUrlParams({ push: false });
+    renderBackupsListSection(panel);
   };
 
   const filterChk = $("#chk-backup-this-mouse", panel);
   if (filterChk) {
     filterChk.onchange = (e) => {
       state.backupFilterDeviceOnly = e.target.checked;
+      state.backupPage = 1;
+      syncUrlParams({ push: false });
       renderBackupsTab(panel);
     };
   }
 
-  const findEntry = (id) => state.localBackups.find((e) => e.id === id);
-
-  for (const btn of $$("[data-apply-backup]", panel)) {
-    btn.onclick = () => {
-      const entry = findEntry(btn.dataset.applyBackup);
-      if (!entry) return;
-      confirmAndApplyBackup(entry.backup, {
-        title: "Apply Backup to Mouse",
-        label: entry.label,
-      });
-    };
-  }
-
-  for (const btn of $$("[data-download-backup]", panel)) {
-    btn.onclick = () => {
-      const entry = findEntry(btn.dataset.downloadBackup);
-      if (!entry) return;
-      const stamp = String(entry.createdAt || new Date().toISOString())
-        .slice(0, 19)
-        .replace(/[:T]/g, "-");
-      const slug = (entry.deviceName || "g502").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-      downloadJson(`${slug}-backup-${stamp}.json`, entry.backup);
-      toast(`Downloaded backup (${entry.sectorCount} sectors)`, "success");
-    };
-  }
-
-  for (const btn of $$("[data-pin-backup]", panel)) {
-    btn.onclick = () => {
-      const { entry, entries } = togglePinBackup(btn.dataset.pinBackup);
-      state.localBackups = entries;
-      updateBackupsTabBadge();
-      if (entry) {
-        toast(entry.pinned ? "Pinned backup (protected from auto-cleanup)" : "Unpinned backup", "info", 2200);
-      }
-      renderBackupsTab(panel);
-    };
-  }
-
-  for (const btn of $$("[data-delete-backup]", panel)) {
-    btn.onclick = () => {
-      const entry = findEntry(btn.dataset.deleteBackup);
-      if (!entry) return;
-      const doDelete = () => {
-        state.localBackups = deleteBackupEntry(entry.id);
-        updateBackupsTabBadge();
-        toast("Deleted backup from browser storage.", "info", 2200);
-        renderBackupsTab(panel);
-      };
-      if (!entry.pinned) {
-        doDelete();
-        return;
-      }
-      showModal(
-        `
-          <h3>Delete Pinned Backup?</h3>
-          <p style="color:var(--text-1);margin:8px 0 14px">
-            <strong>${esc(entry.label)}</strong> is pinned. Permanently remove it from browser storage?
-          </p>
-          <div class="btn-row" style="justify-content:flex-end">
-            <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
-            <button type="button" class="btn btn-primary" id="modal-confirm">Delete</button>
-          </div>
-        `,
-        (dialog, close) => {
-          $("#modal-cancel", dialog).onclick = close;
-          $("#modal-confirm", dialog).onclick = () => {
-            close();
-            doDelete();
-          };
-        }
-      );
-    };
-  }
+  renderBackupsListSection(panel);
 }
 
 // ---------------------------------------------------------------- TAB 5: DIAGNOSTICS & SETUP
@@ -3295,12 +3725,21 @@ function initApp() {
 
   // Tabs
   for (const btn of $$(".tab-btn")) {
-    btn.onclick = () => {
-      state.activeTab = btn.dataset.tab;
-      state.recordingKey = false;
-      renderAll();
-    };
+    btn.onclick = () => setActiveTab(btn.dataset.tab, { pushHistory: true });
   }
+
+  // Browser Back / Forward navigation syncs tab & Backups filters/page
+  window.addEventListener("popstate", () => {
+    const view = parseUrlViewParams(location.search);
+    state.activeTab = view.tab;
+    state.backupQuery = view.query;
+    state.backupKind = view.kind;
+    state.backupPage = view.page;
+    state.backupPageSize = view.pageSize;
+    state.backupFilterDeviceOnly = view.deviceOnly;
+    state.recordingKey = false;
+    renderAll();
+  });
 
   // Listen for physical WebHID connect / disconnect events
   if (isWebHidSupported() && navigator.hid.addEventListener) {

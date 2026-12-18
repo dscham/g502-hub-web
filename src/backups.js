@@ -17,6 +17,10 @@ import {
 export const BACKUPS_STORAGE_KEY = "g502-hub-web:backups:v1";
 export const SETTINGS_STORAGE_KEY = "g502-hub-web:settings:v1";
 export const MAX_STORED_BACKUPS = 50;
+export const BACKUP_PAGE_SIZES = Object.freeze([5, 10, 20, 50]);
+export const DEFAULT_BACKUP_PAGE_SIZE = 10;
+export const VALID_TABS = Object.freeze(["sensitivity", "assignments", "lighting", "profiles", "backups", "diagnostics"]);
+export const VALID_BACKUP_KINDS = Object.freeze(["all", "pinned", "initial", "auto", "manual", "imported"]);
 
 function defaultStorage() {
   try {
@@ -282,11 +286,41 @@ export function togglePinBackup(id, storage = defaultStorage()) {
   return { entry: updated, entries };
 }
 
+export function setPinBackups(ids, pinned, storage = defaultStorage()) {
+  const idSet = ids instanceof Set ? ids : new Set(ids ?? []);
+  if (idSet.size === 0) {
+    return { entries: loadBackups(storage), updatedCount: 0 };
+  }
+  const targetPinned = Boolean(pinned);
+  const existing = loadBackups(storage);
+  let updatedCount = 0;
+  const next = existing.map((e) => {
+    if (!idSet.has(e.id)) return e;
+    if (Boolean(e.pinned) !== targetPinned) {
+      updatedCount += 1;
+      return { ...e, pinned: targetPinned };
+    }
+    return e;
+  });
+  const { entries } = persistBackups(next, storage);
+  return { entries, updatedCount };
+}
+
 export function deleteBackupEntry(id, storage = defaultStorage()) {
   const existing = loadBackups(storage);
   const next = existing.filter((e) => e.id !== id);
   const { entries } = persistBackups(next, storage);
   return entries;
+}
+
+export function deleteBackupEntries(ids, storage = defaultStorage()) {
+  const idSet = ids instanceof Set ? ids : new Set(ids ?? []);
+  const existing = loadBackups(storage);
+  if (idSet.size === 0) return { entries: existing, removedCount: 0 };
+  const kept = existing.filter((e) => !idSet.has(e.id));
+  const removedCount = existing.length - kept.length;
+  const { entries } = persistBackups(kept, storage);
+  return { entries, removedCount };
 }
 
 export function clearUnpinnedBackups(storage = defaultStorage()) {
@@ -295,6 +329,116 @@ export function clearUnpinnedBackups(storage = defaultStorage()) {
   const removedCount = existing.length - kept.length;
   const { entries } = persistBackups(kept, storage);
   return { entries, removedCount };
+}
+
+/**
+ * Filter stored backups by multi-term text query, kind/pinned filter, and optional device filter.
+ */
+export function filterBackups(entries, { query = "", kind = "all", deviceId = null, deviceOnly = false } = {}) {
+  const terms = String(query ?? "")
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  return (entries ?? []).filter((entry) => {
+    if (deviceOnly && deviceId && entry.deviceId && entry.deviceId !== deviceId) {
+      return false;
+    }
+    if (kind === "pinned") {
+      if (!entry.pinned) return false;
+    } else if (kind && kind !== "all") {
+      if ((entry.kind || "auto") !== kind) return false;
+    }
+    if (terms.length > 0) {
+      const haystack = [
+        entry.label,
+        entry.summary,
+        entry.deviceName,
+        entry.deviceId,
+        entry.kind,
+        entry.createdAt,
+        entry.pinned ? "pinned" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      for (const term of terms) {
+        if (!haystack.includes(term)) return false;
+      }
+    }
+    return true;
+  });
+}
+
+/**
+ * Paginate a list of backups with safe page clamping.
+ */
+export function paginateBackups(entries, { page = 1, pageSize = DEFAULT_BACKUP_PAGE_SIZE } = {}) {
+  const list = entries ?? [];
+  const validSize = BACKUP_PAGE_SIZES.includes(Number(pageSize)) ? Number(pageSize) : DEFAULT_BACKUP_PAGE_SIZE;
+  const totalItems = list.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / validSize));
+  const rawPage = Number.parseInt(page, 10);
+  const clampedPage = Number.isFinite(rawPage) ? Math.min(totalPages, Math.max(1, rawPage)) : 1;
+  const start = (clampedPage - 1) * validSize;
+  const items = list.slice(start, start + validSize);
+  return {
+    items,
+    page: clampedPage,
+    pageSize: validSize,
+    totalItems,
+    totalPages,
+    from: totalItems === 0 ? 0 : start + 1,
+    to: totalItems === 0 ? 0 : start + items.length,
+  };
+}
+
+/**
+ * Parse view & Backups pagination/filter parameters from a URL query string.
+ */
+export function parseUrlViewParams(search = "") {
+  const params = new URLSearchParams(search);
+  const rawTab = params.get("tab") || "sensitivity";
+  const tab = VALID_TABS.includes(rawTab) ? rawTab : "sensitivity";
+  const query = params.get("q") || "";
+  const rawKind = params.get("kind") || "all";
+  const kind = VALID_BACKUP_KINDS.includes(rawKind) ? rawKind : "all";
+  const rawPage = Number.parseInt(params.get("page") || "1", 10);
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+  const rawPer = Number.parseInt(params.get("per") || String(DEFAULT_BACKUP_PAGE_SIZE), 10);
+  const pageSize = BACKUP_PAGE_SIZES.includes(rawPer) ? rawPer : DEFAULT_BACKUP_PAGE_SIZE;
+  const deviceOnly = params.get("device") === "1";
+  return { tab, query, kind, page, pageSize, deviceOnly };
+}
+
+/**
+ * Serialize view & Backups pagination/filter state to a clean URL query string (omitting defaults).
+ */
+export function buildUrlViewParams({
+  tab = "sensitivity",
+  query = "",
+  kind = "all",
+  page = 1,
+  pageSize = DEFAULT_BACKUP_PAGE_SIZE,
+  deviceOnly = false,
+} = {}) {
+  const params = new URLSearchParams();
+  if (tab && tab !== "sensitivity" && VALID_TABS.includes(tab)) {
+    params.set("tab", tab);
+  }
+  if (tab === "backups") {
+    const cleanQ = String(query ?? "").trim();
+    if (cleanQ) params.set("q", cleanQ);
+    if (kind && kind !== "all" && VALID_BACKUP_KINDS.includes(kind)) params.set("kind", kind);
+    if (Number.isInteger(page) && page > 1) params.set("page", String(page));
+    if (BACKUP_PAGE_SIZES.includes(pageSize) && pageSize !== DEFAULT_BACKUP_PAGE_SIZE) {
+      params.set("per", String(pageSize));
+    }
+    if (deviceOnly) params.set("device", "1");
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
 }
 
 export function estimateBackupStorageBytes(storage = defaultStorage()) {
