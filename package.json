@@ -1,0 +1,11 @@
+{
+  "name": "g502-hub-web",
+  "version": "1.0.0",
+  "description": "Zero-build-dependency WebHID browser configurator for Logitech G502 mice",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "serve": "python3 -m http.server 8765"
+  }
+}

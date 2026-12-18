@@ -1,0 +1,2350 @@
+/**
+ * G502 Hub Web — Main browser application controller (zero build step, pure ES modules).
+ */
+
+import {
+  CONSUMER,
+  CONSUMER_LABELS,
+  DOM_CODE_TO_HID,
+  DOM_MODIFIER_CODES,
+  FEATURES,
+  HERO_BUTTONS,
+  HERO_POSITIONS,
+  KEYS,
+  MODIFIERS,
+  MODIFIER_LABELS,
+  buttonMetaForSlot,
+  generateUdevRules,
+} from "./constants.js";
+import { G502Device, MODE_ONBOARD, ROM } from "./device.js";
+import { getPermittedWebHidDevices, isWebHidSupported, requestWebHidDevices } from "./hidpp.js";
+import {
+  Consumer,
+  DirEntry,
+  Directory,
+  Disabled,
+  Key,
+  LED_EFFECT_LABELS,
+  LedEffect,
+  Macro,
+  MouseButton,
+  Profile,
+  SPECIAL,
+  SPECIAL_LABELS,
+  Special,
+  Unassigned,
+  bytesEqual,
+  bytesToHex,
+  crcOk,
+  exportSingleProfile,
+  hzToIntervalMs,
+  importSingleProfile,
+  intervalMsToHz,
+  parseBackupDocument,
+  seal,
+  snapDpi,
+  stepDpi,
+  stepForDpi,
+} from "./onboard.js";
+import { renderMouseSvg } from "./svg-mouse.js";
+
+const STAGE_COLORS = ["#38bdf8", "#06d6f0", "#10b981", "#f59e0b", "#f43f5e"];
+const COLOR_SWATCHES = ["#06d6f0", "#0088ff", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#ffffff", "#ff6b00"];
+const UDEV_INSTALL_CMD =
+  `sudo tee /etc/udev/rules.d/70-g502-hub.rules >/dev/null <<'EOF'\n${generateUdevRules()}EOF\nsudo udevadm control --reload-rules && sudo udevadm trigger`;
+
+// ---------------------------------------------------------------- Application State
+
+const state = {
+  dev: null,
+  connected: false,
+  busy: false,
+
+  // Device metadata
+  name: "",
+  firmware: [],
+  features: [],
+  info: null,
+  mode: MODE_ONBOARD,
+  battery: null,
+  dpiInfo: null,
+  rateInfo: null,
+  ledZones: [],
+
+  // Onboard memory state
+  usingRom: false,
+  directory: null,
+  originalDirectoryBytes: null,
+  activeSlot: 1,
+  editingSlot: 1,
+  profiles: new Map(),           // slot (1..N) -> Profile
+  originalProfileBytes: new Map(), // slot (1..N) -> Uint8Array
+  emptySlots: new Set(),         // slots with erased/bad-CRC user flash
+  romProfiles: [],               // factory ROM Profile[]
+
+  // Safety session backup (auto-captured before first flash write)
+  sessionBackup: null,
+
+  // UI view state
+  activeTab: "sensitivity",
+  selectedSlot: 5,               // default selected button slot on Assignments
+  hoveredSlot: null,
+  gshiftLayer: false,
+  editorCategory: "mouse",
+  recordingKey: false,
+  selectedZone: 0,
+  syncLedZones: false,
+  liveDpiPreview: false,
+  liveLedPreview: true,
+
+  // Live HID++ traffic trace
+  traceEnabled: true,
+  traceLog: [],
+  _unsubTrace: null,
+};
+
+// ---------------------------------------------------------------- DOM Helpers
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function toast(message, kind = "info", durationMs = 4200) {
+  const stack = $("#toast-stack");
+  const el = document.createElement("div");
+  el.className = `toast is-${kind}`;
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity 200ms ease";
+    setTimeout(() => el.remove(), 220);
+  }, durationMs);
+}
+
+async function copyText(text, label = "Copied to clipboard") {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(label, "success");
+  } catch {
+    toast("Clipboard write blocked — select and copy manually.", "error");
+  }
+}
+
+function downloadJson(filename, textOrObj) {
+  const text = typeof textOrObj === "string" ? textOrObj : JSON.stringify(textOrObj, null, 2) + "\n";
+  const blob = new Blob([text], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function showModal(html, onBind) {
+  const backdrop = $("#modal-backdrop");
+  const dialog = $("#modal-dialog");
+  dialog.innerHTML = html;
+  backdrop.hidden = false;
+  const close = () => {
+    backdrop.hidden = true;
+    dialog.innerHTML = "";
+  };
+  backdrop.onclick = (e) => {
+    if (e.target === backdrop) close();
+  };
+  if (onBind) onBind(dialog, close);
+}
+
+// ---------------------------------------------------------------- Dirty Tracking & Profile Helpers
+
+function currentProfile() {
+  return state.profiles.get(state.editingSlot) ?? null;
+}
+
+function slotDisplayName(slot) {
+  const p = state.profiles.get(slot);
+  const label = p?.label;
+  return label ? `Slot ${slot} · ${label}` : `Profile ${slot}`;
+}
+
+function isSlotDirty(slot) {
+  const p = state.profiles.get(slot);
+  const orig = state.originalProfileBytes.get(slot);
+  if (!p || !orig) return false;
+  if (state.emptySlots.has(slot)) return false;
+  return !bytesEqual(p.encode(), orig);
+}
+
+function isDirectoryDirty() {
+  if (!state.directory || !state.originalDirectoryBytes || !state.info) return false;
+  return !bytesEqual(state.directory.encode(state.info.sectorSize), state.originalDirectoryBytes);
+}
+
+function dirtySlots() {
+  const out = [];
+  if (!state.info) return out;
+  for (let s = 1; s <= state.info.profileCount; s++) {
+    if (isSlotDirty(s)) out.push(s);
+  }
+  return out;
+}
+
+function hasUnsavedChanges() {
+  return isDirectoryDirty() || dirtySlots().length > 0;
+}
+
+function ensureSlotSeeded(slot) {
+  if (!state.emptySlots.has(slot)) return;
+  const romSrc = state.romProfiles[Math.min(slot - 1, state.romProfiles.length - 1)] ?? state.romProfiles[0];
+  if (romSrc) {
+    state.profiles.set(slot, Profile.decode(seal(romSrc.raw)));
+  }
+  state.emptySlots.delete(slot);
+}
+
+function updateDirtyHeader() {
+  const dirty = hasUnsavedChanges();
+  $("#dirty-controls").hidden = !state.connected || !dirty;
+  if (dirty) {
+    const count = dirtySlots().length + (isDirectoryDirty() ? 1 : 0);
+    $("#dirty-badge").textContent = `${count} pending flash ${count === 1 ? "write" : "writes"}`;
+  }
+}
+
+// ---------------------------------------------------------------- Connection Lifecycle
+
+function attachTraceListener(dev) {
+  if (state._unsubTrace) state._unsubTrace();
+  state._unsubTrace = dev.transport.onTrace((entry) => {
+    if (!state.traceEnabled) return;
+    state.traceLog.push(entry);
+    if (state.traceLog.length > 500) state.traceLog.shift();
+    if (state.activeTab === "diagnostics") {
+      appendTraceLine(entry);
+    }
+  });
+}
+
+async function loadDeviceState(dev) {
+  state.dev = dev;
+  state.connected = true;
+  state.sessionBackup = null;
+  state.traceLog = [];
+  attachTraceListener(dev);
+
+  const [name, firmware, features, info, mode, dpiInfo, rateInfo, ledZones, battery] = await Promise.all([
+    dev.name(),
+    dev.firmware().catch(() => []),
+    dev.features().catch(() => []),
+    dev.onboardInfo(),
+    dev.getMode().catch(() => MODE_ONBOARD),
+    dev.readDpiInfo(),
+    dev.readReportRateInfo(),
+    dev.ledZones().catch(() => []),
+    dev.battery().catch(() => null),
+  ]);
+
+  state.name = name;
+  state.firmware = firmware;
+  state.features = features;
+  state.info = info;
+  state.mode = mode;
+  state.dpiInfo = dpiInfo;
+  state.rateInfo = rateInfo;
+  state.ledZones = ledZones;
+  state.battery = battery;
+
+  // Read ROM profiles first so we always have factory defaults available
+  state.romProfiles = [];
+  for (let r = 1; r <= Math.max(1, info.romProfileCount); r++) {
+    try {
+      const romBytes = await dev.readSector(ROM + r);
+      state.romProfiles.push(Profile.decode(romBytes));
+    } catch {
+      break;
+    }
+  }
+
+  // Read user directory or detect fresh ROM-only mouse
+  const userDir = await dev.userDirectory();
+  state.usingRom = userDir === null;
+  const dir = userDir ?? (await dev.readDirectory());
+  state.directory = dir ? dir.clone() : null;
+  state.originalDirectoryBytes = userDir ? userDir.encode(info.sectorSize) : null;
+
+  // Read active profile sector
+  let currentSector = 1;
+  try {
+    currentSector = await dev.getCurrentProfile();
+  } catch {
+    currentSector = dir?.entries[0]?.sector ?? 1;
+  }
+
+  state.profiles = new Map();
+  state.originalProfileBytes = new Map();
+  state.emptySlots = new Set();
+
+  if (state.usingRom) {
+    for (let slot = 1; slot <= info.profileCount; slot++) {
+      const romP = state.romProfiles[Math.min(slot - 1, state.romProfiles.length - 1)] ?? state.romProfiles[0];
+      if (romP) {
+        const copy = Profile.decode(romP.raw);
+        state.profiles.set(slot, copy);
+        state.originalProfileBytes.set(slot, new Uint8Array(romP.raw));
+      }
+    }
+    const romIdx = currentSector >= ROM ? currentSector - ROM : 1;
+    state.activeSlot = Math.max(1, Math.min(info.profileCount, romIdx));
+  } else {
+    for (let slot = 1; slot <= info.profileCount; slot++) {
+      const entry = state.directory.entries[slot - 1];
+      const sector = entry?.sector ?? slot;
+      const raw = await dev.readSector(sector);
+      state.originalProfileBytes.set(slot, new Uint8Array(raw));
+      if (crcOk(raw)) {
+        state.profiles.set(slot, Profile.decode(raw));
+      } else {
+        state.emptySlots.add(slot);
+        // Display factory ROM defaults for preview until edited/activated
+        const romFallback = state.romProfiles[Math.min(slot - 1, state.romProfiles.length - 1)] ?? state.romProfiles[0];
+        state.profiles.set(slot, romFallback ? Profile.decode(romFallback.raw) : Profile.decode(raw));
+      }
+    }
+    const foundIdx = state.directory.entries.findIndex((e) => e.sector === currentSector);
+    state.activeSlot = foundIdx >= 0 ? foundIdx + 1 : 1;
+  }
+
+  state.editingSlot = state.activeSlot;
+  if (state.ledZones.length === 0 && state.activeTab === "lighting") {
+    state.activeTab = "sensitivity";
+  }
+  // Pick a sensible default selected button slot (sniper/G6)
+  state.selectedSlot = dev.modelInfo.positions.indexOf(5);
+  if (state.selectedSlot < 0) state.selectedSlot = 0;
+
+  renderAll();
+}
+
+async function connectFirstResponding(hidDevices, { silent = false } = {}) {
+  let lastErr = null;
+  for (const hidDevice of hidDevices) {
+    try {
+      const dev = await G502Device.connect(hidDevice);
+      await loadDeviceState(dev);
+      return dev;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (!silent && lastErr) {
+    throw lastErr;
+  }
+  return null;
+}
+
+async function connectWebHid() {
+  try {
+    const hidDevices = await requestWebHidDevices();
+    if (!hidDevices.length) return; // user cancelled chooser
+    if (state.dev) await disconnectDevice(true);
+    toast("Connecting to mouse over WebHID…", "info", 2200);
+    const dev = await connectFirstResponding(hidDevices);
+    if (dev) {
+      toast(`Connected to ${dev.model} (HID++ ${dev.protocol.major}.${dev.protocol.minor})`, "success");
+    }
+  } catch (err) {
+    toast(err.message || String(err), "error", 6500);
+  }
+}
+
+async function tryAutoConnectWebHid() {
+  if (!isWebHidSupported() || state.connected) return;
+  try {
+    const permitted = await getPermittedWebHidDevices();
+    if (!permitted.length) return;
+    const dev = await connectFirstResponding(permitted, { silent: true });
+    if (dev) {
+      toast(`Auto-connected to ${dev.model} (HID++ ${dev.protocol.major}.${dev.protocol.minor})`, "success");
+    }
+  } catch {
+    // stay on welcome screen if remembered device is asleep or unplugged
+  }
+}
+
+async function disconnectDevice(silent = false) {
+  if (state._unsubTrace) {
+    state._unsubTrace();
+    state._unsubTrace = null;
+  }
+  if (state.dev) {
+    try {
+      await state.dev.close();
+    } catch {
+      // ignore
+    }
+  }
+  state.dev = null;
+  state.connected = false;
+  state.sessionBackup = null;
+  state.profiles.clear();
+  state.originalProfileBytes.clear();
+  state.emptySlots.clear();
+  if (!silent) toast("Disconnected from mouse.", "info");
+  renderAll();
+}
+
+// ---------------------------------------------------------------- Safe Flash Write Pipeline
+
+async function captureSessionBackupIfNeeded() {
+  if (state.sessionBackup || !state.dev) return;
+  toast("Capturing automatic pre-write session backup…", "info", 2400);
+  state.sessionBackup = await state.dev.dumpBackup();
+}
+
+async function initializeUserFlashFromRom() {
+  if (!state.dev || !state.usingRom) return;
+  state.busy = true;
+  renderBanners();
+  try {
+    await captureSessionBackupIfNeeded();
+    await state.dev.initUserProfiles();
+    await loadDeviceState(state.dev);
+    toast("Factory ROM profiles copied to writable user flash & verified!", "success", 5000);
+  } catch (err) {
+    toast(`Initialization failed: ${err.message}`, "error", 6000);
+  } finally {
+    state.busy = false;
+    renderAll();
+  }
+}
+
+async function saveChangesToMouse() {
+  if (!state.dev || state.busy) return;
+  if (state.usingRom) {
+    toast("Initialize writable user profiles first before saving.", "error");
+    return;
+  }
+  const slotsToWrite = dirtySlots();
+  const dirChanged = isDirectoryDirty();
+  if (slotsToWrite.length === 0 && !dirChanged) {
+    toast("No unsaved changes.", "info");
+    return;
+  }
+
+  state.busy = true;
+  $("#btn-save").disabled = true;
+  $("#btn-save").textContent = "Writing & verifying…";
+
+  try {
+    await captureSessionBackupIfNeeded();
+
+    for (const slot of slotsToWrite) {
+      const entry = state.directory.entries[slot - 1];
+      const sector = entry?.sector ?? slot;
+      const profile = state.profiles.get(slot);
+      await state.dev.writeProfile(sector, profile);
+      state.originalProfileBytes.set(slot, profile.encode());
+    }
+
+    if (dirChanged) {
+      const dirBytes = state.directory.encode(state.info.sectorSize);
+      await state.dev.writeSector(0x0000, dirBytes);
+      state.originalDirectoryBytes = dirBytes;
+      // Firmware quirk: directory writes can shift active profile pointer, so re-select active slot
+      const activeSector = state.directory.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
+      await state.dev.setCurrentProfile(activeSector);
+    }
+
+    // If the currently active onboard profile was modified, reload it so changes take effect immediately
+    if (slotsToWrite.includes(state.activeSlot) && state.mode === MODE_ONBOARD) {
+      await state.dev.reloadCurrentProfile();
+    }
+
+    const totalSectors = slotsToWrite.length + (dirChanged ? 1 : 0);
+    toast(
+      `Saved ${totalSectors} ${totalSectors === 1 ? "sector" : "sectors"} to onboard flash — CRC-16 & read-back verified!`,
+      "success",
+      5000
+    );
+  } catch (err) {
+    toast(`Save failed: ${err.message}`, "error", 7500);
+  } finally {
+    state.busy = false;
+    $("#btn-save").disabled = false;
+    $("#btn-save").innerHTML = `<span class="btn-icon">⇪</span> Save to Mouse`;
+    renderAll();
+  }
+}
+
+function revertChanges() {
+  if (!state.info) return;
+  if (state.originalDirectoryBytes) {
+    const dir = Directory.decode(state.originalDirectoryBytes);
+    if (dir) state.directory = dir;
+  }
+  for (let slot = 1; slot <= state.info.profileCount; slot++) {
+    const orig = state.originalProfileBytes.get(slot);
+    if (!orig) continue;
+    if (crcOk(orig) || state.usingRom) {
+      state.profiles.set(slot, Profile.decode(orig));
+    } else {
+      state.emptySlots.add(slot);
+      const rom = state.romProfiles[Math.min(slot - 1, state.romProfiles.length - 1)] ?? state.romProfiles[0];
+      state.profiles.set(slot, rom ? Profile.decode(rom.raw) : Profile.decode(orig));
+    }
+  }
+  toast("Reverted unsaved edits.", "info");
+  renderAll();
+}
+
+// ---------------------------------------------------------------- Top-Level Render
+
+function renderAll() {
+  renderHeader();
+  renderBanners();
+  $("#welcome-view").hidden = state.connected;
+  $("#workspace-view").hidden = !state.connected;
+
+  if (!state.connected) {
+    renderWelcomePreview();
+    return;
+  }
+
+  // Hide Lighting tab cleanly when device has no 0x8070 ColorLedEffects
+  const hasLighting = state.ledZones.length > 0;
+  $("#tab-btn-lighting").hidden = !hasLighting;
+
+  for (const btn of $$(".tab-btn")) {
+    const active = btn.dataset.tab === state.activeTab;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+
+  renderActiveTab();
+}
+
+function renderHeader() {
+  const pill = $("#device-status-pill");
+  const label = $("#device-status-label");
+  const profileBar = $("#topbar-profile-bar");
+  const btnDisconnect = $("#btn-disconnect");
+  const batPill = $("#battery-pill");
+  const fwPill = $("#firmware-pill");
+
+  if (!state.connected) {
+    pill.className = "device-pill is-disconnected";
+    label.textContent = "No mouse connected";
+    profileBar.hidden = true;
+    btnDisconnect.hidden = true;
+    $("#dirty-controls").hidden = true;
+    return;
+  }
+
+  const connTag = state.dev.wireless ? `Wireless #${state.dev.index}` : "USB Wired";
+  pill.className = "device-pill is-connected";
+  label.textContent = `${state.dev.model} · ${connTag}`;
+  profileBar.hidden = false;
+  btnDisconnect.hidden = false;
+
+  const sel = $("#header-profile-select");
+  sel.innerHTML = "";
+  for (let s = 1; s <= state.info.profileCount; s++) {
+    const opt = document.createElement("option");
+    opt.value = String(s);
+    const activeMark = s === state.activeSlot ? " ★" : "";
+    const dirtyMark = isSlotDirty(s) ? " •" : "";
+    opt.textContent = `${slotDisplayName(s)}${activeMark}${dirtyMark}`;
+    if (s === state.editingSlot) opt.selected = true;
+    sel.appendChild(opt);
+  }
+
+  if (state.battery) {
+    batPill.hidden = false;
+    batPill.textContent = `${state.battery.charging ? "⚡" : "🔋"} ${state.battery.percent}%`;
+    batPill.title = state.battery.status;
+  } else {
+    batPill.hidden = true;
+  }
+
+  if (state.firmware.length > 0) {
+    fwPill.hidden = false;
+    fwPill.textContent = state.firmware[0].label;
+  } else {
+    fwPill.hidden = true;
+  }
+
+  updateDirtyHeader();
+}
+
+function renderBanners() {
+  const area = $("#banner-area");
+  const items = [];
+
+  if (state.connected && state.usingRom) {
+    items.push(`
+      <div class="banner banner-warn">
+        <div>
+          <strong>Factory ROM Profiles Active:</strong>
+          This mouse's user flash directory (<code>0x0000</code>) has never been written. Initialize writable user profiles
+          to copy factory ROM slots into user flash safely (writing directory <code>0x0000</code> last).
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-action="init-rom" ${state.busy ? "disabled" : ""}>
+          ${state.busy ? "Initializing…" : "Initialize User Profiles"}
+        </button>
+      </div>
+    `);
+  }
+
+  if (state.connected && state.sessionBackup) {
+    items.push(`
+      <div class="banner banner-success">
+        <div>
+          <strong>Pre-write Session Backup Ready:</strong>
+          Captured original flash sectors before your first edit this session (<code>g502-hub</code> JSON format).
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="download-session-backup">
+          Download Session Backup (.json)
+        </button>
+      </div>
+    `);
+  }
+
+  area.innerHTML = items.join("");
+  const initBtn = $('[data-action="init-rom"]', area);
+  if (initBtn) initBtn.onclick = initializeUserFlashFromRom;
+  const dlBtn = $('[data-action="download-session-backup"]', area);
+  if (dlBtn) {
+    dlBtn.onclick = () =>
+      downloadJson(`g502-session-backup-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.json`, state.sessionBackup);
+  }
+}
+
+function renderWelcomePreview() {
+  const host = $("#welcome-mouse-preview");
+  if (!host.dataset.rendered) {
+    host.innerHTML = renderMouseSvg({
+      shape: "hero",
+      positions: HERO_POSITIONS,
+      selectedSlot: 5,
+      hasRgb: true,
+      leds: [LedEffect.breathing([6, 214, 240], 4500, 100), LedEffect.breathing([6, 214, 240], 4500, 100)],
+    });
+    host.dataset.rendered = "1";
+  }
+  $("#webhid-warning").hidden = isWebHidSupported();
+  $("#welcome-udev-code").textContent = generateUdevRules();
+}
+
+function renderActiveTab() {
+  const panel = $("#tab-panel");
+  switch (state.activeTab) {
+    case "sensitivity":
+      renderSensitivityTab(panel);
+      break;
+    case "assignments":
+      renderAssignmentsTab(panel);
+      break;
+    case "lighting":
+      renderLightingTab(panel);
+      break;
+    case "profiles":
+      renderProfilesTab(panel);
+      break;
+    case "diagnostics":
+      renderDiagnosticsTab(panel);
+      break;
+  }
+}
+
+// ---------------------------------------------------------------- TAB 1: SENSITIVITY
+
+function dpiToLogPercent(dpi, min, max) {
+  const lo = Math.log(Math.max(1, min));
+  const hi = Math.log(Math.max(min + 1, max));
+  const val = Math.log(Math.min(max, Math.max(min, dpi)));
+  return ((val - lo) / (hi - lo)) * 100;
+}
+
+function logPercentToDpi(pct, min, max) {
+  const clamped = Math.min(100, Math.max(0, pct));
+  const lo = Math.log(Math.max(1, min));
+  const hi = Math.log(Math.max(min + 1, max));
+  return Math.exp(lo + (clamped / 100) * (hi - lo));
+}
+
+function renderSensitivityTab(panel) {
+  const profile = currentProfile();
+  const { min, max, segments, feature, dpiX, dpiY, lod, hasLod } = state.dpiInfo;
+  const is2202 = feature === FEATURES.EXTENDED_ADJUSTABLE_DPI;
+
+  const ticks = [100, 400, 800, 1600, 3200, 6400, 12800, 25600, 44000].filter((t) => t >= min && t <= max);
+  if (!ticks.includes(min)) ticks.unshift(min);
+  if (!ticks.includes(max)) ticks.push(max);
+
+  const handlesHtml = profile.dpi
+    .map((val, i) => {
+      if (!val || val === 0xffff) return "";
+      const pct = dpiToLogPercent(val, min, max).toFixed(2);
+      const tags = [
+        i === profile.defaultDpiIndex ? "★" : "",
+        i === profile.shiftDpiIndex ? "⌖" : "",
+      ]
+        .filter(Boolean)
+        .join("");
+      return `
+        <div class="dpi-handle" data-stage="${i}" style="left:${pct}%;--handle-color:${STAGE_COLORS[i]};" title="Stage ${i + 1}: ${val} DPI">
+          ${i + 1}
+          <span class="dpi-handle-tip">${val}${tags ? " " + tags : ""}</span>
+        </div>
+      `;
+    })
+    .join("");
+
+  const ticksHtml = ticks
+    .map((t) => {
+      const pct = dpiToLogPercent(t, min, max).toFixed(2);
+      const label = t >= 1000 ? `${t / 1000}k` : String(t);
+      return `<span class="dpi-tick" style="left:${pct}%">${label}</span>`;
+    })
+    .join("");
+
+  const enabledCount = profile.dpiLevels().length;
+  const stagesHtml = profile.dpi
+    .map((val, i) => {
+      const enabled = val !== 0 && val !== 0xffff;
+      const isDefault = profile.defaultDpiIndex === i;
+      const isSniper = profile.shiftDpiIndex === i;
+      const stepHere = enabled ? stepForDpi(val, segments) : stepForDpi(800, segments);
+      return `
+        <div class="dpi-stage-row ${enabled ? "" : "is-disabled"}" data-stage-row="${i}">
+          <span class="stage-dot" style="background:${enabled ? STAGE_COLORS[i] : "#334155"}">${i + 1}</span>
+          <div class="dpi-stepper">
+            <button type="button" data-dpi-step="-1" data-stage="${i}" ${!enabled || state.usingRom ? "disabled" : ""} title="Decrease by ${stepHere} DPI">−</button>
+            <input type="number" data-dpi-input="${i}" value="${enabled ? val : ""}" placeholder="Off" min="${min}" max="${max}" ${!enabled || state.usingRom ? "disabled" : ""} />
+            <button type="button" data-dpi-step="1" data-stage="${i}" ${!enabled || state.usingRom ? "disabled" : ""} title="Increase by ${stepHere} DPI">+</button>
+          </div>
+          <div class="stage-badges">
+            <button type="button" class="chip-toggle ${isDefault ? "is-default" : ""}" data-set-default="${i}" ${!enabled || state.usingRom ? "disabled" : ""}>
+              ★ Default
+            </button>
+            <button type="button" class="chip-toggle ${isSniper ? "is-sniper" : ""}" data-set-sniper="${i}" ${!enabled || state.usingRom ? "disabled" : ""}>
+              ⌖ Sniper Shift
+            </button>
+            ${enabled ? `<span class="mono" style="font-size:11px;color:var(--text-3)">step ${stepHere}</span>` : ""}
+          </div>
+          <div class="btn-row">
+            ${
+              enabled
+                ? `<button type="button" class="btn btn-ghost btn-sm" data-live-dpi="${i}" title="Send ${val} DPI directly to sensor RAM">Live</button>`
+                : ""
+            }
+            <button type="button" class="btn btn-secondary btn-sm" data-toggle-stage="${i}" ${
+              state.usingRom || (enabled && enabledCount <= 1) ? "disabled" : ""
+            }>
+              ${enabled ? "Disable" : "Enable"}
+            </button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  // Polling rate pills
+  const rateHzList = state.rateInfo?.hzList ?? [125, 250, 500, 1000];
+  const currentProfileHz = profile.reportRateHz;
+  const rateButtonsHtml = rateHzList
+    .map((hz) => {
+      const ms = hzToIntervalMs(hz);
+      const isSelected = ms !== null ? profile.reportIntervalMs === ms : false;
+      const disabled = state.usingRom || ms === null;
+      return `
+        <button type="button" class="seg-btn ${isSelected ? "is-active" : ""}" data-rate-hz="${hz}" ${disabled ? "disabled" : ""}
+          title="${ms === null ? "Sub-1ms rates are live-only (onboard profile byte 0 stores 1–8 ms)" : `${hz} Hz (${ms} ms)`}">
+          ${hz >= 1000 ? `${hz / 1000} kHz` : `${hz} Hz`}
+        </button>
+      `;
+    })
+    .join("");
+
+  const extendedSensorHtml = is2202
+    ? `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>Extended Sensor Live Telemetry (<code>0x2202</code>)</h3>
+            <p class="card-sub">Decoded from multi-page split-BE16 sensor ranges (${min.toLocaleString()}–${max.toLocaleString()} DPI).</p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-2202">Refresh Live Readout</button>
+        </div>
+        <div class="kv-grid" style="margin-bottom:14px">
+          <div class="kv-box">
+            <div class="k">Live X-Axis DPI</div>
+            <div class="v" id="live-x-val">${dpiX.toLocaleString()} DPI</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">Live Y-Axis DPI</div>
+            <div class="v" id="live-y-val">${dpiY.toLocaleString()} DPI</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">Lift-Off Distance (LOD)</div>
+            <div class="v">
+              ${
+                hasLod
+                  ? `<div class="segmented" style="margin-top:4px">
+                      ${[
+                        [1, "Low"],
+                        [2, "Med"],
+                        [3, "High"],
+                      ]
+                        .map(
+                          ([code, lbl]) =>
+                            `<button type="button" class="seg-btn btn-sm ${lod === code ? "is-active" : ""}" data-lod="${code}">${lbl}</button>`
+                        )
+                        .join("")}
+                    </div>`
+                  : "Not reported"
+              }
+            </div>
+          </div>
+        </div>
+        <details>
+          <summary style="cursor:pointer;color:var(--text-2);font-size:12.5px">
+            View piecewise DPI step table (${segments.length} segments)
+          </summary>
+          <table class="data-table" style="margin-top:10px">
+            <thead><tr><th>Range (DPI)</th><th>Step Increment</th></tr></thead>
+            <tbody>
+              ${segments
+                .map(
+                  (s) =>
+                    `<tr><td class="mono">${s.min.toLocaleString()} – ${s.max.toLocaleString()}</td><td class="mono">${s.step} DPI</td></tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </details>
+      </div>
+    `
+    : "";
+
+  panel.innerHTML = `
+    <div class="stack-lg">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>DPI Stages — ${esc(slotDisplayName(state.editingSlot))}</h3>
+            <p class="card-sub">
+              Logarithmic track (${min.toLocaleString()} – ${max.toLocaleString()} DPI, piecewise snapping via <code>${esc(state.dpiInfo.featureName)}</code>). Drag handles or edit exact values below.
+            </p>
+          </div>
+          <label class="chip-toggle ${state.liveDpiPreview ? "is-default" : ""}" style="user-select:none">
+            <input type="checkbox" id="chk-live-dpi" ${state.liveDpiPreview ? "checked" : ""} style="accent-color:var(--accent)" />
+            Auto Live Preview
+          </label>
+        </div>
+
+        <div class="dpi-track-wrap">
+          <div class="dpi-track" id="dpi-track">
+            <div class="dpi-track-rail" id="dpi-track-rail">
+              ${handlesHtml}
+            </div>
+          </div>
+          <div class="dpi-ticks">${ticksHtml}</div>
+        </div>
+
+        <div class="dpi-stages-list">${stagesHtml}</div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Polling Rate</h3>
+              <p class="card-sub">
+                Saved in profile byte 0 (${currentProfileHz} Hz / ${profile.reportIntervalMs} ms) · Feature <code>${esc(state.rateInfo.featureName)}</code>
+              </p>
+            </div>
+          </div>
+          <div class="segmented">${rateButtonsHtml}</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Sensor Tracking Options</h3>
+              <p class="card-sub">Onboard profile tracking settings preserved byte-for-byte.</p>
+            </div>
+          </div>
+          <div class="switch-row">
+            <div>
+              <strong>Angle Snapping</strong>
+              <div style="font-size:12px;color:var(--text-2)">Straightens near-horizontal and near-vertical cursor motion</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chk-angle-snap" ${profile.angleSnapping === 1 ? "checked" : ""} ${state.usingRom ? "disabled" : ""} />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      ${extendedSensorHtml}
+    </div>
+  `;
+
+  // Bind Sensitivity events
+  $("#chk-live-dpi", panel).onchange = (e) => {
+    state.liveDpiPreview = e.target.checked;
+    renderSensitivityTab(panel);
+  };
+
+  const applyDpiChange = async (stageIdx, rawValue, { rerender = true } = {}) => {
+    if (state.usingRom) return;
+    ensureSlotSeeded(state.editingSlot);
+    const p = currentProfile();
+    const snapped = snapDpi(rawValue, segments);
+    p.dpi[stageIdx] = snapped;
+    updateDirtyHeader();
+    if (state.liveDpiPreview) {
+      state.dev.setLiveDpi(snapped).catch(() => {});
+    }
+    if (rerender) renderSensitivityTab(panel);
+  };
+
+  // Draggable handles on log-scale rail
+  const rail = $("#dpi-track-rail", panel);
+  for (const handle of $$(".dpi-handle", rail)) {
+    handle.addEventListener("pointerdown", (e) => {
+      if (state.usingRom) return;
+      e.preventDefault();
+      const stageIdx = Number(handle.dataset.stage);
+      handle.setPointerCapture(e.pointerId);
+      handle.classList.add("is-dragging");
+      const tip = $(".dpi-handle-tip", handle);
+      const input = $(`[data-dpi-input="${stageIdx}"]`, panel);
+
+      let lastSnapped = currentProfile().dpi[stageIdx];
+      const onMove = (ev) => {
+        const rect = rail.getBoundingClientRect();
+        const pct = ((ev.clientX - rect.left) / rect.width) * 100;
+        const raw = logPercentToDpi(pct, min, max);
+        const snapped = snapDpi(raw, segments);
+        if (snapped !== lastSnapped) {
+          lastSnapped = snapped;
+          const snappedPct = dpiToLogPercent(snapped, min, max);
+          handle.style.left = `${snappedPct.toFixed(2)}%`;
+          if (tip) tip.textContent = String(snapped);
+          if (input) input.value = String(snapped);
+          ensureSlotSeeded(state.editingSlot);
+          currentProfile().dpi[stageIdx] = snapped;
+          updateDirtyHeader();
+        }
+      };
+      const onUp = () => {
+        handle.classList.remove("is-dragging");
+        handle.removeEventListener("pointermove", onMove);
+        handle.removeEventListener("pointerup", onUp);
+        handle.removeEventListener("pointercancel", onUp);
+        if (state.liveDpiPreview) {
+          state.dev.setLiveDpi(lastSnapped).catch(() => {});
+        }
+        renderSensitivityTab(panel);
+      };
+      handle.addEventListener("pointermove", onMove);
+      handle.addEventListener("pointerup", onUp);
+      handle.addEventListener("pointercancel", onUp);
+    });
+  }
+
+  for (const btn of $$("[data-dpi-step]", panel)) {
+    btn.onclick = () => {
+      const stageIdx = Number(btn.dataset.stage);
+      const dir = Number(btn.dataset.dpiStep);
+      const next = stepDpi(currentProfile().dpi[stageIdx], dir, segments);
+      applyDpiChange(stageIdx, next);
+    };
+  }
+
+  for (const input of $$("[data-dpi-input]", panel)) {
+    input.onchange = () => {
+      const stageIdx = Number(input.dataset.dpiInput);
+      const num = Number(input.value);
+      if (Number.isFinite(num) && num > 0) {
+        applyDpiChange(stageIdx, num);
+      }
+    };
+  }
+
+  for (const btn of $$("[data-set-default]", panel)) {
+    btn.onclick = () => {
+      ensureSlotSeeded(state.editingSlot);
+      currentProfile().defaultDpiIndex = Number(btn.dataset.setDefault);
+      updateDirtyHeader();
+      renderSensitivityTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-set-sniper]", panel)) {
+    btn.onclick = () => {
+      ensureSlotSeeded(state.editingSlot);
+      currentProfile().shiftDpiIndex = Number(btn.dataset.setSniper);
+      updateDirtyHeader();
+      renderSensitivityTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-toggle-stage]", panel)) {
+    btn.onclick = () => {
+      ensureSlotSeeded(state.editingSlot);
+      const p = currentProfile();
+      const idx = Number(btn.dataset.toggleStage);
+      const enabled = p.dpi[idx] !== 0 && p.dpi[idx] !== 0xffff;
+      if (enabled) {
+        if (p.dpiLevels().length <= 1) return;
+        p.dpi[idx] = 0;
+        const firstActive = p.dpiLevels()[0].slot;
+        if (p.defaultDpiIndex === idx) p.defaultDpiIndex = firstActive;
+        if (p.shiftDpiIndex === idx) p.shiftDpiIndex = firstActive;
+      } else {
+        const prevDpi = p.dpiLevels().at(-1)?.dpi ?? 800;
+        p.dpi[idx] = snapDpi(Math.min(max, prevDpi * 2), segments);
+      }
+      updateDirtyHeader();
+      renderSensitivityTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-live-dpi]", panel)) {
+    btn.onclick = async () => {
+      const idx = Number(btn.dataset.liveDpi);
+      const dpi = currentProfile().dpi[idx];
+      try {
+        await state.dev.setLiveDpi(dpi);
+        if (state.dpiInfo) {
+          state.dpiInfo.dpiX = dpi;
+          state.dpiInfo.dpiY = dpi;
+        }
+        toast(`Live sensor preview set to ${dpi} DPI (RAM only)`, "info", 2400);
+        if (is2202) renderSensitivityTab(panel);
+      } catch (err) {
+        toast(`Live DPI preview failed: ${err.message}`, "error");
+      }
+    };
+  }
+
+  for (const btn of $$("[data-rate-hz]", panel)) {
+    btn.onclick = () => {
+      const hz = Number(btn.dataset.rateHz);
+      const ms = hzToIntervalMs(hz);
+      if (!ms) return;
+      ensureSlotSeeded(state.editingSlot);
+      currentProfile().reportIntervalMs = ms;
+      updateDirtyHeader();
+      renderSensitivityTab(panel);
+    };
+  }
+
+  const snapChk = $("#chk-angle-snap", panel);
+  if (snapChk) {
+    snapChk.onchange = () => {
+      ensureSlotSeeded(state.editingSlot);
+      currentProfile().angleSnapping = snapChk.checked ? 1 : 0;
+      updateDirtyHeader();
+    };
+  }
+
+  const refresh2202 = $("#btn-refresh-2202", panel);
+  if (refresh2202) {
+    refresh2202.onclick = async () => {
+      state.dpiInfo = await state.dev.readDpiInfo();
+      renderSensitivityTab(panel);
+      toast(`Live sensor: X ${state.dpiInfo.dpiX} / Y ${state.dpiInfo.dpiY} DPI`, "info", 2200);
+    };
+  }
+
+  for (const btn of $$("[data-lod]", panel)) {
+    btn.onclick = async () => {
+      const newLod = Number(btn.dataset.lod);
+      try {
+        await state.dev.setLiveDpi(state.dpiInfo.dpiX, { dpiY: state.dpiInfo.dpiY, lod: newLod });
+        state.dpiInfo.lod = newLod;
+        renderSensitivityTab(panel);
+        toast(`Live Lift-Off Distance set to ${btn.textContent}`, "success", 2200);
+      } catch (err) {
+        toast(`Failed to set LOD: ${err.message}`, "error");
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------- TAB 2: ASSIGNMENTS
+
+function categoryForBinding(b) {
+  if (!b) return "disabled";
+  if (b.type === "mouse") return "mouse";
+  if (b.type === "key") return "key";
+  if (b.type === "consumer") return "media";
+  if (b.type === "special") return "special";
+  return "disabled";
+}
+
+function renderAssignmentsTab(panel) {
+  const profile = currentProfile();
+  const positions = state.dev.modelInfo.positions;
+  const layerBindings = state.gshiftLayer ? profile.gshift : profile.buttons;
+  const selectedBinding = layerBindings[state.selectedSlot];
+  const selectedMeta = buttonMetaForSlot(state.selectedSlot, positions);
+
+  // Build rows sorted in intuitive physical HERO order (G1..G9, Tilt R, Tilt L)
+  const orderedSlots = HERO_BUTTONS.map((hb) => {
+    const slot = positions.indexOf(hb.heroSlot);
+    return { slot: slot >= 0 ? slot : hb.heroSlot, meta: hb };
+  });
+
+  const rowsHtml = orderedSlots
+    .map(({ slot, meta }) => {
+      const b = layerBindings[slot];
+      const isSelected = slot === state.selectedSlot;
+      return `
+        <div class="button-row ${isSelected ? "is-selected" : ""} ${state.gshiftLayer ? "is-gshift" : ""}" data-row-slot="${slot}">
+          <span class="btn-badge">${esc(meta.badge)}</span>
+          <div>
+            <div style="font-weight:600;font-size:13px">${esc(meta.name)}</div>
+            <div style="font-size:11px;color:var(--text-3)">Hardware slot ${slot} · ${esc(meta.description)}</div>
+          </div>
+          <span class="binding-pill kind-${b?.type ?? "unassigned"}">${esc(b?.humanLabel() ?? "Not set")}</span>
+        </div>
+      `;
+    })
+    .join("");
+
+  const svgHtml = renderMouseSvg({
+    shape: state.dev.modelInfo.shape,
+    positions,
+    selectedSlot: state.selectedSlot,
+    hoveredSlot: state.hoveredSlot,
+    bindings: layerBindings,
+    gshiftActive: state.gshiftLayer,
+    hasRgb: state.ledZones.length > 0,
+    leds: profile.leds,
+  });
+
+  const editorHtml = renderBindingEditorHtml(selectedMeta, selectedBinding);
+
+  panel.innerHTML = `
+    <div class="assignments-layout">
+      <div class="card mouse-stage-card">
+        <div class="segmented" style="width:100%;justify-content:center">
+          <button type="button" class="seg-btn ${!state.gshiftLayer ? "is-active" : ""}" data-layer="normal" style="flex:1">
+            Normal Layer
+          </button>
+          <button type="button" class="seg-btn ${state.gshiftLayer ? "is-active-purple" : ""}" data-layer="gshift" style="flex:1" ${
+            !state.info.hasGshift ? "disabled" : ""
+          }>
+            G-Shift Layer
+          </button>
+        </div>
+
+        <div id="assignments-svg-host" style="width:100%">${svgHtml}</div>
+
+        <div style="font-size:12px;color:var(--text-2);text-align:center">
+          Click any button on the mouse or in the table to remap it.
+          ${state.gshiftLayer ? `<br /><span style="color:#d8b4fe">Active while holding any button bound to <strong>G-Shift</strong>.</span>` : ""}
+        </div>
+      </div>
+
+      <div class="stack-lg">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Button Assignments — ${esc(slotDisplayName(state.editingSlot))}</h3>
+              <p class="card-sub">
+                Model layout: <code>${esc(state.dev.model)}</code> (${positions === HERO_POSITIONS ? "HERO slot map" : "G502 X slot map"})
+              </p>
+            </div>
+            <span class="slot-tag">${state.gshiftLayer ? "G-SHIFT LAYER" : "PRIMARY LAYER"}</span>
+          </div>
+          <div class="button-table">${rowsHtml}</div>
+          ${editorHtml}
+        </div>
+      </div>
+    </div>
+  `;
+
+  bindAssignmentsEvents(panel);
+}
+
+function renderBindingEditorHtml(meta, binding) {
+  const cat = state.editorCategory;
+  const macroNotice =
+    binding instanceof Macro
+      ? `<div class="alert alert-warn" style="margin-top:0">
+           This button points to an onboard flash <strong>${esc(binding.describe())}</strong>.
+           Leaving it alone preserves it verbatim; selecting a new action below replaces it.
+         </div>`
+      : "";
+
+  let bodyHtml = "";
+
+  if (cat === "mouse") {
+    const choices = [
+      [0x0001, "Left click (Button 1)"],
+      [0x0002, "Right click (Button 2)"],
+      [0x0004, "Middle click (Button 3)"],
+      [0x0008, "Back (Button 4)"],
+      [0x0010, "Forward (Button 5)"],
+      [0x0020, "Mouse Button 6"],
+      [0x0040, "Mouse Button 7"],
+      [0x0080, "Mouse Button 8"],
+    ];
+    bodyHtml = `
+      <div class="choice-grid">
+        ${choices
+          .map(
+            ([mask, label]) => `
+            <button type="button" class="choice-btn ${
+              binding instanceof MouseButton && binding.mask === mask ? "is-active" : ""
+            }" data-bind-mouse="${mask}" ${state.usingRom ? "disabled" : ""}>
+              ${esc(label)}
+            </button>
+          `
+          )
+          .join("")}
+      </div>
+    `;
+  } else if (cat === "key") {
+    const mods = binding instanceof Key ? binding.modifiers : 0;
+    const usage = binding instanceof Key ? binding.usage : 0;
+    const keyEntries = Object.entries(KEYS).sort((a, b) => a[1] - b[1]);
+    bodyHtml = `
+      <div class="key-recorder ${state.recordingKey ? "is-recording" : ""}" id="key-recorder" tabindex="0">
+        <div>
+          <div style="font-weight:700;font-size:13px">
+            ${state.recordingKey ? "Listening… press any key or shortcut now" : "Click to record keyboard shortcut"}
+          </div>
+          <div style="font-size:12px;color:var(--text-2)">
+            Current: <strong class="mono" style="color:var(--accent)">${
+              binding instanceof Key ? esc(binding.humanLabel()) : "None"
+            }</strong>
+          </div>
+        </div>
+        <span class="btn btn-secondary btn-sm">${state.recordingKey ? "Cancel (Esc)" : "Record Keys"}</span>
+      </div>
+
+      <div style="font-size:11.5px;color:var(--text-2);margin-bottom:6px">Modifiers</div>
+      <div class="mod-grid">
+        ${Object.entries(MODIFIERS)
+          .map(([name, bit]) => {
+            const on = Boolean(mods & bit);
+            return `
+              <button type="button" class="choice-btn ${on ? "is-active" : ""}" style="padding:6px 10px"
+                data-toggle-mod="${bit}" ${state.usingRom ? "disabled" : ""}>
+                ${esc(MODIFIER_LABELS[bit] ?? name)}
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr auto;gap:10px;align-items:end">
+        <div>
+          <label style="display:block;font-size:11.5px;color:var(--text-2);margin-bottom:5px" for="sel-hid-key">
+            HID Key (includes F13–F24 &amp; Numpad)
+          </label>
+          <select id="sel-hid-key" class="field-select" ${state.usingRom ? "disabled" : ""}>
+            <option value="0">(Modifier only — no main key)</option>
+            ${keyEntries
+              .map(
+                ([k, u]) =>
+                  `<option value="${u}" ${usage === u ? "selected" : ""}>${esc(k.toUpperCase())} (0x${u
+                    .toString(16)
+                    .toUpperCase()
+                    .padStart(2, "0")})</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+        <button type="button" class="btn btn-accent" id="btn-apply-key" ${state.usingRom ? "disabled" : ""}>Apply Key</button>
+      </div>
+    `;
+  } else if (cat === "media") {
+    bodyHtml = `
+      <div class="choice-grid">
+        ${Object.entries(CONSUMER)
+          .map(
+            ([name, usage]) => `
+            <button type="button" class="choice-btn ${
+              binding instanceof Consumer && binding.usage === usage ? "is-active" : ""
+            }" data-bind-consumer="${usage}" ${state.usingRom ? "disabled" : ""}>
+              ${esc(CONSUMER_LABELS[name] ?? name)}
+            </button>
+          `
+          )
+          .join("")}
+      </div>
+    `;
+  } else if (cat === "special") {
+    const specialList = [
+      0x07, 0x0b, 0x03, 0x04, 0x05, 0x06,
+      0x0a, 0x08, 0x09,
+      0x01, 0x02, 0x11, 0x10,
+      0x0c, 0x0e, 0x0f, 0x00,
+    ];
+    const currentSelectArg = binding?.type === "special" && binding.fn === 0x0d ? binding.arg : 1;
+    bodyHtml = `
+      <div class="choice-grid" style="margin-bottom:12px">
+        ${specialList
+          .map((code) => {
+            const name = SPECIAL[code];
+            const active = binding?.type === "special" && binding.fn === code;
+            return `
+              <button type="button" class="choice-btn ${active ? "is-active" : ""}" data-bind-special="${code}" ${
+              state.usingRom ? "disabled" : ""
+            }>
+                ${esc(SPECIAL_LABELS[name] ?? name)}
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+      <div class="switch-row">
+        <div>
+          <strong>Switch directly to Profile Slot</strong>
+          <div style="font-size:12px;color:var(--text-2)">Special function <code>0x0D</code> (profile-select)</div>
+        </div>
+        <div class="btn-row">
+          ${Array.from({ length: state.info.profileCount }, (_, i) => i + 1)
+            .map(
+              (s) => `
+              <button type="button" class="btn btn-sm ${
+                binding?.type === "special" && binding.fn === 0x0d && currentSelectArg === s ? "btn-primary" : "btn-secondary"
+              }" data-bind-profile-select="${s}" ${state.usingRom ? "disabled" : ""}>
+                #${s}
+              </button>
+            `
+            )
+            .join("")}
+        </div>
+      </div>
+    `;
+  } else {
+    bodyHtml = `
+      <div class="btn-row">
+        <button type="button" class="btn ${binding instanceof Disabled ? "btn-primary" : "btn-secondary"}" data-bind-disabled="1" ${
+      state.usingRom ? "disabled" : ""
+    }>
+          Disable Button (<code>80 00 FF FF</code>)
+        </button>
+        <button type="button" class="btn ${binding instanceof Unassigned ? "btn-primary" : "btn-secondary"}" data-bind-unassigned="1" ${
+      state.usingRom ? "disabled" : ""
+    }>
+          Unassigned / Pass-through (<code>FF FF FF FF</code>)
+        </button>
+      </div>
+      <p style="font-size:12px;color:var(--text-2);margin:10px 0 0">
+        On G-Shift layers, <strong>Unassigned</strong> falls back to the button's Normal action, while <strong>Disabled</strong> blocks output completely.
+      </p>
+    `;
+  }
+
+  return `
+    <div class="editor-panel ${state.gshiftLayer ? "is-gshift" : ""}">
+      <div class="card-head" style="margin-bottom:12px">
+        <div>
+          <h3>Edit ${esc(meta.name)} <span style="color:var(--text-2);font-weight:500">(${state.gshiftLayer ? "G-Shift" : "Normal"})</span></h3>
+          <p class="card-sub">Current: <strong>${esc(binding?.humanLabel() ?? "Not set")}</strong> · Raw: <code>${bytesToHex(
+            binding?.encode() ?? [0xff, 0xff, 0xff, 0xff],
+            " "
+          )}</code></p>
+        </div>
+      </div>
+      ${macroNotice}
+      <div class="segmented" style="margin-bottom:14px">
+        ${[
+          ["mouse", "Mouse"],
+          ["key", "Keyboard"],
+          ["media", "Media"],
+          ["special", "Logitech Special"],
+          ["disabled", "Disable / Clear"],
+        ]
+          .map(
+            ([id, label]) =>
+              `<button type="button" class="seg-btn ${cat === id ? "is-active" : ""}" data-editor-cat="${id}">${label}</button>`
+          )
+          .join("")}
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+function setSelectedButtonBinding(newBinding) {
+  if (state.usingRom) return;
+  ensureSlotSeeded(state.editingSlot);
+  const p = currentProfile();
+  if (state.gshiftLayer) {
+    p.gshift[state.selectedSlot] = newBinding;
+  } else {
+    p.buttons[state.selectedSlot] = newBinding;
+  }
+  state.recordingKey = false;
+  updateDirtyHeader();
+  renderAssignmentsTab($("#tab-panel"));
+}
+
+function bindAssignmentsEvents(panel) {
+  for (const btn of $$("[data-layer]", panel)) {
+    btn.onclick = () => {
+      state.gshiftLayer = btn.dataset.layer === "gshift";
+      state.recordingKey = false;
+      const p = currentProfile();
+      const b = (state.gshiftLayer ? p.gshift : p.buttons)[state.selectedSlot];
+      state.editorCategory = categoryForBinding(b);
+      renderAssignmentsTab(panel);
+    };
+  }
+
+  const selectSlot = (slot) => {
+    state.selectedSlot = slot;
+    state.recordingKey = false;
+    const p = currentProfile();
+    const b = (state.gshiftLayer ? p.gshift : p.buttons)[slot];
+    state.editorCategory = categoryForBinding(b);
+    renderAssignmentsTab(panel);
+  };
+
+  for (const hs of $$(".mouse-hotspot", panel)) {
+    const slot = Number(hs.dataset.slot);
+    hs.onclick = () => selectSlot(slot);
+    hs.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectSlot(slot);
+      }
+    };
+    hs.onmouseenter = () => {
+      const row = $(`[data-row-slot="${slot}"]`, panel);
+      if (row) row.style.borderColor = "var(--accent)";
+    };
+    hs.onmouseleave = () => {
+      const row = $(`[data-row-slot="${slot}"]`, panel);
+      if (row) row.style.borderColor = "";
+    };
+  }
+
+  for (const row of $$("[data-row-slot]", panel)) {
+    const slot = Number(row.dataset.rowSlot);
+    row.onclick = () => selectSlot(slot);
+    row.onmouseenter = () => {
+      const hs = $(`.mouse-hotspot[data-slot="${slot}"]`, panel);
+      if (hs) hs.classList.add("is-hovered");
+    };
+    row.onmouseleave = () => {
+      const hs = $(`.mouse-hotspot[data-slot="${slot}"]`, panel);
+      if (hs) hs.classList.remove("is-hovered");
+    };
+  }
+
+  for (const btn of $$("[data-editor-cat]", panel)) {
+    btn.onclick = () => {
+      state.editorCategory = btn.dataset.editorCat;
+      state.recordingKey = false;
+      renderAssignmentsTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-bind-mouse]", panel)) {
+    btn.onclick = () => setSelectedButtonBinding(new MouseButton(Number(btn.dataset.bindMouse)));
+  }
+
+  for (const btn of $$("[data-bind-consumer]", panel)) {
+    btn.onclick = () => setSelectedButtonBinding(new Consumer(Number(btn.dataset.bindConsumer)));
+  }
+
+  for (const btn of $$("[data-bind-special]", panel)) {
+    btn.onclick = () => {
+      const code = Number(btn.dataset.bindSpecial);
+      // Preserve G502 X style 0x00/0x00 or HERO 0xFF/0xFF tail from existing special if same format
+      const p = currentProfile();
+      const existing = (state.gshiftLayer ? p.gshift : p.buttons)[state.selectedSlot];
+      const rsv = existing?.type === "special" ? existing.reserved : 0xff;
+      const arg = existing?.type === "special" && existing.fn !== 0x0d ? existing.arg : 0xff;
+      setSelectedButtonBinding(new Special(code, arg, rsv));
+    };
+  }
+
+  for (const btn of $$("[data-bind-profile-select]", panel)) {
+    btn.onclick = () => {
+      const targetSlot = Number(btn.dataset.bindProfileSelect);
+      setSelectedButtonBinding(new Special(0x0d, targetSlot, 0xff));
+    };
+  }
+
+  const disBtn = $("[data-bind-disabled]", panel);
+  if (disBtn) disBtn.onclick = () => setSelectedButtonBinding(new Disabled());
+
+  const unasBtn = $("[data-bind-unassigned]", panel);
+  if (unasBtn) unasBtn.onclick = () => setSelectedButtonBinding(new Unassigned());
+
+  // Keyboard editor & live key-combo recorder
+  const recorder = $("#key-recorder", panel);
+  if (recorder) {
+    recorder.onclick = () => {
+      if (state.usingRom) return;
+      state.recordingKey = !state.recordingKey;
+      renderAssignmentsTab(panel);
+      if (state.recordingKey) {
+        const nextRec = $("#key-recorder", panel);
+        if (nextRec) nextRec.focus();
+      }
+    };
+    if (state.recordingKey) {
+      recorder.focus();
+      recorder.onkeydown = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.code === "Escape" && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+          state.recordingKey = false;
+          renderAssignmentsTab(panel);
+          return;
+        }
+        // Wait for a non-modifier key to complete the combo
+        if (e.code in DOM_MODIFIER_CODES) return;
+        const hidUsage = DOM_CODE_TO_HID[e.code];
+        if (!hidUsage) {
+          toast(`Unmapped browser key '${e.code}' — pick it from the dropdown below.`, "info");
+          return;
+        }
+        let modMask = 0;
+        if (e.ctrlKey) modMask |= MODIFIERS.ctrl;
+        if (e.shiftKey) modMask |= MODIFIERS.shift;
+        if (e.altKey) modMask |= MODIFIERS.alt;
+        if (e.metaKey) modMask |= MODIFIERS.super;
+        setSelectedButtonBinding(new Key(modMask, hidUsage));
+      };
+    }
+  }
+
+  for (const btn of $$("[data-toggle-mod]", panel)) {
+    btn.onclick = () => {
+      const bit = Number(btn.dataset.toggleMod);
+      const p = currentProfile();
+      const cur = (state.gshiftLayer ? p.gshift : p.buttons)[state.selectedSlot];
+      const curMods = cur instanceof Key ? cur.modifiers : 0;
+      const curUsage = cur instanceof Key ? cur.usage : Number($("#sel-hid-key", panel)?.value ?? 0);
+      setSelectedButtonBinding(new Key(curMods ^ bit, curUsage));
+    };
+  }
+
+  const applyKeyBtn = $("#btn-apply-key", panel);
+  if (applyKeyBtn) {
+    applyKeyBtn.onclick = () => {
+      const p = currentProfile();
+      const cur = (state.gshiftLayer ? p.gshift : p.buttons)[state.selectedSlot];
+      const mods = cur instanceof Key ? cur.modifiers : 0;
+      const usage = Number($("#sel-hid-key", panel).value);
+      setSelectedButtonBinding(new Key(mods, usage));
+    };
+  }
+}
+
+// ---------------------------------------------------------------- TAB 3: LIGHTING (0x8070)
+
+function renderLightingTab(panel) {
+  if (state.ledZones.length === 0) {
+    panel.innerHTML = `
+      <div class="card">
+        <h3>No <code>0x8070</code> RGB Lighting Zones</h3>
+        <p class="card-sub">
+          This ${esc(state.dev.model)} does not expose HID++ <code>0x8070 ColorLedEffects</code>.
+        </p>
+      </div>
+    `;
+    return;
+  }
+
+  const profile = currentProfile();
+  const zIdx = Math.min(state.selectedZone, state.ledZones.length - 1);
+  const effect = profile.leds[zIdx] ?? LedEffect.off();
+  const hex = effect.hexColor;
+  const periodMs = effect.periodMs || 8000;
+  const brightness = effect.brightness;
+
+  const svgHtml = renderMouseSvg({
+    shape: state.dev.modelInfo.shape,
+    positions: state.dev.modelInfo.positions,
+    hasRgb: true,
+    leds: profile.leds,
+    selectedZone: state.syncLedZones ? null : zIdx,
+  });
+
+  panel.innerHTML = `
+    <div class="assignments-layout">
+      <div class="card mouse-stage-card">
+        <div style="font-weight:700;font-size:13px;color:var(--text-1)">Live Lighting Preview</div>
+        <div id="lighting-svg-host" style="width:100%">${svgHtml}</div>
+        <div style="font-size:12px;color:var(--text-2);text-align:center">
+          Click either illuminated zone on the mouse to select it.
+        </div>
+      </div>
+
+      <div class="card stack-lg">
+        <div class="card-head" style="margin-bottom:0">
+          <div>
+            <h3>RGB Lighting — ${esc(slotDisplayName(state.editingSlot))}</h3>
+            <p class="card-sub">Feature <code>0x8070 ColorLedEffects</code> (${state.ledZones.length} zones)</p>
+          </div>
+          <label class="chip-toggle ${state.liveLedPreview ? "is-default" : ""}" style="user-select:none">
+            <input type="checkbox" id="chk-live-led" ${state.liveLedPreview ? "checked" : ""} style="accent-color:var(--accent)" />
+            Live RAM Preview (persistence = 0)
+          </label>
+        </div>
+
+        <div class="switch-row">
+          <div class="segmented">
+            ${state.ledZones
+              .map(
+                (z) =>
+                  `<button type="button" class="seg-btn ${z.index === zIdx ? "is-active" : ""}" data-led-zone="${z.index}">${esc(
+                    z.label
+                  )}</button>`
+              )
+              .join("")}
+          </div>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px">
+            <input type="checkbox" id="chk-sync-zones" ${state.syncLedZones ? "checked" : ""} style="accent-color:var(--accent)" />
+            Sync Both Zones
+          </label>
+        </div>
+
+        <div>
+          <div style="font-size:12px;color:var(--text-2);margin-bottom:8px">Effect Mode</div>
+          <div class="segmented">
+            ${[0x00, 0x01, 0x0a, 0x03]
+              .map(
+                (code) =>
+                  `<button type="button" class="seg-btn ${effect.effect === code ? "is-active" : ""}" data-led-effect="${code}" ${
+                    state.usingRom ? "disabled" : ""
+                  }>${esc(LED_EFFECT_LABELS[code])}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+
+        ${
+          effect.effect === 0x01 || effect.effect === 0x0a
+            ? `
+            <div class="stack-lg" style="gap:12px">
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+                <input type="color" id="led-color-picker" value="${hex}" ${state.usingRom ? "disabled" : ""}
+                  style="width:48px;height:38px;border:none;background:transparent;cursor:pointer" />
+                <input type="text" id="led-color-hex" class="field-input mono" value="${hex}" style="width:120px" ${
+                state.usingRom ? "disabled" : ""
+              } />
+                <div class="swatch-row">
+                  ${COLOR_SWATCHES.map(
+                    (c) => `<button type="button" class="swatch" style="background:${c}" data-swatch="${c}" title="${c}"></button>`
+                  ).join("")}
+                </div>
+              </div>
+            </div>
+          `
+            : ""
+        }
+
+        ${
+          effect.effect === 0x0a || effect.effect === 0x03
+            ? `
+            <div class="stack-lg" style="gap:12px">
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+                  <span style="color:var(--text-2)">Animation Period</span>
+                  <span class="mono" id="led-period-val">${periodMs} ms</span>
+                </div>
+                <div class="range-row">
+                  <input type="range" id="led-period-slider" min="1000" max="20000" step="250" value="${periodMs}" ${
+                  state.usingRom ? "disabled" : ""
+                } />
+                </div>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+                  <span style="color:var(--text-2)">Brightness</span>
+                  <span class="mono" id="led-bright-val">${brightness}%</span>
+                </div>
+                <div class="range-row">
+                  <input type="range" id="led-bright-slider" min="1" max="100" step="1" value="${brightness}" ${
+                  state.usingRom ? "disabled" : ""
+                } />
+                </div>
+              </div>
+            </div>
+          `
+            : ""
+        }
+
+        <div style="font-size:12px;color:var(--text-2)">
+          Active zone summary: <code>${esc(effect.describe())}</code>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const applyLedEffect = (nextEff) => {
+    if (state.usingRom) return;
+    ensureSlotSeeded(state.editingSlot);
+    const p = currentProfile();
+    const targets = state.syncLedZones ? state.ledZones.map((z) => z.index) : [zIdx];
+    for (const tz of targets) {
+      // Preserve unknown raw bytes if same effect type
+      const prevRaw = p.leds[tz]?.raw ?? new Uint8Array(0);
+      const eff = new LedEffect({
+        effect: nextEff.effect,
+        color: nextEff.color,
+        periodMs: nextEff.periodMs,
+        intensity: nextEff.intensity,
+        raw: prevRaw,
+      });
+      p.leds[tz] = eff;
+      if (state.liveLedPreview) {
+        state.dev.setLed(tz, eff, 0).catch(() => {});
+      }
+    }
+    updateDirtyHeader();
+    renderLightingTab(panel);
+  };
+
+  const parseHexRgb = (h) => {
+    const clean = h.replace("#", "").trim();
+    if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+    return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)];
+  };
+
+  $("#chk-live-led", panel).onchange = (e) => {
+    state.liveLedPreview = e.target.checked;
+    renderLightingTab(panel);
+  };
+  $("#chk-sync-zones", panel).onchange = (e) => {
+    state.syncLedZones = e.target.checked;
+    renderLightingTab(panel);
+  };
+  for (const btn of $$("[data-led-zone]", panel)) {
+    btn.onclick = () => {
+      state.selectedZone = Number(btn.dataset.ledZone);
+      renderLightingTab(panel);
+    };
+  }
+  for (const el of $$(".mouse-led-zone", panel)) {
+    el.onclick = () => {
+      state.selectedZone = Number(el.dataset.zone);
+      renderLightingTab(panel);
+    };
+  }
+  for (const btn of $$("[data-led-effect]", panel)) {
+    btn.onclick = () => {
+      const code = Number(btn.dataset.ledEffect);
+      const color = effect.color.every((c) => c === 0) ? [6, 214, 240] : effect.color;
+      if (code === 0x00) applyLedEffect(LedEffect.off());
+      else if (code === 0x01) applyLedEffect(LedEffect.fixed(color));
+      else if (code === 0x0a) applyLedEffect(LedEffect.breathing(color, periodMs, brightness));
+      else if (code === 0x03) applyLedEffect(LedEffect.cycle(periodMs, brightness));
+    };
+  }
+
+  const picker = $("#led-color-picker", panel);
+  const hexInput = $("#led-color-hex", panel);
+  const updateColor = (hexStr) => {
+    const rgb = parseHexRgb(hexStr);
+    if (!rgb) return;
+    if (effect.effect === 0x01) applyLedEffect(LedEffect.fixed(rgb));
+    else if (effect.effect === 0x0a) applyLedEffect(LedEffect.breathing(rgb, periodMs, brightness));
+  };
+  if (picker) picker.onchange = () => updateColor(picker.value);
+  if (hexInput) hexInput.onchange = () => updateColor(hexInput.value);
+  for (const sw of $$("[data-swatch]", panel)) {
+    sw.onclick = () => updateColor(sw.dataset.swatch);
+  }
+
+  const periodSlider = $("#led-period-slider", panel);
+  if (periodSlider) {
+    periodSlider.oninput = () => ($("#led-period-val", panel).textContent = `${periodSlider.value} ms`);
+    periodSlider.onchange = () => {
+      const pMs = Number(periodSlider.value);
+      if (effect.effect === 0x0a) applyLedEffect(LedEffect.breathing(effect.color, pMs, brightness));
+      else if (effect.effect === 0x03) applyLedEffect(LedEffect.cycle(pMs, brightness));
+    };
+  }
+  const brightSlider = $("#led-bright-slider", panel);
+  if (brightSlider) {
+    brightSlider.oninput = () => ($("#led-bright-val", panel).textContent = `${brightSlider.value}%`);
+    brightSlider.onchange = () => {
+      const br = Number(brightSlider.value);
+      if (effect.effect === 0x0a) applyLedEffect(LedEffect.breathing(effect.color, periodMs, br));
+      else if (effect.effect === 0x03) applyLedEffect(LedEffect.cycle(periodMs, br));
+    };
+  }
+}
+
+// ---------------------------------------------------------------- TAB 4: PROFILES & BACKUPS
+
+function renderProfilesTab(panel) {
+  const count = state.info.profileCount;
+  const enabledCount = state.directory?.entries.filter((e) => e.enabled).length ?? 1;
+
+  const cardsHtml = Array.from({ length: count }, (_, idx) => {
+    const slot = idx + 1;
+    const p = state.profiles.get(slot);
+    const entry = state.directory?.entries[idx];
+    const isActive = slot === state.activeSlot;
+    const isEditing = slot === state.editingSlot;
+    const isEmpty = state.emptySlots.has(slot);
+    const isDirty = isSlotDirty(slot);
+    const enabled = entry ? entry.enabled : true;
+    const dpis = p?.dpiLevels().map((l) => l.dpi).join(" / ") || "—";
+
+    return `
+      <article class="profile-card ${isActive ? "is-active-slot" : ""}">
+        <div class="profile-card-head">
+          <div class="btn-row">
+            <span class="slot-tag ${isActive ? "is-live" : ""}">SLOT ${slot}${isActive ? " · ACTIVE" : ""}</span>
+            ${isEditing ? `<span class="slot-tag" style="color:var(--accent)">EDITING</span>` : ""}
+            ${isDirty ? `<span class="slot-tag" style="color:var(--amber)">MODIFIED</span>` : ""}
+            ${isEmpty ? `<span class="slot-tag">BLANK FLASH</span>` : ""}
+          </div>
+          <label class="switch" title="Include slot ${slot} in G9 profile cycle">
+            <input type="checkbox" data-slot-enabled="${slot}" ${enabled ? "checked" : ""} ${
+      state.usingRom || (enabled && enabledCount <= 1) ? "disabled" : ""
+    } />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <div>
+          <label style="font-size:11px;color:var(--text-3);display:block;margin-bottom:4px">Profile Name (max 24 UTF-16 chars)</label>
+          <input type="text" class="field-input" maxlength="24" data-slot-name="${slot}"
+            value="${esc(p?.label ?? "")}" placeholder="Profile ${slot} (default)" ${state.usingRom ? "disabled" : ""} />
+        </div>
+
+        <div class="profile-meta">
+          <span>${p?.reportRateHz ?? 0} Hz</span>
+          <span>•</span>
+          <span>DPI: ${esc(dpis)}</span>
+        </div>
+
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm ${isActive ? "btn-ghost" : "btn-accent"}" data-activate-slot="${slot}" ${
+      isActive || state.usingRom ? "disabled" : ""
+    }>
+            ${isActive ? "Active on Mouse" : "Activate"}
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" data-edit-slot="${slot}">Edit</button>
+          <select class="field-select" style="width:auto;padding:4px 8px;font-size:12px" data-copy-from="${slot}" ${
+      state.usingRom ? "disabled" : ""
+    }>
+            <option value="">Copy to…</option>
+            ${Array.from({ length: count }, (_, j) => j + 1)
+              .filter((other) => other !== slot)
+              .map((other) => `<option value="${other}">Copy to Slot ${other}</option>`)
+              .join("")}
+          </select>
+        </div>
+
+        <div class="btn-row" style="border-top:1px solid var(--border);padding-top:10px">
+          <button type="button" class="btn btn-ghost btn-sm" data-reset-rom="${slot}" ${state.usingRom ? "disabled" : ""}>
+            Reset to ROM
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-export-slot="${slot}">
+            Export .g502profile
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-import-slot="${slot}" ${state.usingRom ? "disabled" : ""}>
+            Import…
+          </button>
+        </div>
+      </article>
+    `;
+  }).join("");
+
+  panel.innerHTML = `
+    <div class="stack-lg">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>Onboard Profile Slots (${count} user + ${state.info.romProfileCount} factory ROM)</h3>
+            <p class="card-sub">
+              Toggle the switch on any card to include or skip that slot in the G9 profile-cycle rotation.
+            </p>
+          </div>
+        </div>
+        <div class="profile-grid">${cardsHtml}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>Full Memory Backups &amp; Recovery (<code>g502-hub</code> Compatible)</h3>
+            <p class="card-sub">
+              Full hex dumps of all ${state.info.sectorCount} user sectors + factory ROM sectors. Compatible with <code>g502hub restore FILE</code>.
+            </p>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" id="btn-dump-backup">
+            Download Full Memory Backup (.json)
+          </button>
+          <button type="button" class="btn btn-secondary" id="btn-restore-backup">
+            Restore Backup from File…
+          </button>
+          ${
+            state.sessionBackup
+              ? `<button type="button" class="btn btn-accent" id="btn-dl-session-bk">Download Pre-Write Session Backup</button>`
+              : `<span style="font-size:12px;color:var(--text-3)">Automatic pre-write session backup will be captured before your first save.</span>`
+          }
+        </div>
+        <input type="file" id="file-restore-backup" accept=".json,application/json" hidden />
+        <input type="file" id="file-import-profile" accept=".g502profile,.json" hidden />
+      </div>
+    </div>
+  `;
+
+  // Bind Profile actions
+  for (const inp of $$("[data-slot-name]", panel)) {
+    inp.onchange = () => {
+      const slot = Number(inp.dataset.slotName);
+      ensureSlotSeeded(slot);
+      const val = inp.value.trim();
+      state.profiles.get(slot).name = val === "" ? null : val;
+      updateDirtyHeader();
+      renderHeader();
+    };
+  }
+
+  for (const chk of $$("[data-slot-enabled]", panel)) {
+    chk.onchange = () => {
+      const slot = Number(chk.dataset.slotEnabled);
+      const entry = state.directory.entries[slot - 1];
+      if (!entry) return;
+      if (chk.checked && state.emptySlots.has(slot)) {
+        ensureSlotSeeded(slot);
+      }
+      entry.enabled = chk.checked;
+      updateDirtyHeader();
+      renderProfilesTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-activate-slot]", panel)) {
+    btn.onclick = async () => {
+      const slot = Number(btn.dataset.activateSlot);
+      try {
+        // Ensure slot exists in flash & is enabled before activating
+        const entry = state.directory.entries[slot - 1];
+        if (state.emptySlots.has(slot)) {
+          await captureSessionBackupIfNeeded();
+          ensureSlotSeeded(slot);
+          const p = state.profiles.get(slot);
+          await state.dev.writeProfile(entry.sector, p);
+          state.originalProfileBytes.set(slot, p.encode());
+        }
+        if (entry && !entry.enabled) {
+          await captureSessionBackupIfNeeded();
+          entry.enabled = true;
+          const dirBytes = state.directory.encode(state.info.sectorSize);
+          await state.dev.writeSector(0x0000, dirBytes);
+          state.originalDirectoryBytes = dirBytes;
+        }
+        await state.dev.setCurrentProfile(entry?.sector ?? slot);
+        state.activeSlot = slot;
+        state.editingSlot = slot;
+        toast(`Activated ${slotDisplayName(slot)} on mouse`, "success");
+        renderAll();
+      } catch (err) {
+        toast(`Failed to activate slot ${slot}: ${err.message}`, "error");
+      }
+    };
+  }
+
+  for (const btn of $$("[data-edit-slot]", panel)) {
+    btn.onclick = () => {
+      state.editingSlot = Number(btn.dataset.editSlot);
+      state.activeTab = "sensitivity";
+      renderAll();
+    };
+  }
+
+  for (const sel of $$("[data-copy-from]", panel)) {
+    sel.onchange = () => {
+      const fromSlot = Number(sel.dataset.copyFrom);
+      const toSlot = Number(sel.value);
+      if (!toSlot) return;
+      ensureSlotSeeded(toSlot);
+      const copy = state.profiles.get(fromSlot).clone();
+      state.profiles.set(toSlot, copy);
+      state.emptySlots.delete(toSlot);
+      toast(`Copied Slot ${fromSlot} → Slot ${toSlot} (click Save to Mouse to flash)`, "info");
+      updateDirtyHeader();
+      renderProfilesTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-reset-rom]", panel)) {
+    btn.onclick = () => {
+      const slot = Number(btn.dataset.resetRom);
+      const rom = state.romProfiles[Math.min(slot - 1, state.romProfiles.length - 1)] ?? state.romProfiles[0];
+      if (!rom) {
+        toast("No factory ROM profile available.", "error");
+        return;
+      }
+      state.profiles.set(slot, Profile.decode(seal(rom.raw)));
+      state.emptySlots.delete(slot);
+      toast(`Reset Slot ${slot} to factory ROM defaults (click Save to Mouse to flash)`, "info");
+      updateDirtyHeader();
+      renderProfilesTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-export-slot]", panel)) {
+    btn.onclick = () => {
+      const slot = Number(btn.dataset.exportSlot);
+      const p = state.profiles.get(slot);
+      const text = exportSingleProfile(p, state.dev.deviceId);
+      const safeName = (p.label || `profile-${slot}`).toLowerCase().replace(/[^a-z0-9-_]+/g, "-");
+      downloadJson(`${safeName}.g502profile`, text);
+      toast(`Exported Slot ${slot} as .g502profile`, "success");
+    };
+  }
+
+  let importTargetSlot = 1;
+  const profileFileInput = $("#file-import-profile", panel);
+  for (const btn of $$("[data-import-slot]", panel)) {
+    btn.onclick = () => {
+      importTargetSlot = Number(btn.dataset.importSlot);
+      profileFileInput.value = "";
+      profileFileInput.click();
+    };
+  }
+  profileFileInput.onchange = async () => {
+    const file = profileFileInput.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const { profile, notes } = importSingleProfile(text, state.dev.deviceId, state.info.sectorSize);
+      state.profiles.set(importTargetSlot, profile);
+      state.emptySlots.delete(importTargetSlot);
+      toast(
+        `Imported profile into Slot ${importTargetSlot}${notes.length ? ` (${notes.length} macro note)` : ""}. Click Save to Mouse to write.`,
+        "success",
+        5000
+      );
+      updateDirtyHeader();
+      renderProfilesTab(panel);
+    } catch (err) {
+      toast(`Import failed: ${err.message}`, "error", 6000);
+    }
+  };
+
+  // Full backup dump & restore
+  $("#btn-dump-backup", panel).onclick = async () => {
+    try {
+      toast("Reading all onboard & ROM sectors…", "info", 2000);
+      const doc = await state.dev.dumpBackup();
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      downloadJson(`g502-backup-${stamp}.json`, doc);
+      toast(`Downloaded full backup (${Object.keys(doc.sectors).length} sectors)`, "success");
+    } catch (err) {
+      toast(`Backup failed: ${err.message}`, "error");
+    }
+  };
+
+  const dlSess = $("#btn-dl-session-bk", panel);
+  if (dlSess) {
+    dlSess.onclick = () =>
+      downloadJson(`g502-session-backup-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.json`, state.sessionBackup);
+  }
+
+  const restoreInput = $("#file-restore-backup", panel);
+  $("#btn-restore-backup", panel).onclick = () => {
+    restoreInput.value = "";
+    restoreInput.click();
+  };
+  restoreInput.onchange = async () => {
+    const file = restoreInput.files?.[0];
+    if (!file) return;
+    try {
+      const rawText = await file.text();
+      const parsed = parseBackupDocument(rawText);
+      if (parsed.sectorSize !== state.info.sectorSize) {
+        throw new Error(`Sector size mismatch: backup has ${parsed.sectorSize} B, mouse has ${state.info.sectorSize} B`);
+      }
+      const userCount = [...parsed.sectors.keys()].filter((s) => s < state.info.sectorCount).length;
+      showModal(
+        `
+          <h3>Restore Onboard Memory Backup</h3>
+          <p style="color:var(--text-1);margin:8px 0 14px">
+            Backup from <strong>${esc(parsed.name)}</strong> (${esc(parsed.created ?? "unknown date")}) containing
+            <strong>${userCount} user sectors</strong> (${parsed.sectorSize} B each).
+            Only changed sectors will be written, with directory <code>0x0000</code> last and full read-back verification.
+          </p>
+          <div class="btn-row" style="justify-content:flex-end">
+            <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="modal-confirm">Restore Now</button>
+          </div>
+        `,
+        (dialog, close) => {
+          $("#modal-cancel", dialog).onclick = close;
+          $("#modal-confirm", dialog).onclick = async () => {
+            $("#modal-confirm", dialog).disabled = true;
+            $("#modal-confirm", dialog).textContent = "Restoring…";
+            try {
+              await captureSessionBackupIfNeeded();
+              const written = await state.dev.restoreBackup(rawText);
+              close();
+              await loadDeviceState(state.dev);
+              toast(`Backup restored (${written.length} sectors updated & verified)!`, "success", 5000);
+            } catch (err) {
+              close();
+              toast(`Restore failed: ${err.message}`, "error", 7000);
+            }
+          };
+        }
+      );
+    } catch (err) {
+      toast(`Invalid backup file: ${err.message}`, "error", 6000);
+    }
+  };
+}
+
+// ---------------------------------------------------------------- TAB 5: DIAGNOSTICS & SETUP
+
+function formatTraceLineHtml(entry) {
+  const d = new Date(entry.ts);
+  const ts = `${d.toTimeString().slice(0, 8)}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+  const isTx = entry.dir === ">";
+  return `<div class="trace-line"><span class="trace-ts">${ts}</span><span class="${isTx ? "trace-tx" : "trace-rx"}">${isTx ? "> TX" : "< RX"}</span><span>${esc(entry.hex)}</span></div>`;
+}
+
+function appendTraceLine(entry) {
+  const box = $("#trace-log-box");
+  if (!box) return;
+  box.insertAdjacentHTML("beforeend", formatTraceLineHtml(entry));
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderDiagnosticsTab(panel) {
+  const info = state.info;
+  const proto = state.dev.protocol ? `${state.dev.protocol.major}.${state.dev.protocol.minor}` : "?";
+  const udevRule = generateUdevRules();
+
+  panel.innerHTML = `
+    <div class="stack-lg">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>Hardware Identity &amp; Onboard Geometry</h3>
+            <p class="card-sub">Live HID++ 2.0 discovery &amp; <code>0x8100 getDescription</code></p>
+          </div>
+        </div>
+        <div class="kv-grid">
+          <div class="kv-box"><div class="k">Model</div><div class="v">${esc(state.dev.model)}</div></div>
+          <div class="kv-box"><div class="k">Device Name (0x0005)</div><div class="v">${esc(state.name)}</div></div>
+          <div class="kv-box"><div class="k">Profile Device ID</div><div class="v">${esc(state.dev.deviceId)}</div></div>
+          <div class="kv-box"><div class="k">USB VID:PID</div><div class="v">046d:${state.dev.productId.toString(16).padStart(4, "0")}</div></div>
+          <div class="kv-box"><div class="k">Connection</div><div class="v">${state.dev.wireless ? `Wireless (idx ${state.dev.index})` : "USB Wired (0xFF)"}</div></div>
+          <div class="kv-box"><div class="k">HID++ Protocol</div><div class="v">HID++ ${esc(proto)}</div></div>
+          <div class="kv-box"><div class="k">Profile Format</div><div class="v">${info.profileFormat} (0x${info.profileFormat.toString(16).toUpperCase().padStart(2, "0")}) ${info.isSupportedFormat ? "✓" : "⚠"}</div></div>
+          <div class="kv-box"><div class="k">Flash Geometry</div><div class="v">${info.sectorCount} × ${info.sectorSize} B (${info.profileCount} user / ${info.romProfileCount} ROM)</div></div>
+          <div class="kv-box"><div class="k">Mechanical Layout</div><div class="v">0x${info.mechanicalLayout.toString(16).toUpperCase().padStart(2, "0")} (${info.hasGshift ? "G-Shift" : "No G-Shift"}, ${info.hasDpiShift ? "DPI-Shift" : "No DPI-Shift"})</div></div>
+          <div class="kv-box"><div class="k">Battery</div><div class="v">${state.battery ? `${state.battery.percent}% (${esc(state.battery.status)})` : "None (wired)"}</div></div>
+          <div class="kv-box"><div class="k">DPI Feature</div><div class="v">${esc(state.dpiInfo.featureName)}</div></div>
+          <div class="kv-box"><div class="k">Report Rate Feature</div><div class="v">${esc(state.rateInfo.featureName)}</div></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h3>Firmware Entities (<code>0x0003</code>)</h3></div>
+          <table class="data-table">
+            <thead><tr><th>#</th><th>Type</th><th>Version</th><th>Active</th></tr></thead>
+            <tbody>
+              ${state.firmware
+                .map(
+                  (f) => `<tr><td class="mono">${f.index}</td><td>${esc(f.type)}</td><td class="mono">${esc(f.label)}</td><td>${f.active ? "Yes" : "—"}</td></tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Live HID++ Traffic Log</h3>
+              <p class="card-sub">Browser equivalent of <code>G502HUB_TRACE=1</code></p>
+            </div>
+            <div class="btn-row">
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+                <input type="checkbox" id="chk-trace-on" ${state.traceEnabled ? "checked" : ""} style="accent-color:var(--accent)" />
+                Capture
+              </label>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-trace-clear">Clear</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-trace-copy">Copy</button>
+            </div>
+          </div>
+          <div class="trace-log" id="trace-log-box">
+            ${state.traceLog.map(formatTraceLineHtml).join("")}
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>HID++ Feature Table (${state.features.length} features)</h3>
+            <p class="card-sub">Hidden engineering &amp; DFU features (<code>0x00C2</code>, <code>0x18xx</code>, <code>0x1Exx</code>) are strictly blocked in code.</p>
+          </div>
+        </div>
+        <div style="overflow-x:auto">
+          <table class="data-table">
+            <thead><tr><th>Idx</th><th>Feature ID</th><th>Name</th><th>Ver</th><th>Flags / Safety</th></tr></thead>
+            <tbody>
+              ${state.features
+                .map(
+                  (f) => `
+                  <tr>
+                    <td class="mono">${f.index}</td>
+                    <td class="mono">${f.idHex}</td>
+                    <td>${esc(f.name)}</td>
+                    <td class="mono">${f.version}</td>
+                    <td>
+                      ${f.flags.map((fl) => `<span class="badge-flag">${esc(fl)}</span>`).join("")}
+                      ${f.blocked ? `<span class="badge-safe">BLOCKED (SAFETY)</span>` : ""}
+                    </td>
+                  </tr>
+                `
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card stack-lg">
+        <div class="card-head" style="margin-bottom:0">
+          <div>
+            <h3>Linux / Browser Setup &amp; Capabilities</h3>
+            <p class="card-sub">Install the <code>g502-hub</code> udev rule so Chromium / Vivaldi / Edge can open your G502 via WebHID without root.</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-udev-rule">Copy udev Rule</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-udev-cmd">Copy Install + Reload Command</button>
+          </div>
+        </div>
+
+        <pre class="code-block">${esc(udevRule)}</pre>
+
+        <table class="data-table">
+          <thead><tr><th>Capability</th><th>G502 Hub Web (WebHID)</th><th>Desktop <code>g502-hub</code></th></tr></thead>
+          <tbody>
+            <tr><td>Zero-install local browser UI</td><td>Yes (Chromium / Vivaldi / Edge)</td><td>Python + PySide6 desktop app</td></tr>
+            <tr><td>Onboard DPI (0x2201 &amp; 0x2202 44K), Polling (0x8060/0x8061), Angle Snap</td><td>Full support</td><td>Full support</td></tr>
+            <tr><td>11-Button Normal + G-Shift Remapping &amp; Profiles</td><td>Full support (byte-exact RMW)</td><td>Full support</td></tr>
+            <tr><td>0x8070 RGB Lighting + Live RAM Preview</td><td>Full support</td><td>Full support</td></tr>
+            <tr><td><code>g502-hub</code> JSON Backups &amp; <code>.g502profile</code> Sharing</td><td>100% compatible</td><td>100% compatible</td></tr>
+            <tr><td>Auto per-app profile switching / uinput host macros / screen LightSync</td><td>Not possible in browser sandbox</td><td>Desktop daemon + KWin/uinput</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  const box = $("#trace-log-box", panel);
+  if (box) box.scrollTop = box.scrollHeight;
+
+  $("#chk-trace-on", panel).onchange = (e) => {
+    state.traceEnabled = e.target.checked;
+  };
+  $("#btn-trace-clear", panel).onclick = () => {
+    state.traceLog = [];
+    if (box) box.innerHTML = "";
+  };
+  $("#btn-trace-copy", panel).onclick = () => {
+    const txt = state.traceLog.map((e) => `${new Date(e.ts).toISOString()} ${e.dir} ${e.hex}`).join("\n");
+    copyText(txt || "(no frames captured yet)", "Copied HID++ trace log");
+  };
+  $("#btn-copy-udev-rule", panel).onclick = () => copyText(udevRule, "Copied 70-g502-hub.rules");
+  $("#btn-copy-udev-cmd", panel).onclick = () => copyText(UDEV_INSTALL_CMD, "Copied udev install + reload command");
+}
+
+// ---------------------------------------------------------------- Global Bootstrapping
+
+function initApp() {
+  // Header controls
+  $("#btn-connect").onclick = connectWebHid;
+  $("#welcome-connect").onclick = connectWebHid;
+  $("#btn-disconnect").onclick = () => disconnectDevice(false);
+  $("#btn-save").onclick = saveChangesToMouse;
+  $("#btn-revert").onclick = revertChanges;
+
+  $("#header-profile-select").onchange = (e) => {
+    state.editingSlot = Number(e.target.value);
+    const p = currentProfile();
+    if (p) {
+      const b = (state.gshiftLayer ? p.gshift : p.buttons)[state.selectedSlot];
+      state.editorCategory = categoryForBinding(b);
+    }
+    renderAll();
+  };
+
+  // Welcome udev drawer
+  $("#welcome-toggle-udev").onclick = () => {
+    const drawer = $("#welcome-udev-drawer");
+    drawer.hidden = !drawer.hidden;
+    $("#welcome-toggle-udev").textContent = drawer.hidden ? "Show udev rules ↓" : "Hide udev rules ↑";
+  };
+  for (const btn of $$("[data-copy-udev]")) {
+    btn.onclick = () => {
+      if (btn.dataset.copyUdev === "cmd") copyText(UDEV_INSTALL_CMD, "Copied udev install + reload command");
+      else copyText(generateUdevRules(), "Copied 70-g502-hub.rules");
+    };
+  }
+
+  // Tabs
+  for (const btn of $$(".tab-btn")) {
+    btn.onclick = () => {
+      state.activeTab = btn.dataset.tab;
+      state.recordingKey = false;
+      renderAll();
+    };
+  }
+
+  // Listen for physical WebHID connect / disconnect events
+  if (isWebHidSupported() && navigator.hid.addEventListener) {
+    navigator.hid.addEventListener("disconnect", (e) => {
+      if (state.dev && state.dev.transport.hidDevice === e.device) {
+        toast("Mouse disconnected from USB.", "error");
+        disconnectDevice(true);
+      }
+    });
+    navigator.hid.addEventListener("connect", () => {
+      if (!state.connected) {
+        tryAutoConnectWebHid();
+      }
+    });
+  }
+
+  renderAll();
+  // Auto-connect any G502 previously granted permission in this browser
+  tryAutoConnectWebHid();
+}
+
+initApp();

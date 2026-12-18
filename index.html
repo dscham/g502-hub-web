@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>G502 Hub Web — WebHID Configurator for Logitech G502</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">G502</span>
+          <div class="brand-text">
+            <h1>G502 Hub <span class="brand-tag">WEB</span></h1>
+            <span class="brand-sub">Direct WebHID Onboard Configurator</span>
+          </div>
+        </div>
+        <div id="device-status-pill" class="device-pill is-disconnected">
+          <span class="status-dot"></span>
+          <span id="device-status-label">No mouse connected</span>
+        </div>
+      </div>
+
+      <div class="topbar-center" id="topbar-profile-bar" hidden>
+        <div class="quick-profile-select">
+          <label for="header-profile-select">Editing Slot</label>
+          <select id="header-profile-select"></select>
+        </div>
+        <div id="battery-pill" class="meta-pill" hidden></div>
+        <div id="firmware-pill" class="meta-pill" hidden></div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="dirty-controls" class="dirty-controls" hidden>
+          <span id="dirty-badge" class="dirty-badge">Unsaved changes</span>
+          <button id="btn-revert" class="btn btn-ghost btn-sm" type="button">Revert</button>
+          <button id="btn-save" class="btn btn-primary btn-sm" type="button">
+            <span class="btn-icon">⇪</span> Save to Mouse
+          </button>
+        </div>
+
+        <button id="btn-connect" class="btn btn-accent" type="button">
+          Connect Mouse
+        </button>
+
+        <button id="btn-disconnect" class="btn btn-ghost btn-sm" type="button" hidden>
+          Disconnect
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Container -->
+    <main class="main-wrap">
+      <!-- Safety / ROM Banner (dynamically shown when mouse is running ROM profiles or backup is ready) -->
+      <div id="banner-area" class="banner-area"></div>
+
+      <!-- Disconnected Welcome Landing -->
+      <section id="welcome-view" class="welcome-view">
+        <div class="welcome-hero">
+          <div class="welcome-copy">
+            <div class="eyebrow">ZERO INSTALL · ZERO TELEMETRY · 100% LOCAL WEBHI​D</div>
+            <h2>Configure your Logitech G502 straight from the browser.</h2>
+            <p class="lead">
+              Read and write onboard flash profiles directly over HID++ 2.0 with byte-exact
+              read-modify-write, CRC-16 verification, full G-Shift layers, and automatic pre-write
+              backups — compatible with desktop <code>g502-hub</code>.
+            </p>
+
+            <div id="webhid-warning" class="alert alert-warn" hidden>
+              <strong>WebHID not detected in this browser.</strong>
+              Direct mouse access requires a Chromium-based browser (Chromium, Chrome, Vivaldi, Edge,
+              Brave) over <code>localhost</code> or HTTPS.
+            </div>
+
+            <div class="welcome-actions">
+              <button id="welcome-connect" class="btn btn-primary btn-lg" type="button">
+                Connect G502 via WebHID
+              </button>
+            </div>
+
+            <div class="supported-strip">
+              <span>Supported Models:</span>
+              <code>G502 X LIGHTSPEED</code>
+              <code>G502 X</code>
+              <code>G502 X PLUS</code>
+              <code>G502 LIGHTSPEED</code>
+              <code>G502 HERO</code>
+              <code>Proteus Spectrum</code>
+              <code>Proteus Core</code>
+            </div>
+          </div>
+
+          <div class="welcome-visual" id="welcome-mouse-preview"></div>
+        </div>
+
+        <div class="welcome-grid">
+          <article class="feature-card">
+            <h3>Dual Firmware Protocol</h3>
+            <p>
+              Speaks both legacy <code>0x2201</code> / <code>0x8060</code> and newer HERO 2
+              <code>0x2202</code> (4-page split-BE16 piecewise ranges up to 44,000 DPI, X/Y &amp;
+              LOD) + <code>0x8061</code> + profile formats 1–5 and 10 (<code>0x0A</code>).
+            </p>
+          </article>
+          <article class="feature-card">
+            <h3>Safe Onboard Flash</h3>
+            <p>
+              Preserves every unknown byte verbatim, verifies CRC-16/CCITT-FALSE before writing,
+              retries on <code>ERR_BUSY</code> or damaged sectors, reads back every write, and
+              auto-captures a <code>g502-hub</code> JSON backup before the first change.
+            </p>
+          </article>
+          <article class="feature-card">
+            <h3>Linux udev Quick Setup</h3>
+            <p>
+              Chromium on Linux needs read/write access to the mouse's <code>/dev/hidraw*</code>
+              node via <code>70-g502-hub.rules</code>.
+              <button id="welcome-toggle-udev" class="link-btn" type="button">Show udev rules ↓</button>
+            </p>
+          </article>
+        </div>
+
+        <div id="welcome-udev-drawer" class="card udev-drawer" hidden>
+          <div class="card-head">
+            <h3>Linux udev Permission Rule (<code>/etc/udev/rules.d/70-g502-hub.rules</code>)</h3>
+            <div class="btn-row">
+              <button type="button" class="btn btn-secondary btn-sm" data-copy-udev="rule">Copy Rule</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-copy-udev="cmd">Copy Install Command</button>
+            </div>
+          </div>
+          <pre id="welcome-udev-code" class="code-block"></pre>
+        </div>
+      </section>
+
+      <!-- Connected Workspace -->
+      <section id="workspace-view" class="workspace-view" hidden>
+        <nav class="tab-bar" role="tablist" aria-label="Configuration sections">
+          <button type="button" class="tab-btn is-active" role="tab" data-tab="sensitivity" aria-selected="true">
+            <span class="tab-icon">◎</span> Sensitivity
+          </button>
+          <button type="button" class="tab-btn" role="tab" data-tab="assignments" aria-selected="false">
+            <span class="tab-icon">⊞</span> Assignments
+          </button>
+          <button type="button" class="tab-btn" role="tab" data-tab="lighting" id="tab-btn-lighting" aria-selected="false">
+            <span class="tab-icon">✦</span> Lighting
+          </button>
+          <button type="button" class="tab-btn" role="tab" data-tab="profiles" aria-selected="false">
+            <span class="tab-icon">▤</span> Profiles &amp; Backups
+          </button>
+          <button type="button" class="tab-btn" role="tab" data-tab="diagnostics" aria-selected="false">
+            <span class="tab-icon">⌘</span> Device Info &amp; Diagnostics
+          </button>
+        </nav>
+
+        <div id="tab-panel" class="tab-panel"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <!-- Modal Host -->
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <div id="modal-dialog" class="modal-dialog" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

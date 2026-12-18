@@ -1,0 +1,285 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { FEATURES } from "../src/constants.js";
+import { G502Device, MODE_ONBOARD, ROM, SafetyBlockedError } from "../src/device.js";
+import { Binding, LedEffect, Profile, bytesEqual, crcOk } from "../src/onboard.js";
+import { createVirtualG502Hero, createVirtualG502X } from "./helpers/virtual-device.js";
+
+test("Safety denylist strictly blocks DFU (0x00C2) and internal/engineering features (0x18xx, 0x1Exx)", async () => {
+  const virtual = createVirtualG502X();
+  const dev = await G502Device.connect(virtual);
+  const sentBefore = virtual.sentReports.length;
+
+  for (const blockedId of [0x00c0, 0x00c2, 0x00d0, 0x1802, 0x18a1, 0x1e00, 0x1e22, 0x1eb0]) {
+    await assert.rejects(() => dev.call(blockedId, 0), SafetyBlockedError);
+    assert.equal(await dev.hasFeature(blockedId), false);
+  }
+  // Zero HID reports sent for any blocked feature
+  assert.equal(virtual.sentReports.length, sentBefore);
+  await dev.close();
+});
+
+test("Virtual G502 X LIGHTSPEED (MPM 30.01.B0019): 0x2202 4-page 44K DPI, 0x8061, format 10, battery, no RGB", async () => {
+  const virtual = createVirtualG502X();
+  const dev = await G502Device.connect(virtual);
+
+  assert.equal(dev.model, "G502 X LIGHTSPEED");
+  assert.equal(dev.deviceId, "046d:c098");
+  assert.equal(dev.wireless, true);
+  assert.equal(dev.index, 1);
+
+  const fw = await dev.firmware();
+  assert.equal(fw[0].label, "MPM 30.01.B0019");
+
+  const info = await dev.onboardInfo();
+  assert.equal(info.profileFormat, 10);
+  assert.equal(info.isSupportedFormat, true);
+  assert.equal(info.sectorSize, 255);
+  assert.equal(info.hasGshift, true);
+  assert.equal(info.hasDpiShift, true);
+
+  // No 0x8070 LEDs on G502 X LIGHTSPEED
+  assert.deepEqual(await dev.ledZones(), []);
+
+  // Unified Battery 0x1004
+  const bat = await dev.battery();
+  assert.equal(bat.percent, 78);
+  assert.equal(bat.charging, false);
+
+  // 0x2202 ExtendedAdjustableDpi: exact MPM 30.01.B0019 4-page 9-segment 100..44,000 + separate X/Y + caps=0x0D
+  const dpi = await dev.readDpiInfo();
+  assert.equal(dpi.feature, FEATURES.EXTENDED_ADJUSTABLE_DPI);
+  assert.equal(dpi.min, 100);
+  assert.equal(dpi.max, 44000);
+  assert.equal(dpi.segments.length, 9);
+  assert.equal(dpi.separateY, true);
+  assert.equal(dpi.hasLod, false);
+  assert.equal(dpi.defaultY, 1600); // 0xFFFF in reply[7..8] cleanly falls back instead of 65535
+  assert.equal(dpi.lod, 0);
+
+  // Live DPI write on caps=0x0D sets X/Y cleanly with lod=0
+  await dev.setLiveDpi(25625);
+  const dpiAfter = await dev.readDpiInfo();
+  assert.equal(dpiAfter.dpiX, 25625);
+  assert.equal(dpiAfter.dpiY, 25625);
+  assert.equal(dpiAfter.lod, 0);
+
+  // Also test LOD-capable 0x2202 sensor (caps=0x03) preserves valid LOD=2 on setLiveDpi!
+  virtual.dpi2202.capabilitiesByte = 0x03;
+  virtual.dpi2202.lod = 2;
+  dev._dpiCaps.clear();
+  dev._lastLod = null;
+  await dev.setLiveDpi(24000);
+  assert.equal(virtual.dpi2202.dpiX, 24000);
+  assert.equal(virtual.dpi2202.lod, 2);
+
+  // 0x8061 ExtendedAdjustableReportRate
+  const rate = await dev.readReportRateInfo();
+  assert.equal(rate.feature, FEATURES.EXTENDED_ADJUSTABLE_REPORT_RATE);
+  assert.deepEqual(rate.hzList, [125, 250, 500, 1000]);
+  assert.equal(rate.currentHz, 1000);
+  await dev.setLiveReportRate(500);
+  assert.equal((await dev.readReportRateInfo()).currentHz, 500);
+
+  // Profile write + read-back verification with 44,000 DPI and G-Shift remap (on profile 2 which has scroll slots 11/12)
+  const p2 = await dev.readProfile(2);
+  p2.dpi[4] = 44000;
+  p2.gshift[4] = Binding.parse("key:ctrl+shift+m");
+  await dev.writeProfile(2, p2);
+
+  const reread = await dev.readProfile(2);
+  assert.equal(reread.dpi[4], 44000);
+  assert.equal(reread.gshift[4].describe(), "key ctrl+shift+m");
+  // Unknown bytes (scroll slots 11/12 & power timeouts) preserved
+  assert.equal(reread.buttons[11].fn, 0x10);
+  assert.equal(reread.buttons[12].fn, 0x11);
+
+  await dev.close();
+});
+
+test("Virtual G502 HERO (U1 69.00.B0009): 0x2201, 0x8060, 0x8070 dual RGB with persistence=0 RAM preview", async () => {
+  const virtual = createVirtualG502Hero();
+  const dev = await G502Device.connect(virtual);
+
+  assert.equal(dev.model, "G502 HERO");
+  assert.equal(dev.wireless, false);
+
+  const dpi = await dev.readDpiInfo();
+  assert.equal(dpi.feature, FEATURES.ADJUSTABLE_DPI);
+  assert.equal(dpi.min, 100);
+  assert.equal(dpi.max, 25600);
+  assert.equal(dpi.dpiX, 1600);
+
+  const rate = await dev.readReportRateInfo();
+  assert.equal(rate.feature, FEATURES.ADJUSTABLE_REPORT_RATE);
+  assert.deepEqual(rate.hzList, [125, 250, 500, 1000]);
+
+  const zones = await dev.ledZones();
+  assert.equal(zones.length, 2);
+  assert.equal(zones[0].name, "primary");
+  assert.equal(zones[1].name, "logo");
+  // Verify exact c08b effect index map (idx 2 = breathing 0x0A, idx 3 = cycle 0x03)
+  assert.equal(zones[0].effects.get(0x0a), 2);
+  assert.equal(zones[0].effects.get(0x03), 3);
+
+  // Volatile live LED preview (persistence=0) across all 4 effects on both zones
+  await dev.setLed(1, LedEffect.fixed([0x06, 0xd6, 0xf0]), 0);
+  assert.equal(virtual.led8070.zones[1].liveEffect.effectId, 0x0001);
+  assert.equal(virtual.led8070.zones[1].liveEffect.persistence, 0);
+  assert.deepEqual([...virtual.led8070.zones[1].liveEffect.params.subarray(0, 4)], [0x06, 0xd6, 0xf0, 0x02]);
+
+  await dev.setLed(0, LedEffect.breathing([0xff, 0x44, 0x00], 3500, 75), 0);
+  assert.equal(virtual.led8070.zones[0].liveEffect.effectId, 0x000a);
+  assert.equal(virtual.led8070.zones[0].liveEffect.persistence, 0);
+  assert.deepEqual([...virtual.led8070.zones[0].liveEffect.params.subarray(0, 5)], [0xff, 0x44, 0x00, 0x0d, 0xac]);
+  assert.equal(virtual.led8070.zones[0].liveEffect.params[6], 75);
+
+  await dev.setLed(1, LedEffect.cycle(6000, 100), 0);
+  assert.equal(virtual.led8070.zones[1].liveEffect.effectId, 0x0003);
+  assert.deepEqual([...virtual.led8070.zones[1].liveEffect.params.subarray(5, 8)], [0x17, 0x70, 0x00]);
+
+  await dev.setLed(0, LedEffect.off(), 0);
+  assert.equal(virtual.led8070.zones[0].liveEffect.effectId, 0x0000);
+
+  // Rejects unsupported effect ID cleanly
+  await assert.rejects(() => dev.setLed(0, new LedEffect({ effect: 0x05 }), 0), /does not support effect/);
+
+  // Saving LED changes into onboard flash verifies CRC-16 and persists on read-back
+  const profile = await dev.readProfile(1);
+  profile.leds[0] = LedEffect.fixed([0x10, 0xb9, 0x81]);
+  profile.altLeds[0] = profile.leds[0];
+  profile.leds[1] = LedEffect.breathing([0x38, 0xbd, 0xf8], 4000, 80);
+  profile.altLeds[1] = profile.leds[1];
+  await dev.writeProfile(1, profile);
+
+  const reread = await dev.readProfile(1);
+  assert.equal(reread.leds[0].effect, 0x01);
+  assert.deepEqual(reread.leds[0].color, [0x10, 0xb9, 0x81]);
+  assert.equal(reread.leds[1].effect, 0x0a);
+  assert.deepEqual(reread.leds[1].color, [0x38, 0xbd, 0xf8]);
+  assert.equal(reread.leds[1].periodMs, 4000);
+  assert.equal(reread.leds[1].brightness, 80);
+
+  await dev.close();
+});
+
+test("writeSector rejects ROM sectors, out-of-range sectors, bad length, and bad CRC", async () => {
+  const dev = await G502Device.connect(createVirtualG502X());
+  const valid = await dev.readSector(1);
+  const badCrc = new Uint8Array(valid);
+  badCrc[254] ^= 0xff;
+
+  await assert.rejects(() => dev.writeSector(ROM, valid), /not writable/);
+  await assert.rejects(() => dev.writeSector(ROM + 1, valid), /not writable/);
+  await assert.rejects(() => dev.writeSector(16, valid), /not writable/);
+  await assert.rejects(() => dev.writeSector(1, new Uint8Array(100)), /must be 255 bytes/);
+  await assert.rejects(() => dev.writeSector(1, badCrc), /bad CRC/);
+
+  await dev.close();
+});
+
+test("writeSector retries on damaged CRC (1 fault -> succeeds) and rolls back cleanly on persistent failure (3 faults)", async () => {
+  // 1 damaged write -> retries automatically on attempt 2 and succeeds
+  const v1 = createVirtualG502X({ damagedWrites: 1 });
+  const dev1 = await G502Device.connect(v1);
+  const p = await dev1.readProfile(1);
+  p.dpi[0] = 450;
+  await dev1.writeProfile(1, p);
+  assert.equal((await dev1.readProfile(1)).dpi[0], 450);
+  await dev1.close();
+
+  // 3 consecutive damaged writes -> exhausts retries and restores the original sector!
+  const v3 = createVirtualG502X({ damagedWrites: 3 });
+  const dev3 = await G502Device.connect(v3);
+  const original = await dev3.readSector(1);
+  const edited = Profile.decode(original);
+  edited.dpi[0] = 450;
+
+  await assert.rejects(
+    () => dev3.writeProfile(1, edited),
+    /arrived damaged.*Nothing changed: the old contents are back/
+  );
+  // Original sector must be completely intact with valid CRC
+  const after = await dev3.readSector(1);
+  assert.equal(bytesEqual(after, original), true);
+  assert.equal(crcOk(after), true);
+  await dev3.close();
+});
+
+test("Fresh ROM-only mouse initUserProfiles copies ROM -> user flash, writes directory 0x0000 LAST, and switches active slot", async () => {
+  const virtual = createVirtualG502X({ blankUserFlash: true });
+  const dev = await G502Device.connect(virtual);
+
+  assert.equal(await dev.userDirectory(), null);
+  assert.equal(await dev.getCurrentProfile(), 0x0101);
+
+  // Track write order by inspecting 0x8100 fn 6 (memoryAddrWrite) frames
+  const writtenSectors = [];
+  const origSend = virtual.sendReport.bind(virtual);
+  virtual.sendReport = async (reportId, payload) => {
+    const feat = virtual.featureList[payload[1] - 1];
+    const fn = (payload[2] >> 4) & 0x0f;
+    if (feat?.id === FEATURES.ONBOARD_PROFILES && fn === 6) {
+      writtenSectors.push((payload[3] << 8) | payload[4]);
+    }
+    return origSend(reportId, payload);
+  };
+
+  await dev.initUserProfiles();
+
+  // Directory 0x0000 MUST be written LAST!
+  assert.equal(writtenSectors.at(-1), 0x0000);
+  assert.deepEqual(writtenSectors, [1, 2, 3, 4, 5, 0]);
+  assert.notEqual(await dev.userDirectory(), null);
+  assert.equal(await dev.getCurrentProfile(), 0x0001);
+  for (let s = 1; s <= 5; s++) {
+    assert.equal(crcOk(await dev.readSector(s)), true);
+  }
+  await dev.close();
+});
+
+test("reloadCurrentProfile hops via another enabled slot or toggles Host/Onboard mode when only 1 slot is enabled", async () => {
+  const virtual = createVirtualG502X();
+  const dev = await G502Device.connect(virtual);
+  await dev.setCurrentDpiIndex(2);
+  await dev.reloadCurrentProfile();
+  assert.equal(await dev.getCurrentProfile(), 1);
+  assert.equal(await dev.getCurrentDpiIndex(), 2);
+
+  // Disable slot 2 so only slot 1 is enabled -> forces Host -> Onboard fallback reload
+  const dir = await dev.userDirectory();
+  dir.entries[1].enabled = false;
+  await dev.writeSector(0, dir.encode(255));
+  await dev.reloadCurrentProfile(1);
+  assert.equal(await dev.getMode(), MODE_ONBOARD);
+  assert.equal(await dev.getCurrentDpiIndex(), 1);
+
+  await dev.close();
+});
+
+test("Full dumpBackup and restoreBackup round-trip reverts flash changes byte-for-byte", async () => {
+  const virtual = createVirtualG502X();
+  const dev = await G502Device.connect(virtual);
+
+  const backup = await dev.dumpBackup();
+  const orig1 = await dev.readSector(1);
+  const orig0 = await dev.readSector(0);
+
+  // Mutate profile 1 and directory 0
+  const p = await dev.readProfile(1);
+  p.name = "Mutated";
+  p.dpi[0] = 3200;
+  await dev.writeProfile(1, p);
+  const dir = await dev.userDirectory();
+  dir.entries[2].enabled = true;
+  await dev.writeSector(0, dir.encode(255));
+
+  // Restore from serialized JSON backup
+  const written = await dev.restoreBackup(JSON.stringify(backup));
+  assert.deepEqual(written, [1, 0]); // profile sector 1 first, directory 0x0000 LAST!
+  assert.equal(bytesEqual(await dev.readSector(1), orig1), true);
+  assert.equal(bytesEqual(await dev.readSector(0), orig0), true);
+
+  await dev.close();
+});
