@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { FEATURES } from "../src/constants.js";
+import { DEV_MODE, isDevMode } from "../src/config.js";
+import { FEATURES, HERO_POSITIONS, X_POSITIONS } from "../src/constants.js";
 import { G502Device, MODE_ONBOARD, ROM, SafetyBlockedError, decodeDeviceEvent } from "../src/device.js";
 import { Binding, LedEffect, Profile, bytesEqual, crcOk } from "../src/onboard.js";
+import { SIMULATOR_PRESETS, createSimulatedDevice } from "../src/simulator.js";
+import { MOUSE_PHOTOS, renderMouseSvg } from "../src/svg-mouse.js";
 import { createVirtualG502Hero, createVirtualG502X } from "./helpers/virtual-device.js";
 
 test("Safety denylist strictly blocks DFU (0x00C2) and internal/engineering features (0x18xx, 0x1Exx)", async () => {
@@ -375,4 +378,66 @@ test("G502Device.onDeviceEvent delivers live unsolicited HID++ 2.0 events and un
   assert.equal(received.length, 4);
 
   await dev.close();
+});
+
+test("DEV_MODE defaults to false and all 8 simulator presets connect with accurate reduced/extended capabilities", async () => {
+  assert.equal(DEV_MODE, false);
+  assert.equal(isDevMode(), false);
+  assert.equal(SIMULATOR_PRESETS.length, 8);
+
+  const expected = {
+    "g502-x-lightspeed": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: false, rgbZones: 0, hasBattery: true, romOnly: false },
+    "g502-hero": { shape: "hero", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 2, hasBattery: false, romOnly: false },
+    "g502-lightspeed": { shape: "hero", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 2, hasBattery: true, romOnly: false },
+    "g502-proteus-spectrum": { shape: "hero", profiles: 3, sectorSize: 256, maxDpi: 12000, hasLod: false, rgbZones: 2, hasBattery: false, romOnly: false },
+    "g502-proteus-core": { shape: "hero", profiles: 3, sectorSize: 256, maxDpi: 12000, hasLod: false, rgbZones: 0, hasBattery: false, romOnly: false },
+    "g502-x": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 0, hasBattery: false, romOnly: false },
+    "g502-x-plus": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: true, rgbZones: 0, hasBattery: true, romOnly: false },
+    "g502-x-rom": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: false, rgbZones: 0, hasBattery: true, romOnly: true },
+  };
+
+  for (const preset of SIMULATOR_PRESETS) {
+    const dev = await G502Device.connect(createSimulatedDevice(preset.id));
+    const info = await dev.onboardInfo();
+    const dpi = await dev.readDpiInfo();
+    const zones = await dev.ledZones();
+    const bat = await dev.battery();
+    const userDir = await dev.userDirectory();
+    const exp = expected[preset.id];
+
+    assert.equal(dev.modelInfo.shape, exp.shape, preset.id);
+    assert.equal(info.profileCount, exp.profiles, preset.id);
+    assert.equal(info.sectorSize, exp.sectorSize, preset.id);
+    assert.equal(dpi.max, exp.maxDpi, preset.id);
+    assert.equal(Boolean(dpi.hasLod), exp.hasLod, preset.id);
+    assert.equal(zones.length, exp.rgbZones, preset.id);
+    assert.equal(Boolean(bat), exp.hasBattery, preset.id);
+    assert.equal(userDir === null, exp.romOnly, preset.id);
+    await dev.close();
+  }
+});
+
+test("renderMouseSvg uses Logitech product photos and maps all 11 hotspots cleanly for both HERO and X shapes", () => {
+  const heroAssign = renderMouseSvg({ shape: "hero", mode: "assign", positions: HERO_POSITIONS, selectedSlot: 5, hasRgb: true });
+  assert.match(heroAssign, new RegExp(MOUSE_PHOTOS.hero.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.equal([...heroAssign.matchAll(/class="mouse-hotspot/g)].length, 11);
+
+  const xAssign = renderMouseSvg({ shape: "x", mode: "assign", positions: X_POSITIONS, selectedSlot: 4, hasRgb: false });
+  assert.match(xAssign, new RegExp(MOUSE_PHOTOS.x.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.equal([...xAssign.matchAll(/class="mouse-hotspot/g)].length, 11);
+  // On G502 X, onboard slot 4 maps to HERO spot 5 (Sniper G6)
+  assert.match(xAssign, /data-slot="4" data-hero-slot="5"/);
+
+  const heroLight = renderMouseSvg({
+    shape: "hero",
+    mode: "light",
+    positions: HERO_POSITIONS,
+    hasRgb: true,
+    leds: [LedEffect.fixed([6, 214, 240]), LedEffect.fixed([255, 0, 128])],
+    selectedZone: 1,
+  });
+  assert.equal([...heroLight.matchAll(/class="mouse-led-zone/g)].length, 2);
+  assert.match(heroLight, /DPI LIGHTS/);
+  assert.match(heroLight, /LOGO/);
+  assert.equal([...heroLight.matchAll(/class="mouse-hotspot/g)].length, 0);
 });

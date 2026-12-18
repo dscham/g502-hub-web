@@ -47,6 +47,8 @@ import {
   stepForDpi,
 } from "./onboard.js";
 import { renderMouseSvg } from "./svg-mouse.js";
+import { isDevMode } from "./config.js";
+import { SIMULATOR_PRESETS, createSimulatedDevice } from "./simulator.js";
 import {
   BACKUP_PAGE_SIZES,
   buildPatchedBackupDocument,
@@ -75,6 +77,16 @@ const STAGE_COLORS = ["#38bdf8", "#06d6f0", "#10b981", "#f59e0b", "#f43f5e"];
 const COLOR_SWATCHES = ["#06d6f0", "#0088ff", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#ffffff", "#ff6b00"];
 const UDEV_INSTALL_CMD =
   `sudo tee /etc/udev/rules.d/70-g502-hub.rules >/dev/null <<'EOF'\n${generateUdevRules()}EOF\nsudo udevadm control --reload-rules && sudo udevadm trigger`;
+
+function createMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+    clear: () => map.clear(),
+  };
+}
 
 // ---------------------------------------------------------------- Application State
 
@@ -144,6 +156,12 @@ const state = {
   selectedZone: 0,
   syncLedZones: false,
   isDraggingDpi: false,
+
+  // Connection & simulator state
+  simulatedPresetId: null,
+  selectedSimPresetId: SIMULATOR_PRESETS[0].id,
+  _virtualHidDevice: null,
+  _simStorage: createMemoryStorage(),
 
   // Live HID++ traffic trace & always-on hardware event listener
   traceEnabled: true,
@@ -272,6 +290,10 @@ function clearAutoSaveTimers() {
     clearTimeout(state.savedBadgeTimer);
     state.savedBadgeTimer = null;
   }
+}
+
+function activeBackupStorage() {
+  return state.simulatedPresetId ? state._simStorage : undefined;
 }
 
 function getLiveChangesState() {
@@ -699,7 +721,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   state.traceLog = [];
   state.activeDpiIndex = null;
   state.isDraggingDpi = false;
-  state.savedBackups = loadSavedBackups();
+  state.savedBackups = loadSavedBackups(activeBackupStorage());
   attachTraceListener(dev);
   attachDeviceEventListener(dev);
 
@@ -882,6 +904,8 @@ async function disconnectDevice(silent = false) {
   }
   state.dev = null;
   state.connected = false;
+  state.simulatedPresetId = null;
+  state._virtualHidDevice = null;
   state.activeDpiIndex = null;
   state.isDraggingDpi = false;
   state.saveStatus = "idle";
@@ -1037,14 +1061,17 @@ async function capturePageLoadBackup(dev) {
         sectorSize: state.info.sectorSize,
       })
     );
-    const { entry, entries, deduplicated } = saveBackupEntry({
-      backup: doc,
-      deviceId: dev.deviceId,
-      deviceName: state.name || dev.model || doc.name,
-      source: hasExisting ? "load" : "initial",
-      name: hasExisting ? "Session Load" : "Original (Initial)",
-      dedupeWithLatest: true,
-    });
+    const { entry, entries, deduplicated } = saveBackupEntry(
+      {
+        backup: doc,
+        deviceId: dev.deviceId,
+        deviceName: state.name || dev.model || doc.name,
+        source: hasExisting ? "load" : "initial",
+        name: hasExisting ? "Session Load" : "Original (Initial)",
+        dedupeWithLatest: true,
+      },
+      activeBackupStorage()
+    );
     state.savedBackups = entries;
     updateTabBadges();
     if (!deduplicated) {
@@ -1374,12 +1401,110 @@ function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", lab
   );
 }
 
+async function connectSimulatedModel(presetId = state.selectedSimPresetId) {
+  if (!isDevMode()) return;
+  try {
+    const preset = SIMULATOR_PRESETS.find((p) => p.id === presetId) ?? SIMULATOR_PRESETS[0];
+    if (state.dev) await disconnectDevice(true);
+    state.selectedSimPresetId = preset.id;
+    const virtualHid = createSimulatedDevice(preset.id);
+    const dev = await G502Device.connect(virtualHid);
+    state.simulatedPresetId = preset.id;
+    state._virtualHidDevice = virtualHid;
+    await loadDeviceState(dev, { isPageLoad: true });
+    toast(`Simulated ${preset.name} connected (Dev Mode)`, "info", 2600);
+  } catch (err) {
+    toast(`Simulator failed: ${err.message}`, "error", 5000);
+  }
+}
+
+function renderDevSimBar() {
+  const host = $("#dev-sim-host");
+  if (!host) return;
+  if (!isDevMode()) {
+    host.innerHTML = "";
+    return;
+  }
+  const activePreset = SIMULATOR_PRESETS.find((p) => p.id === (state.simulatedPresetId || state.selectedSimPresetId)) ?? SIMULATOR_PRESETS[0];
+  const isSimConnected = Boolean(state.connected && state.simulatedPresetId && state._virtualHidDevice);
+
+  host.innerHTML = `
+    <div class="dev-sim-bar">
+      <div class="btn-row" style="gap:10px;flex-wrap:wrap">
+        <span class="dev-sim-badge">DEV MODE</span>
+        <select id="dev-sim-preset" class="dev-sim-select" aria-label="Simulated G502 model">
+          ${SIMULATOR_PRESETS.map(
+            (p) =>
+              `<option value="${esc(p.id)}" ${p.id === activePreset.id ? "selected" : ""}>${esc(p.name)} — ${esc(p.summary)}</option>`
+          ).join("")}
+        </select>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-dev-sim-connect" ${state.busy ? "disabled" : ""}>
+          ${isSimConnected ? "Reload Model" : "Connect Simulated"}
+        </button>
+      </div>
+      <div class="btn-row">
+        ${
+          isSimConnected
+            ? `
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-dev-sim-dpi" title="Fire unsolicited 0x8100 DPI-stage event">
+                Sim DPI+
+              </button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-dev-sim-profile" title="Fire unsolicited 0x8100 Profile-switch event">
+                Sim Profile+
+              </button>
+            `
+            : `<span class="dev-sim-note">Simulate all 7 G502 models &amp; photo overlays without hardware</span>`
+        }
+      </div>
+    </div>
+  `;
+
+  const sel = $("#dev-sim-preset", host);
+  sel.onchange = () => {
+    state.selectedSimPresetId = sel.value;
+    if (isSimConnected) {
+      connectSimulatedModel(sel.value);
+    }
+  };
+  $("#btn-dev-sim-connect", host).onclick = () => connectSimulatedModel(sel.value);
+
+  const simDpiBtn = $("#btn-dev-sim-dpi", host);
+  if (simDpiBtn) {
+    simDpiBtn.onclick = () => {
+      const vh = state._virtualHidDevice;
+      const p = state.profiles.get(state.activeSlot);
+      if (!vh || !p) return;
+      const levels = p.dpiLevels();
+      if (levels.length === 0) return;
+      const curPos = levels.findIndex((l) => l.slot === state.activeDpiIndex);
+      const nextSlot = levels[(curPos + 1) % levels.length].slot;
+      vh.currentDpiIndex = nextSlot;
+      vh.emitEvent(FEATURES.ONBOARD_PROFILES, 1, [nextSlot]);
+    };
+  }
+
+  const simProfBtn = $("#btn-dev-sim-profile", host);
+  if (simProfBtn) {
+    simProfBtn.onclick = () => {
+      const vh = state._virtualHidDevice;
+      if (!vh || !state.directory) return;
+      const enabled = state.directory.entries.filter((e) => e.enabled);
+      if (enabled.length < 2) return;
+      const curIdx = enabled.findIndex((e) => e.sector === vh.currentProfile);
+      const nextSec = enabled[(curIdx + 1) % enabled.length].sector;
+      vh.currentProfile = nextSec;
+      vh.emitEvent(FEATURES.ONBOARD_PROFILES, 0, [(nextSec >> 8) & 0xff, nextSec & 0xff]);
+    };
+  }
+}
+
 // ---------------------------------------------------------------- Top-Level Render
 
 function renderAll() {
+  renderDevSimBar();
   renderHeader();
   renderBanners();
-  state.savedBackups = loadSavedBackups();
+  state.savedBackups = loadSavedBackups(activeBackupStorage());
   updateTabBadges();
 
   const showOfflineBackups = !state.connected && state.offlineBackupsOpen;
@@ -1504,8 +1629,8 @@ function renderWelcomePreview() {
   if (!host.dataset.rendered) {
     host.innerHTML = renderMouseSvg({
       shape: "hero",
+      mode: "plain",
       positions: HERO_POSITIONS,
-      selectedSlot: 5,
       hasRgb: true,
       leds: [LedEffect.breathing([6, 214, 240], 4500, 100), LedEffect.breathing([6, 214, 240], 4500, 100)],
     });
@@ -2017,6 +2142,7 @@ function renderAssignmentsTab(panel) {
 
   const svgHtml = renderMouseSvg({
     shape: state.dev.modelInfo.shape,
+    mode: "assign",
     positions,
     selectedSlot: state.selectedSlot,
     hoveredSlot: state.hoveredSlot,
@@ -2473,6 +2599,7 @@ function renderLightingTab(panel) {
 
   const svgHtml = renderMouseSvg({
     shape: state.dev.modelInfo.shape,
+    mode: "light",
     positions: state.dev.modelInfo.positions,
     hasRgb: true,
     leds: profile.leds,
@@ -3056,14 +3183,17 @@ function openSnapshotNowModal({ onSaved = null } = {}) {
       try {
         const doc = await state.dev.dumpBackup();
         state.latestBackupDoc = doc;
-        const { entry, entries } = saveBackupEntry({
-          backup: doc,
-          deviceId: state.dev.deviceId,
-          deviceName: state.name || state.dev.model || doc.name,
-          source: "manual",
-          name: val || defaultLabel,
-          dedupeWithLatest: false,
-        });
+        const { entry, entries } = saveBackupEntry(
+          {
+            backup: doc,
+            deviceId: state.dev.deviceId,
+            deviceName: state.name || state.dev.model || doc.name,
+            source: "manual",
+            name: val || defaultLabel,
+            dedupeWithLatest: false,
+          },
+          activeBackupStorage()
+        );
         state.savedBackups = entries;
         state.selectedChangeIds.clear();
         state.lastCheckedChangeId = null;
@@ -3084,7 +3214,7 @@ function openSnapshotNowModal({ onSaved = null } = {}) {
 // ---------------------------------------------------------------- TAB 5: CHANGES (Diff vs Latest Backup)
 
 function renderChangesListSection(panel) {
-  state.savedBackups = loadSavedBackups();
+  state.savedBackups = loadSavedBackups(activeBackupStorage());
   const { baselineEntry, diff } = getLiveChangesState();
   const allChanges = diff.items;
   pruneSelectedChanges(allChanges);
@@ -3385,7 +3515,7 @@ function renderChangesListSection(panel) {
 }
 
 function renderChangesTab(panel) {
-  state.savedBackups = loadSavedBackups();
+  state.savedBackups = loadSavedBackups(activeBackupStorage());
   const { baselineEntry, diff } = getLiveChangesState();
   const allChanges = diff.items;
   const baselineMeta = baselineEntry
@@ -3512,7 +3642,7 @@ function renderChangesTab(panel) {
 // ---------------------------------------------------------------- TAB 6: BACKUPS (Full g502-hub JSON Store)
 
 function renderBackupsListSection(panel, { offline = !state.connected } = {}) {
-  state.savedBackups = loadSavedBackups();
+  state.savedBackups = loadSavedBackups(activeBackupStorage());
   pruneSelectedBackups();
   updateTabBadges();
 
@@ -3522,7 +3652,7 @@ function renderBackupsListSection(panel, { offline = !state.connected } = {}) {
     !offline && state.info
       ? getLatestBackupForDevice(allEntries, { deviceId: curDevId, sectorSize: state.info.sectorSize })
       : null;
-  const storageBytes = estimateBackupStorageBytes();
+  const storageBytes = estimateBackupStorageBytes(activeBackupStorage());
 
   const storagePill = $("#backups-storage-pill", panel);
   if (storagePill) {
@@ -3797,7 +3927,7 @@ function renderBackupsListSection(panel, { offline = !state.connected } = {}) {
         (dialog, close) => {
           $("#modal-cancel", dialog).onclick = close;
           $("#modal-confirm", dialog).onclick = () => {
-            const { entries, removedCount } = deleteSavedBackups(state.selectedBackupIds);
+            const { entries, removedCount } = deleteSavedBackups(state.selectedBackupIds, activeBackupStorage());
             state.savedBackups = entries;
             state.selectedBackupIds.clear();
             state.lastCheckedBackupId = null;
@@ -3886,7 +4016,7 @@ function renderBackupsListSection(panel, { offline = !state.connected } = {}) {
             toast("Backup name cannot be empty.", "error", 2500);
             return;
           }
-          const { entries } = renameSavedBackup(entry.id, val);
+          const { entries } = renameSavedBackup(entry.id, val, activeBackupStorage());
           state.savedBackups = entries;
           close();
           toast(`Renamed backup to "${val}"`, "success", 2200);
@@ -3914,7 +4044,7 @@ function renderBackupsListSection(panel, { offline = !state.connected } = {}) {
         (dialog, close) => {
           $("#modal-cancel", dialog).onclick = close;
           $("#modal-confirm", dialog).onclick = () => {
-            state.savedBackups = deleteSavedBackup(entry.id);
+            state.savedBackups = deleteSavedBackup(entry.id, activeBackupStorage());
             state.selectedBackupIds.delete(entry.id);
             close();
             toast("Deleted saved backup.", "info", 2200);
@@ -3927,13 +4057,13 @@ function renderBackupsListSection(panel, { offline = !state.connected } = {}) {
 }
 
 function renderBackupsTab(panel, { offline = !state.connected } = {}) {
-  state.savedBackups = loadSavedBackups();
+  state.savedBackups = loadSavedBackups(activeBackupStorage());
   pruneSelectedBackups();
   updateTabBadges();
 
   const distinctDevices = new Set(state.savedBackups.map((e) => e.deviceId).filter(Boolean));
   const hasMultipleDevices = !offline && distinctDevices.size > 1;
-  const storageBytes = estimateBackupStorageBytes();
+  const storageBytes = estimateBackupStorageBytes(activeBackupStorage());
 
   panel.innerHTML = `
     <div class="stack-lg">
@@ -4045,14 +4175,17 @@ function renderBackupsTab(panel, { offline = !state.connected } = {}) {
       const parsed = parseBackupDocument(rawText);
       const doc = JSON.parse(rawText);
       const cleanName = file.name.replace(/\.json$/i, "");
-      const { entry, entries } = saveBackupEntry({
-        backup: doc,
-        deviceId: null,
-        deviceName: parsed.name || "Imported G502",
-        source: "imported",
-        name: cleanName,
-        dedupeWithLatest: false,
-      });
+      const { entry, entries } = saveBackupEntry(
+        {
+          backup: doc,
+          deviceId: null,
+          deviceName: parsed.name || "Imported G502",
+          source: "imported",
+          name: cleanName,
+          dedupeWithLatest: false,
+        },
+        activeBackupStorage()
+      );
       state.savedBackups = entries;
       state.backupPage = 1;
       syncUrlParams({ push: false });
@@ -4403,6 +4536,18 @@ function initApp() {
       }
     });
   }
+
+  // Expose Dev Mode toggle & simulator helper on window (G502_DEV_MODE defaults to false)
+  window.setG502DevMode = (enabled) => {
+    window.G502_DEV_MODE = Boolean(enabled);
+    if (!window.G502_DEV_MODE && state.simulatedPresetId) {
+      disconnectDevice(true);
+    } else {
+      renderAll();
+    }
+    return window.G502_DEV_MODE;
+  };
+  window.connectSimulatedG502 = (presetId) => connectSimulatedModel(presetId);
 
   renderAll();
   // Auto-connect any G502 previously granted permission in this browser

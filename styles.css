@@ -709,61 +709,90 @@ button, input, select {
   margin: 0 auto;
 }
 
+.mouse-photo-img {
+  filter: drop-shadow(0 26px 28px rgba(0, 0, 0, 0.58));
+}
+
 .mouse-hotspot {
   cursor: pointer;
   outline: none;
 }
 
 .mouse-hotspot .hotspot-surface * {
-  fill: rgba(148, 163, 184, 0.04);
-  stroke: rgba(148, 163, 184, 0.22);
-  stroke-width: 1.4;
+  fill: transparent;
+  stroke: transparent;
+  stroke-width: 4;
   transition: fill 120ms ease, stroke 120ms ease;
 }
 
 .mouse-hotspot:hover .hotspot-surface *,
 .mouse-hotspot.is-hovered .hotspot-surface * {
-  fill: rgba(6, 214, 240, 0.16);
-  stroke: var(--accent);
-  stroke-width: 2;
+  fill: rgba(6, 214, 240, 0.2);
+  stroke: rgba(6, 214, 240, 0.85);
+  stroke-width: 4.5;
 }
 
 .mouse-hotspot.is-selected .hotspot-surface * {
-  fill: rgba(6, 214, 240, 0.28);
+  fill: rgba(6, 214, 240, 0.3);
   stroke: var(--accent);
-  stroke-width: 2.4;
+  stroke-width: 5.5;
 }
 
 .mouse-svg.is-gshift-layer .mouse-hotspot.is-selected .hotspot-surface * {
-  fill: rgba(168, 85, 247, 0.3);
+  fill: rgba(168, 85, 247, 0.34);
   stroke: var(--purple);
 }
 
 .hotspot-leader {
-  stroke: #475569;
-  stroke-width: 1.4;
-  stroke-dasharray: 2 2;
+  stroke: #64748b;
+  stroke-width: 3;
+  transition: stroke 120ms ease;
 }
 
 .hotspot-anchor {
-  fill: #64748b;
+  fill: #94a3b8;
+  transition: fill 120ms ease;
+}
+
+.mouse-hotspot:hover .hotspot-leader,
+.mouse-hotspot.is-hovered .hotspot-leader,
+.mouse-hotspot.is-selected .hotspot-leader {
+  stroke: var(--accent);
+}
+
+.mouse-hotspot:hover .hotspot-anchor,
+.mouse-hotspot.is-hovered .hotspot-anchor,
+.mouse-hotspot.is-selected .hotspot-anchor {
+  fill: var(--accent);
+}
+
+.mouse-svg.is-gshift-layer .mouse-hotspot.is-selected .hotspot-leader {
+  stroke: var(--purple);
+}
+
+.mouse-svg.is-gshift-layer .mouse-hotspot.is-selected .hotspot-anchor {
+  fill: var(--purple);
 }
 
 .hotspot-badge-pill rect,
 .hotspot-badge-dot circle {
-  fill: #0f172a;
-  stroke: #475569;
-  stroke-width: 1.5;
+  fill: rgba(13, 18, 28, 0.9);
+  stroke: rgba(148, 163, 184, 0.72);
+  stroke-width: 3;
   transition: fill 120ms ease, stroke 120ms ease;
 }
 
 .hotspot-badge-pill text,
 .hotspot-badge-dot text {
-  fill: #e2e8f0;
+  fill: #f1f5f9;
   font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
+  font-size: 21px;
+  font-weight: 800;
   pointer-events: none;
+}
+
+.hotspot-badge-dot.is-arrow text {
+  font-size: 28px;
 }
 
 .mouse-hotspot:hover .hotspot-badge-pill rect,
@@ -771,7 +800,7 @@ button, input, select {
 .mouse-hotspot.is-hovered .hotspot-badge-pill rect,
 .mouse-hotspot.is-hovered .hotspot-badge-dot circle {
   stroke: var(--accent);
-  fill: #132538;
+  fill: #13283d;
 }
 
 .mouse-hotspot.is-selected .hotspot-badge-pill rect,
@@ -796,14 +825,97 @@ button, input, select {
   fill: #ffffff;
 }
 
+.led-glow-group {
+  mix-blend-mode: screen;
+  pointer-events: none;
+}
+
 .mouse-led-zone {
   cursor: pointer;
+  outline: none;
+}
+
+.mouse-led-zone:hover .led-hit {
+  stroke: rgba(6, 214, 240, 0.65);
+  stroke-width: 4;
 }
 
 .mouse-led-zone.is-selected .led-hit {
   stroke: var(--accent);
-  stroke-width: 2;
-  stroke-dasharray: 4 3;
+  stroke-width: 5;
+  stroke-dasharray: 10 7;
+}
+
+.led-callout line {
+  stroke: #64748b;
+  stroke-width: 3;
+}
+
+.led-callout circle {
+  fill: #94a3b8;
+}
+
+.led-callout text {
+  fill: #94a3b8;
+  font-family: var(--font-mono);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 2px;
+}
+
+.led-callout.is-selected line {
+  stroke: var(--accent);
+}
+
+.led-callout.is-selected circle,
+.led-callout.is-selected text {
+  fill: var(--accent);
+}
+
+/* Dev Mode simulator bar (only rendered when DEV_MODE / window.G502_DEV_MODE is true) */
+
+.dev-sim-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(90deg, rgba(168, 85, 247, 0.16), rgba(15, 23, 42, 0.92) 55%);
+  border: 1px solid rgba(168, 85, 247, 0.45);
+}
+
+.dev-sim-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  background: rgba(168, 85, 247, 0.25);
+  border: 1px solid rgba(168, 85, 247, 0.6);
+  color: #e9d5ff;
+}
+
+.dev-sim-select {
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(168, 85, 247, 0.45);
+  background: var(--bg-0);
+  color: var(--text-0);
+  font-size: 12.5px;
+  font-weight: 600;
+  max-width: 100%;
+}
+
+.dev-sim-note {
+  font-size: 12px;
+  color: var(--text-2);
 }
 
 @keyframes led-breathe {
