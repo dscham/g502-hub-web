@@ -1,42 +1,46 @@
 /**
- * Local browser Saved Backups & Patch-Based Change Log stored in localStorage.
+ * Local browser Saved Backups & Granular Change Diff / Selective Revert engine.
  *
  * Architecture:
  * - Saved Backups (`g502-hub-web:saved-backups:v2`):
- *     Permanent, named, never auto-pruned. Each record holds a full, verbatim
- *     `g502-hub` onboard backup JSON document (100% compatible with desktop
- *     `g502hub restore FILE`).
- * - Change Log (`g502-hub-web:changelog:v2`):
- *     Automatic rolling transaction log (up to 200 entries). Stores one immutable
- *     full-flash anchor snapshot per device + compact anchor-relative byte-run
- *     deltas per change (~100–350 B instead of ~11 KB). Every entry reconstructs
- *     a byte-exact full `g502-hub` backup in O(1) and can be deleted or pruned
- *     in any order without breaking chains.
+ *     Permanent, full, verbatim `g502-hub` JSON documents (100% compatible with
+ *     desktop `g502hub restore FILE`). Captured automatically once on page load
+ *     when the mouse's flash differs from the latest stored backup, plus manual
+ *     snapshots and imported `.json` files.
+ * - Live Changes (`computeDetailedChanges` / `computeSelectiveRevertSectors`):
+ *     Computes granular field-level differences between the latest saved backup
+ *     for the connected mouse and the mouse's current onboard state so individual
+ *     edits, multi-selected edits, or all edits can be reverted cleanly.
  * - Legacy v1 (`g502-hub-web:backups:v1`) auto-migrates cleanly into v2 on read.
  */
 
 import { HERO_POSITIONS, X_POSITIONS, buttonMetaForSlot, resolveModel } from "./constants.js";
 import {
+  DirEntry,
   Directory,
   Profile,
   bytesEqual,
   bytesToHex,
   crcOk,
-  hexToBytes,
   parseBackupDocument,
 } from "./onboard.js";
 
 export const LEGACY_V1_STORAGE_KEY = "g502-hub-web:backups:v1";
 export const SAVED_BACKUPS_KEY = "g502-hub-web:saved-backups:v2";
-export const CHANGELOG_STORAGE_KEY = "g502-hub-web:changelog:v2";
 export const SETTINGS_STORAGE_KEY = "g502-hub-web:settings:v1";
 
-export const MAX_CHANGELOG_ENTRIES = 200;
 export const BACKUP_PAGE_SIZES = Object.freeze([5, 10, 20, 50]);
 export const DEFAULT_BACKUP_PAGE_SIZE = 10;
-export const VALID_TABS = Object.freeze(["sensitivity", "assignments", "lighting", "profiles", "backups", "diagnostics"]);
-export const VALID_BACKUP_VIEWS = Object.freeze(["saved", "log"]);
-export const VALID_SAVED_SOURCES = Object.freeze(["all", "initial", "manual", "promoted", "imported"]);
+export const VALID_TABS = Object.freeze([
+  "sensitivity",
+  "assignments",
+  "lighting",
+  "profiles",
+  "changes",
+  "backups",
+  "diagnostics",
+]);
+export const VALID_SAVED_SOURCES = Object.freeze(["all", "load", "initial", "manual", "imported", "promoted"]);
 
 function defaultStorage() {
   try {
@@ -95,153 +99,33 @@ function normalizeSectorsMap(rawSectors) {
   return out;
 }
 
-export function backupSectorsEqual(docA, docB) {
+/**
+ * Compare two g502-hub backup documents by their onboard flash sectors.
+ * By default ignores transient `current_profile` so cycling profiles on the mouse
+ * does not trigger false diffs or redundant page-load backups.
+ */
+export function backupSectorsEqual(docA, docB, { includeCurrentProfile = false, userSectorsOnly = false } = {}) {
   if (!docA || !docB || !docA.sectors || !docB.sectors) return false;
   const secA = normalizeSectorsMap(docA.sectors);
   const secB = normalizeSectorsMap(docB.sectors);
-  const keysA = Object.keys(secA).sort();
-  const keysB = Object.keys(secB).sort();
+  const filterKey = (k) => {
+    if (!userSectorsOnly) return true;
+    const num = Number.parseInt(k, 16);
+    return Number.isFinite(num) && num >= 0 && num < 0x0100;
+  };
+  const keysA = Object.keys(secA).filter(filterKey).sort();
+  const keysB = Object.keys(secB).filter(filterKey).sort();
   if (keysA.length !== keysB.length) return false;
   for (let i = 0; i < keysA.length; i++) {
     const k = keysA[i];
     if (k !== keysB[i]) return false;
-    if (secA[k] !== secB[k]) {
-      return false;
-    }
+    if (secA[k] !== secB[k]) return false;
   }
-  return (docA.current_profile ?? null) === (docB.current_profile ?? null);
+  if (includeCurrentProfile) {
+    return (docA.current_profile ?? null) === (docB.current_profile ?? null);
+  }
+  return true;
 }
-
-// ---------------------------------------------------------------- Byte-Run Patch Codec
-
-/**
- * Compute minimal contiguous differing byte runs `[[offset, hex], ...]` from `base` to `target`.
- * Adjacent runs separated by <= 4 identical bytes are merged to keep JSON compact.
- */
-export function computeByteRuns(baseBytes, targetBytes) {
-  if (!baseBytes || baseBytes.length !== targetBytes.length) {
-    return [[0, bytesToHex(targetBytes)]];
-  }
-  const runs = [];
-  let i = 0;
-  const n = targetBytes.length;
-  while (i < n) {
-    if (baseBytes[i] === targetBytes[i]) {
-      i += 1;
-      continue;
-    }
-    const start = i;
-    let end = i + 1;
-    while (end < n) {
-      if (baseBytes[end] !== targetBytes[end]) {
-        end += 1;
-        continue;
-      }
-      // Look ahead up to 4 identical bytes to see if another difference immediately follows
-      let nextDiff = -1;
-      for (let k = 1; k <= 4 && end + k < n; k++) {
-        if (baseBytes[end + k] !== targetBytes[end + k]) {
-          nextDiff = end + k;
-          break;
-        }
-      }
-      if (nextDiff >= 0) {
-        end = nextDiff + 1;
-      } else {
-        break;
-      }
-    }
-    runs.push([start, bytesToHex(targetBytes.subarray(start, end))]);
-    i = end;
-  }
-  return runs;
-}
-
-export function applyByteRuns(baseBytes, runs, expectedLength = null) {
-  const out = baseBytes ? new Uint8Array(baseBytes) : new Uint8Array(expectedLength ?? 0);
-  for (const [offset, hex] of runs) {
-    const patch = hexToBytes(hex);
-    if (offset + patch.length > out.length) {
-      const grown = new Uint8Array(offset + patch.length);
-      grown.set(out, 0);
-      grown.set(patch, offset);
-      return grown;
-    }
-    out.set(patch, offset);
-  }
-  return out;
-}
-
-/**
- * Compute an anchor-relative sector delta `{ delta, changedBytes, changedSectors }`
- * between an immutable anchor backup document and a target backup document.
- */
-export function computeBackupDelta(anchorBackup, targetBackup) {
-  const anchorSectors = normalizeSectorsMap(anchorBackup?.sectors);
-  const targetSectors = normalizeSectorsMap(targetBackup?.sectors);
-  const delta = {};
-  let changedBytes = 0;
-  let changedSectors = 0;
-
-  for (const [key, normTarget] of Object.entries(targetSectors)) {
-    const baseHex = anchorSectors[key];
-    if (baseHex !== undefined && baseHex === normTarget) {
-      continue;
-    }
-    const targetBytes = hexToBytes(normTarget);
-    const baseBytes = baseHex !== undefined ? hexToBytes(baseHex) : null;
-    const runs = computeByteRuns(baseBytes, targetBytes);
-    if (runs.length > 0) {
-      delta[key] = runs;
-      changedSectors += 1;
-      for (const [, runHex] of runs) {
-        changedBytes += runHex.length / 2;
-      }
-    }
-  }
-
-  for (const key of Object.keys(anchorSectors)) {
-    if (!(key in targetSectors)) {
-      delta[key] = null;
-      changedSectors += 1;
-    }
-  }
-
-  return { delta, changedBytes, changedSectors };
-}
-
-/**
- * Reconstruct a complete, verbatim `g502-hub` backup JSON document
- * in O(1) from an anchor backup and a change-log patch entry.
- */
-export function reconstructBackupFromAnchor(anchorBackup, entry) {
-  const sectors = normalizeSectorsMap(anchorBackup?.sectors);
-  const delta = entry?.delta ?? {};
-  const sectorSize = entry?.sectorSize ?? anchorBackup?.sector_size ?? 255;
-
-  for (const [rawKey, runs] of Object.entries(delta)) {
-    const key = normalizeSectorKey(rawKey);
-    if (runs === null) {
-      delete sectors[key];
-      continue;
-    }
-    const baseBytes = sectors[key] !== undefined ? hexToBytes(sectors[key]) : null;
-    const patched = applyByteRuns(baseBytes, runs, sectorSize);
-    sectors[key] = bytesToHex(patched);
-  }
-
-  return {
-    created: entry?.createdAt ?? new Date().toISOString(),
-    name: entry?.deviceName ?? anchorBackup?.name ?? "Logitech G502",
-    firmware: entry?.firmware ?? anchorBackup?.firmware ?? [],
-    mode: entry?.mode ?? anchorBackup?.mode ?? 1,
-    current_profile: entry?.currentProfile ?? anchorBackup?.current_profile ?? 1,
-    sector_size: sectorSize,
-    sectors,
-  };
-}
-
-// ---------------------------------------------------------------- Summary & Semantic Diff
 
 function positionsForDevice(deviceId, deviceName) {
   if (deviceId) {
@@ -253,6 +137,20 @@ function positionsForDevice(deviceId, deviceName) {
   const lower = String(deviceName ?? "").toLowerCase();
   if (lower.includes("g502 x")) return X_POSITIONS;
   return HERO_POSITIONS;
+}
+
+function rgbToHex(rgb) {
+  return (
+    "#" +
+    rgb
+      .slice(0, 3)
+      .map((c) => Math.max(0, Math.min(255, c | 0)).toString(16).padStart(2, "0"))
+      .join("")
+  );
+}
+
+function cloneProfile(p) {
+  return Profile.decode(p.encode());
 }
 
 /**
@@ -323,143 +221,6 @@ export function summarizeBackupDocument(rawDoc) {
 }
 
 /**
- * Compute a concise human-readable semantic diff between two full `g502-hub` backup documents.
- */
-export function diffBackupDocuments(beforeDoc, afterDoc, { deviceId = null, positions = null } = {}) {
-  try {
-    const a = parseBackupDocument(beforeDoc);
-    const b = parseBackupDocument(afterDoc);
-    const pos = positions ?? positionsForDevice(deviceId, b.name || a.name);
-    const changes = [];
-
-    const userKeys = new Set(
-      [...a.sectors.keys(), ...b.sectors.keys()].filter((s) => s >= 0 && s < 0x0100)
-    );
-    let changedSectorCount = 0;
-    for (const s of userKeys) {
-      const ba = a.sectors.get(s);
-      const bb = b.sectors.get(s);
-      if (!ba || !bb || !bytesEqual(ba, bb)) {
-        changedSectorCount += 1;
-      }
-    }
-
-    const dirBytesA = a.sectors.get(0x0000);
-    const dirBytesB = b.sectors.get(0x0000);
-    const dirA = dirBytesA && crcOk(dirBytesA) ? Directory.decode(dirBytesA) : null;
-    const dirB = dirBytesB && crcOk(dirBytesB) ? Directory.decode(dirBytesB) : null;
-
-    if (!dirA && dirB) {
-      changes.push("User flash initialized from factory ROM");
-    } else if (dirA && !dirB) {
-      changes.push("Directory reverted to blank (factory ROM mode)");
-    } else if (dirA && dirB) {
-      const maxEntries = Math.max(dirA.entries.length, dirB.entries.length);
-      for (let i = 0; i < maxEntries; i++) {
-        const ea = dirA.entries[i];
-        const eb = dirB.entries[i];
-        if (!ea && eb) {
-          changes.push(`Slot ${i + 1} added to profile cycle`);
-        } else if (ea && !eb) {
-          changes.push(`Slot ${i + 1} removed from profile cycle`);
-        } else if (ea && eb && ea.enabled !== eb.enabled) {
-          changes.push(`Slot ${i + 1} ${eb.enabled ? "enabled" : "disabled"} in profile cycle`);
-        }
-      }
-    }
-
-    const dirForSlots = dirB ?? dirA;
-    const slotList = dirForSlots
-      ? dirForSlots.entries.map((e, i) => ({ slot: i + 1, sector: e.sector }))
-      : [1, 2, 3, 4, 5].map((s) => ({ slot: s, sector: s }));
-
-    for (const { slot, sector } of slotList) {
-      const rawA = a.sectors.get(sector);
-      const rawB = b.sectors.get(sector);
-      if (!rawA || !rawB || bytesEqual(rawA, rawB)) continue;
-
-      const validA = crcOk(rawA);
-      const validB = crcOk(rawB);
-      if (!validA && validB) {
-        changes.push(`Slot ${slot} initialized`);
-        continue;
-      }
-      if (validA && !validB) {
-        changes.push(`Slot ${slot} cleared`);
-        continue;
-      }
-
-      const pa = Profile.decode(rawA);
-      const pb = Profile.decode(rawB);
-      const slotTag = `Slot ${slot}`;
-      const beforeCount = changes.length;
-
-      if ((pa.label ?? "") !== (pb.label ?? "")) {
-        changes.push(`${slotTag} · Name: "${pa.label || `Profile ${slot}`}" → "${pb.label || `Profile ${slot}`}"`);
-      }
-      if (pa.reportIntervalMs !== pb.reportIntervalMs) {
-        changes.push(`${slotTag} · Polling: ${pa.reportRateHz} Hz → ${pb.reportRateHz} Hz`);
-      }
-      if (pa.angleSnapping !== pb.angleSnapping) {
-        changes.push(`${slotTag} · Angle snapping: ${pa.angleSnapping === 1 ? "On" : "Off"} → ${pb.angleSnapping === 1 ? "On" : "Off"}`);
-      }
-      if (pa.defaultDpiIndex !== pb.defaultDpiIndex) {
-        changes.push(`${slotTag} · Default DPI: S${pa.defaultDpiIndex + 1} → S${pb.defaultDpiIndex + 1}`);
-      }
-      if (pa.shiftDpiIndex !== pb.shiftDpiIndex) {
-        changes.push(`${slotTag} · Sniper Shift: S${pa.shiftDpiIndex + 1} → S${pb.shiftDpiIndex + 1}`);
-      }
-      for (let i = 0; i < 5; i++) {
-        const da = pa.dpi[i] && pa.dpi[i] !== 0xffff ? pa.dpi[i] : 0;
-        const db = pb.dpi[i] && pb.dpi[i] !== 0xffff ? pb.dpi[i] : 0;
-        if (da !== db) {
-          changes.push(`${slotTag} · DPI S${i + 1}: ${da || "Off"} → ${db || "Off"}`);
-        }
-      }
-      for (let i = 0; i < 11; i++) {
-        const ba = pa.buttons[i];
-        const bb = pb.buttons[i];
-        if (!bytesEqual(ba.encode(), bb.encode())) {
-          const meta = buttonMetaForSlot(i, pos);
-          changes.push(`${slotTag} · ${meta.short}: ${ba.describe()} → ${bb.describe()}`);
-        }
-      }
-      for (let i = 0; i < 11; i++) {
-        const ba = pa.gshift[i];
-        const bb = pb.gshift[i];
-        if (!bytesEqual(ba.encode(), bb.encode())) {
-          const meta = buttonMetaForSlot(i, pos);
-          changes.push(`${slotTag} · ${meta.short} (G-Shift): ${ba.describe()} → ${bb.describe()}`);
-        }
-      }
-      for (let z = 0; z < 2; z++) {
-        const la = pa.leds[z];
-        const lb = pb.leds[z];
-        if (la && lb && !bytesEqual(la.encode(), lb.encode())) {
-          changes.push(`${slotTag} · LED ${z === 0 ? "Primary" : "Logo"}: ${la.describe()} → ${lb.describe()}`);
-        }
-      }
-      if (changes.length === beforeCount) {
-        changes.push(`${slotTag} · Onboard sector updated`);
-      }
-    }
-
-    if (changes.length === 0 && a.currentProfile !== b.currentProfile) {
-      const fmtSlot = (sec) => (sec >= 0x0100 ? `ROM ${sec - 0x0100}` : `Slot ${sec}`);
-      changes.push(`Active profile: ${fmtSlot(a.currentProfile)} → ${fmtSlot(b.currentProfile)}`);
-    }
-
-    return {
-      changes,
-      changedSectorCount,
-      isIdentical: changedSectorCount === 0 && a.currentProfile === b.currentProfile,
-    };
-  } catch {
-    return { changes: [], changedSectorCount: 0, isIdentical: false };
-  }
-}
-
-/**
  * Create a fresh g502-hub JSON backup document by patching newly verified written
  * sectors onto an existing baseline backup (zero extra USB reads).
  */
@@ -489,6 +250,687 @@ export function buildPatchedBackupDocument(
   };
 }
 
+// ---------------------------------------------------------------- Granular Diff & Selective Revert
+
+function applyKnownProfileFields(target, source) {
+  target.name = source.name;
+  target.reportIntervalMs = source.reportIntervalMs;
+  target.angleSnapping = source.angleSnapping;
+  target.defaultDpiIndex = source.defaultDpiIndex;
+  target.shiftDpiIndex = source.shiftDpiIndex;
+  target.dpi = [...source.dpi];
+  target.color = [...source.color];
+  target.buttons = [...source.buttons];
+  target.gshift = [...source.gshift];
+  target.leds = [...source.leds];
+  target.altLeds = [...source.altLeds];
+}
+
+function formatDpiVal(v) {
+  return v && v !== 0xffff ? `${v} DPI` : "Off";
+}
+
+/**
+ * Compute structured, individually-revertible field-level changes from `baselineDoc` to `currentDoc`.
+ *
+ * Every returned item carries a deterministic `id`, display fields (`scopeLabel`, `category`,
+ * `fieldLabel`, `beforeText`, `afterText`, `description`), and the exact revert metadata
+ * (`sector`, `slot`, `kind`, `index`) consumed by `computeSelectiveRevertSectors`.
+ */
+export function computeDetailedChanges(baselineDoc, currentDoc, { deviceId = null, positions = null } = {}) {
+  try {
+    const a = parseBackupDocument(baselineDoc);
+    const b = parseBackupDocument(currentDoc);
+    const pos = positions ?? positionsForDevice(deviceId, b.name || a.name);
+    const items = [];
+
+    const userKeys = new Set(
+      [...a.sectors.keys(), ...b.sectors.keys()].filter((s) => s >= 0 && s < 0x0100)
+    );
+    let changedSectorCount = 0;
+    for (const s of userKeys) {
+      const ba = a.sectors.get(s);
+      const bb = b.sectors.get(s);
+      if (!ba || !bb || !bytesEqual(ba, bb)) {
+        changedSectorCount += 1;
+      }
+    }
+
+    // 1. Directory (0x0000)
+    const dirBytesA = a.sectors.get(0x0000);
+    const dirBytesB = b.sectors.get(0x0000);
+    const dirA = dirBytesA && crcOk(dirBytesA) ? Directory.decode(dirBytesA) : null;
+    const dirB = dirBytesB && crcOk(dirBytesB) ? Directory.decode(dirBytesB) : null;
+
+    if (dirBytesA && dirBytesB && !bytesEqual(dirBytesA, dirBytesB)) {
+      if (!dirA && dirB) {
+        items.push({
+          id: "dir:init",
+          sector: 0x0000,
+          slot: null,
+          scopeLabel: "Profile Cycle",
+          category: "Cycle",
+          fieldLabel: "User Flash Directory",
+          beforeText: "Factory ROM",
+          afterText: "User Flash Initialized",
+          description: "User flash initialized from factory ROM",
+          kind: "dir_init",
+          index: null,
+        });
+      } else if (dirA && !dirB) {
+        items.push({
+          id: "dir:blank",
+          sector: 0x0000,
+          slot: null,
+          scopeLabel: "Profile Cycle",
+          category: "Cycle",
+          fieldLabel: "User Flash Directory",
+          beforeText: "User Flash Active",
+          afterText: "Factory ROM (Blank)",
+          description: "Directory reverted to blank (factory ROM mode)",
+          kind: "dir_blank",
+          index: null,
+        });
+      } else if (dirA && dirB) {
+        const maxEntries = Math.max(dirA.entries.length, dirB.entries.length);
+        for (let i = 0; i < maxEntries; i++) {
+          const ea = dirA.entries[i];
+          const eb = dirB.entries[i];
+          if (!ea && eb) {
+            items.push({
+              id: `dir:slot:${i}:added`,
+              sector: 0x0000,
+              slot: i + 1,
+              scopeLabel: "Profile Cycle",
+              category: "Cycle",
+              fieldLabel: `Slot ${i + 1}`,
+              beforeText: "Not in cycle",
+              afterText: eb.enabled ? "Added (Enabled)" : "Added (Disabled)",
+              description: `Slot ${i + 1} added to profile cycle`,
+              kind: "dir_slot_added",
+              index: i,
+            });
+          } else if (ea && !eb) {
+            items.push({
+              id: `dir:slot:${i}:removed`,
+              sector: 0x0000,
+              slot: i + 1,
+              scopeLabel: "Profile Cycle",
+              category: "Cycle",
+              fieldLabel: `Slot ${i + 1}`,
+              beforeText: ea.enabled ? "Enabled" : "Disabled",
+              afterText: "Removed",
+              description: `Slot ${i + 1} removed from profile cycle`,
+              kind: "dir_slot_removed",
+              index: i,
+            });
+          } else if (ea && eb && ea.enabled !== eb.enabled) {
+            items.push({
+              id: `dir:slot:${i}:enabled`,
+              sector: 0x0000,
+              slot: i + 1,
+              scopeLabel: "Profile Cycle",
+              category: "Cycle",
+              fieldLabel: `Slot ${i + 1} Enabled`,
+              beforeText: ea.enabled ? "Enabled" : "Disabled",
+              afterText: eb.enabled ? "Enabled" : "Disabled",
+              description: `Slot ${i + 1} ${eb.enabled ? "enabled" : "disabled"} in profile cycle`,
+              kind: "dir_slot_enabled",
+              index: i,
+            });
+          }
+        }
+        // Detect any extra/sector-pointer/terminator bytes in directory beyond enabled/count changes
+        const projectedEntries = dirB.entries.map((eb, i) => {
+          const ea = dirA.entries[i];
+          return new DirEntry(ea ? ea.sector : eb.sector, eb.enabled, ea ? ea.flag : eb.flag);
+        });
+        const projectedDir = new Directory(projectedEntries, dirA.terminator, dirA.raw);
+        if (!bytesEqual(projectedDir.encode(b.sectorSize), dirBytesB)) {
+          items.push({
+            id: "dir:raw",
+            sector: 0x0000,
+            slot: null,
+            scopeLabel: "Profile Cycle",
+            category: "Flash",
+            fieldLabel: "Directory Metadata",
+            beforeText: "Backup directory bytes",
+            afterText: "Modified",
+            description: "Profile directory metadata updated",
+            kind: "dir_raw_other",
+            index: null,
+          });
+        }
+      }
+    }
+
+    // 2. User Profile Sectors (1..N)
+    const dirForSlots = dirB ?? dirA;
+    const seenSectors = new Set([0x0000]);
+    const slotList = [];
+    if (dirForSlots) {
+      dirForSlots.entries.forEach((e, i) => {
+        if (e.sector > 0 && e.sector < 0x0100 && !seenSectors.has(e.sector)) {
+          seenSectors.add(e.sector);
+          slotList.push({ slot: i + 1, sector: e.sector });
+        }
+      });
+    }
+    for (const sec of [...userKeys].sort((x, y) => x - y)) {
+      if (!seenSectors.has(sec)) {
+        seenSectors.add(sec);
+        slotList.push({ slot: sec, sector: sec });
+      }
+    }
+
+    for (const { slot, sector } of slotList) {
+      const rawA = a.sectors.get(sector);
+      const rawB = b.sectors.get(sector);
+      if (!rawA || !rawB || bytesEqual(rawA, rawB)) continue;
+
+      const validA = crcOk(rawA);
+      const validB = crcOk(rawB);
+      const slotTag = `Slot ${slot}`;
+
+      if (!validA && validB) {
+        items.push({
+          id: `sec:${sector}:init`,
+          sector,
+          slot,
+          scopeLabel: slotTag,
+          category: "Profile",
+          fieldLabel: "Profile Sector",
+          beforeText: "Empty / Erased",
+          afterText: "Initialized",
+          description: `${slotTag} initialized`,
+          kind: "profile_init",
+          index: null,
+        });
+        continue;
+      }
+      if (validA && !validB) {
+        items.push({
+          id: `sec:${sector}:cleared`,
+          sector,
+          slot,
+          scopeLabel: slotTag,
+          category: "Profile",
+          fieldLabel: "Profile Sector",
+          beforeText: "Active Profile",
+          afterText: "Cleared",
+          description: `${slotTag} cleared`,
+          kind: "profile_cleared",
+          index: null,
+        });
+        continue;
+      }
+
+      const pa = Profile.decode(rawA);
+      const pb = Profile.decode(rawB);
+      const scopeLabel = pb.label ? `${slotTag} · ${pb.label}` : pa.label ? `${slotTag} · ${pa.label}` : slotTag;
+
+      if ((pa.name ?? null) !== (pb.name ?? null)) {
+        const beforeName = pa.label || `Profile ${slot}`;
+        const afterName = pb.label || `Profile ${slot}`;
+        items.push({
+          id: `sec:${sector}:name`,
+          sector,
+          slot,
+          scopeLabel,
+          category: "Profile",
+          fieldLabel: "Profile Name",
+          beforeText: `"${beforeName}"`,
+          afterText: `"${afterName}"`,
+          description: `${slotTag} · Name: "${beforeName}" → "${afterName}"`,
+          kind: "name",
+          index: null,
+        });
+      }
+
+      if (pa.reportIntervalMs !== pb.reportIntervalMs) {
+        items.push({
+          id: `sec:${sector}:rate`,
+          sector,
+          slot,
+          scopeLabel,
+          category: "Polling",
+          fieldLabel: "Polling Rate",
+          beforeText: `${pa.reportRateHz} Hz`,
+          afterText: `${pb.reportRateHz} Hz`,
+          description: `${slotTag} · Polling: ${pa.reportRateHz} Hz → ${pb.reportRateHz} Hz`,
+          kind: "report_rate",
+          index: null,
+        });
+      }
+
+      if (pa.angleSnapping !== pb.angleSnapping) {
+        const beforeSnap = pa.angleSnapping === 1 ? "On" : "Off";
+        const afterSnap = pb.angleSnapping === 1 ? "On" : "Off";
+        items.push({
+          id: `sec:${sector}:snap`,
+          sector,
+          slot,
+          scopeLabel,
+          category: "Sensor",
+          fieldLabel: "Angle Snapping",
+          beforeText: beforeSnap,
+          afterText: afterSnap,
+          description: `${slotTag} · Angle snapping: ${beforeSnap} → ${afterSnap}`,
+          kind: "angle_snapping",
+          index: null,
+        });
+      }
+
+      if (pa.defaultDpiIndex !== pb.defaultDpiIndex) {
+        items.push({
+          id: `sec:${sector}:defdpi`,
+          sector,
+          slot,
+          scopeLabel,
+          category: "DPI",
+          fieldLabel: "Default DPI Stage",
+          beforeText: `Stage ${pa.defaultDpiIndex + 1}`,
+          afterText: `Stage ${pb.defaultDpiIndex + 1}`,
+          description: `${slotTag} · Default DPI: S${pa.defaultDpiIndex + 1} → S${pb.defaultDpiIndex + 1}`,
+          kind: "default_dpi",
+          index: null,
+        });
+      }
+
+      if (pa.shiftDpiIndex !== pb.shiftDpiIndex) {
+        items.push({
+          id: `sec:${sector}:shiftdpi`,
+          sector,
+          slot,
+          scopeLabel,
+          category: "DPI",
+          fieldLabel: "Sniper Shift Stage",
+          beforeText: `Stage ${pa.shiftDpiIndex + 1}`,
+          afterText: `Stage ${pb.shiftDpiIndex + 1}`,
+          description: `${slotTag} · Sniper Shift: S${pa.shiftDpiIndex + 1} → S${pb.shiftDpiIndex + 1}`,
+          kind: "shift_dpi",
+          index: null,
+        });
+      }
+
+      for (let i = 0; i < 5; i++) {
+        const da = pa.dpi[i] && pa.dpi[i] !== 0xffff ? pa.dpi[i] : 0;
+        const db = pb.dpi[i] && pb.dpi[i] !== 0xffff ? pb.dpi[i] : 0;
+        if (da !== db) {
+          items.push({
+            id: `sec:${sector}:dpi:${i}`,
+            sector,
+            slot,
+            scopeLabel,
+            category: "DPI",
+            fieldLabel: `DPI Stage ${i + 1}`,
+            beforeText: formatDpiVal(pa.dpi[i]),
+            afterText: formatDpiVal(pb.dpi[i]),
+            description: `${slotTag} · DPI S${i + 1}: ${da || "Off"} → ${db || "Off"}`,
+            kind: "dpi_stage",
+            index: i,
+          });
+        }
+      }
+
+      for (let i = 0; i < 11; i++) {
+        const ba = pa.buttons[i];
+        const bb = pb.buttons[i];
+        if (!bytesEqual(ba.encode(), bb.encode())) {
+          const meta = buttonMetaForSlot(i, pos);
+          items.push({
+            id: `sec:${sector}:btn:${i}`,
+            sector,
+            slot,
+            scopeLabel,
+            category: "Button",
+            fieldLabel: `${meta.short} (${meta.name})`,
+            beforeText: ba.describe(),
+            afterText: bb.describe(),
+            description: `${slotTag} · ${meta.short}: ${ba.describe()} → ${bb.describe()}`,
+            kind: "button",
+            index: i,
+          });
+        }
+      }
+
+      for (let i = 0; i < 11; i++) {
+        const ba = pa.gshift[i];
+        const bb = pb.gshift[i];
+        if (!bytesEqual(ba.encode(), bb.encode())) {
+          const meta = buttonMetaForSlot(i, pos);
+          items.push({
+            id: `sec:${sector}:gshift:${i}`,
+            sector,
+            slot,
+            scopeLabel,
+            category: "G-Shift",
+            fieldLabel: `${meta.short} · G-Shift (${meta.name})`,
+            beforeText: ba.describe(),
+            afterText: bb.describe(),
+            description: `${slotTag} · ${meta.short} (G-Shift): ${ba.describe()} → ${bb.describe()}`,
+            kind: "gshift",
+            index: i,
+          });
+        }
+      }
+
+      for (let z = 0; z < 2; z++) {
+        const la = pa.leds[z];
+        const lb = pb.leds[z];
+        if (la && lb && !bytesEqual(la.encode(), lb.encode())) {
+          const zoneLabel = z === 0 ? "Primary LED" : "Logo LED";
+          items.push({
+            id: `sec:${sector}:led:${z}`,
+            sector,
+            slot,
+            scopeLabel,
+            category: "Lighting",
+            fieldLabel: zoneLabel,
+            beforeText: la.describe(),
+            afterText: lb.describe(),
+            description: `${slotTag} · LED ${z === 0 ? "Primary" : "Logo"}: ${la.describe()} → ${lb.describe()}`,
+            kind: "led",
+            index: z,
+          });
+        }
+      }
+
+      for (let z = 0; z < 2; z++) {
+        const la = pa.altLeds[z];
+        const lb = pb.altLeds[z];
+        if (la && lb && !bytesEqual(la.encode(), lb.encode())) {
+          const zoneLabel = z === 0 ? "Primary Alt LED" : "Logo Alt LED";
+          items.push({
+            id: `sec:${sector}:altled:${z}`,
+            sector,
+            slot,
+            scopeLabel,
+            category: "Lighting",
+            fieldLabel: zoneLabel,
+            beforeText: la.describe(),
+            afterText: lb.describe(),
+            description: `${slotTag} · ${zoneLabel}: ${la.describe()} → ${lb.describe()}`,
+            kind: "alt_led",
+            index: z,
+          });
+        }
+      }
+
+      if (pa.color[0] !== pb.color[0] || pa.color[1] !== pb.color[1] || pa.color[2] !== pb.color[2]) {
+        const beforeHex = rgbToHex(pa.color);
+        const afterHex = rgbToHex(pb.color);
+        items.push({
+          id: `sec:${sector}:color`,
+          sector,
+          slot,
+          scopeLabel,
+          category: "Lighting",
+          fieldLabel: "Profile Color",
+          beforeText: beforeHex,
+          afterText: afterHex,
+          description: `${slotTag} · Color: ${beforeHex} → ${afterHex}`,
+          kind: "color",
+          index: null,
+        });
+      }
+
+      // Check whether any remaining unparsed/unknown bytes differ in this sector
+      const projected = cloneProfile(pa);
+      applyKnownProfileFields(projected, pb);
+      if (!bytesEqual(projected.encode(), rawB)) {
+        items.push({
+          id: `sec:${sector}:raw`,
+          sector,
+          slot,
+          scopeLabel,
+          category: "Flash",
+          fieldLabel: "Other Onboard Bytes",
+          beforeText: "Backup bytes",
+          afterText: "Modified",
+          description: `${slotTag} · Other onboard bytes updated`,
+          kind: "raw_sector_other",
+          index: null,
+        });
+      }
+    }
+
+    return {
+      items,
+      changedSectorCount,
+      isIdentical: changedSectorCount === 0,
+    };
+  } catch {
+    return { items: [], changedSectorCount: 0, isIdentical: false };
+  }
+}
+
+/**
+ * Produce concise semantic diff lines between two full `g502-hub` backup documents.
+ */
+export function diffBackupDocuments(beforeDoc, afterDoc, opts = {}) {
+  const detailed = computeDetailedChanges(beforeDoc, afterDoc, opts);
+  return {
+    changes: detailed.items.map((item) => item.description),
+    items: detailed.items,
+    changedSectorCount: detailed.changedSectorCount,
+    isIdentical: detailed.isIdentical,
+  };
+}
+
+/**
+ * Given a baseline backup, the current live backup, and a list of selected change items
+ * (from `computeDetailedChanges`), compute the exact minimal set of sectors to write back
+ * so ONLY the selected changes revert to baseline while all unselected edits remain intact.
+ *
+ * Returns `{ sectorsToWrite: Array<{ sector, data, allowBadCrc }>, revertedCount }`
+ * ordered with profile sectors FIRST and directory `0x0000` LAST.
+ */
+export function computeSelectiveRevertSectors(baselineDoc, currentDoc, selectedItems) {
+  const list = Array.isArray(selectedItems) ? selectedItems : [];
+  if (list.length === 0) {
+    return { sectorsToWrite: [], revertedCount: 0 };
+  }
+
+  const base = parseBackupDocument(baselineDoc);
+  const cur = parseBackupDocument(currentDoc);
+
+  // Group selected items by sector
+  const bySector = new Map();
+  for (const item of list) {
+    if (!item || typeof item.sector !== "number") continue;
+    if (!bySector.has(item.sector)) bySector.set(item.sector, []);
+    bySector.get(item.sector).push(item);
+  }
+
+  const profileWrites = [];
+  let dirWrite = null;
+
+  for (const [sector, items] of bySector.entries()) {
+    const baseBytes = base.sectors.get(sector);
+    const curBytes = cur.sectors.get(sector);
+    if (!baseBytes || !curBytes) continue;
+
+    if (sector === 0x0000) {
+      const hasWholeDir = items.some(
+        (it) => it.kind === "dir_init" || it.kind === "dir_blank" || it.kind === "dir_raw_other"
+      );
+      if (hasWholeDir && items.some((it) => it.kind === "dir_init" || it.kind === "dir_blank")) {
+        const out = new Uint8Array(baseBytes);
+        if (!bytesEqual(out, curBytes)) {
+          dirWrite = { sector: 0x0000, data: out, allowBadCrc: !crcOk(out) };
+        }
+        continue;
+      }
+
+      const baseDir = crcOk(baseBytes) ? Directory.decode(baseBytes) : null;
+      const curDir = crcOk(curBytes) ? Directory.decode(curBytes) : null;
+      if (!baseDir || !curDir) {
+        const out = new Uint8Array(baseBytes);
+        if (!bytesEqual(out, curBytes)) {
+          dirWrite = { sector: 0x0000, data: out, allowBadCrc: !crcOk(out) };
+        }
+        continue;
+      }
+
+      const nextEntries = hasWholeDir
+        ? baseDir.entries.map((e, i) => {
+            const curE = curDir.entries[i];
+            const revertedThis = items.some((it) => it.kind === "dir_slot_enabled" && it.index === i);
+            return new DirEntry(e.sector, !revertedThis && curE ? curE.enabled : e.enabled, e.flag);
+          })
+        : curDir.entries.map((e) => new DirEntry(e.sector, e.enabled, e.flag));
+
+      if (!hasWholeDir) {
+        // Apply per-slot reverts
+        const removedIndices = [];
+        for (const it of items) {
+          if (it.kind === "dir_slot_enabled" && Number.isInteger(it.index)) {
+            if (nextEntries[it.index] && baseDir.entries[it.index]) {
+              nextEntries[it.index].enabled = baseDir.entries[it.index].enabled;
+            }
+          } else if (it.kind === "dir_slot_removed" && Number.isInteger(it.index)) {
+            if (baseDir.entries[it.index]) {
+              nextEntries[it.index] = new DirEntry(
+                baseDir.entries[it.index].sector,
+                baseDir.entries[it.index].enabled,
+                baseDir.entries[it.index].flag
+              );
+            }
+          } else if (it.kind === "dir_slot_added" && Number.isInteger(it.index)) {
+            removedIndices.push(it.index);
+          }
+        }
+        if (removedIndices.length > 0) {
+          const rmSet = new Set(removedIndices);
+          const filtered = nextEntries.filter((e, idx) => e && !rmSet.has(idx));
+          nextEntries.length = 0;
+          nextEntries.push(...filtered);
+        }
+      }
+
+      const compactEntries = nextEntries.filter(Boolean);
+      if (compactEntries.length > 0 && compactEntries.every((e) => !e.enabled)) {
+        throw new Error(
+          "At least one profile slot must stay enabled in the cycle — also select another slot or use Revert All."
+        );
+      }
+
+      const templateDir = hasWholeDir ? baseDir : curDir;
+      const out = new Directory(compactEntries, templateDir.terminator, templateDir.raw).encode(cur.sectorSize);
+      if (!bytesEqual(out, curBytes)) {
+        dirWrite = { sector: 0x0000, data: out, allowBadCrc: false };
+      }
+      continue;
+    }
+
+    // Profile sector (1..N)
+    if (items.some((it) => it.kind === "profile_init" || it.kind === "profile_cleared")) {
+      const out = new Uint8Array(baseBytes);
+      if (!bytesEqual(out, curBytes)) {
+        profileWrites.push({ sector, data: out, allowBadCrc: !crcOk(out) });
+      }
+      continue;
+    }
+
+    const baseProfile = Profile.decode(baseBytes);
+    const curProfile = Profile.decode(curBytes);
+    const revertRawOther = items.some((it) => it.kind === "raw_sector_other");
+
+    // Start from baseline raw bytes if reverting unknown bytes (keeping current known fields),
+    // otherwise start from current raw bytes (preserving current unknown bytes).
+    const target = revertRawOther ? cloneProfile(baseProfile) : cloneProfile(curProfile);
+    if (revertRawOther) {
+      applyKnownProfileFields(target, curProfile);
+    }
+
+    const revertedKinds = new Set(items.map((it) => it.kind));
+
+    for (const it of items) {
+      switch (it.kind) {
+        case "name":
+          target.name = baseProfile.name;
+          break;
+        case "report_rate":
+          target.reportIntervalMs = baseProfile.reportIntervalMs;
+          break;
+        case "angle_snapping":
+          target.angleSnapping = baseProfile.angleSnapping;
+          break;
+        case "default_dpi":
+          target.defaultDpiIndex = baseProfile.defaultDpiIndex;
+          break;
+        case "shift_dpi":
+          target.shiftDpiIndex = baseProfile.shiftDpiIndex;
+          break;
+        case "dpi_stage":
+          if (Number.isInteger(it.index) && it.index >= 0 && it.index < 5) {
+            target.dpi[it.index] = baseProfile.dpi[it.index];
+          }
+          break;
+        case "button":
+          if (Number.isInteger(it.index) && it.index >= 0 && it.index < 11) {
+            target.buttons[it.index] = baseProfile.buttons[it.index];
+          }
+          break;
+        case "gshift":
+          if (Number.isInteger(it.index) && it.index >= 0 && it.index < 11) {
+            target.gshift[it.index] = baseProfile.gshift[it.index];
+          }
+          break;
+        case "led":
+          if (Number.isInteger(it.index) && it.index >= 0 && it.index < 2) {
+            target.leds[it.index] = baseProfile.leds[it.index];
+          }
+          break;
+        case "alt_led":
+          if (Number.isInteger(it.index) && it.index >= 0 && it.index < 2) {
+            target.altLeds[it.index] = baseProfile.altLeds[it.index];
+          }
+          break;
+        case "color":
+          target.color = [...baseProfile.color];
+          break;
+        case "raw_sector_other":
+          // already handled by seeding target from baseProfile
+          break;
+      }
+    }
+
+    // Safety invariant: keep defaultDpiIndex and shiftDpiIndex pointing to an enabled DPI stage
+    const enabledLevels = target.dpiLevels();
+    if (enabledLevels.length === 0) {
+      throw new Error(
+        `Slot ${items[0]?.slot ?? sector} would have zero enabled DPI stages — also select another DPI stage or use Revert All.`
+      );
+    }
+    const enabledIndices = new Set(enabledLevels.map((l) => l.slot));
+    if (!enabledIndices.has(target.defaultDpiIndex) && !revertedKinds.has("default_dpi")) {
+      target.defaultDpiIndex = enabledIndices.has(baseProfile.defaultDpiIndex)
+        ? baseProfile.defaultDpiIndex
+        : enabledLevels[0].slot;
+    }
+    if (!enabledIndices.has(target.shiftDpiIndex) && !revertedKinds.has("shift_dpi")) {
+      target.shiftDpiIndex = enabledIndices.has(baseProfile.shiftDpiIndex)
+        ? baseProfile.shiftDpiIndex
+        : enabledLevels[0].slot;
+    }
+
+    const out = target.encode();
+    if (!bytesEqual(out, curBytes)) {
+      profileWrites.push({ sector, data: out, allowBadCrc: false });
+    }
+  }
+
+  profileWrites.sort((a, b) => a.sector - b.sector);
+  const sectorsToWrite = dirWrite ? [...profileWrites, dirWrite] : profileWrites;
+
+  return {
+    sectorsToWrite,
+    revertedCount: list.length,
+  };
+}
+
 // ---------------------------------------------------------------- Legacy v1 -> v2 Migration
 
 function migrateV1IfNeeded(storage) {
@@ -508,49 +950,34 @@ function migrateV1IfNeeded(storage) {
       return;
     }
     const existingSaved = readSavedBackupsRaw(storage);
-    const existingLog = readChangeLogRaw(storage);
+    const existingIds = new Set(existingSaved.map((e) => e.id));
 
-    // Process oldest -> newest so diffs & anchors build cleanly
     const chronological = [...v1List]
       .filter((x) => x && x.backup && x.backup.sectors)
       .sort((a, b) => (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0));
 
-    const prevDocByDevice = new Map();
     for (const item of chronological) {
-      const devKey = `${item.deviceId || "unknown"}:${item.sectorSize || item.backup.sector_size || 255}`;
       const isPermanent = Boolean(item.pinned) || item.kind === "initial" || item.kind === "manual" || item.kind === "imported";
-      if (isPermanent) {
-        const parsed = parseBackupDocument(item.backup);
-        const summary = summarizeBackupDocument(item.backup);
-        existingSaved.unshift({
-          id: item.id || makeId("bk", item.createdAt),
-          createdAt: item.createdAt || item.backup.created || item.backup.created_at || new Date().toISOString(),
-          deviceId: item.deviceId || null,
-          deviceName: item.deviceName || parsed.name || "Logitech G502",
-          source: item.kind === "auto" ? "promoted" : item.kind || "manual",
-          name: item.label || "Saved Backup",
-          sectorSize: parsed.sectorSize,
-          sectorCount: parsed.sectors.size,
-          summary: summary.text,
-          backup: item.backup,
-        });
-      } else {
-        const prevDoc = prevDocByDevice.get(devKey) ?? item.backup;
-        appendLogEntryToStore(existingLog, {
-          beforeDoc: prevDoc,
-          afterDoc: item.backup,
-          deviceId: item.deviceId || null,
-          deviceName: item.deviceName || item.backup.name || "Logitech G502",
-          label: item.label || "Auto update",
-          createdAt: item.createdAt || item.backup.created || item.backup.created_at,
-          dedupeWithLatest: false,
-        });
-      }
-      prevDocByDevice.set(devKey, item.backup);
+      if (!isPermanent) continue;
+      const id = item.id || makeId("bk", item.createdAt);
+      if (existingIds.has(id)) continue;
+      const parsed = parseBackupDocument(item.backup);
+      const summary = summarizeBackupDocument(item.backup);
+      existingSaved.unshift({
+        id,
+        createdAt: item.createdAt || item.backup.created || item.backup.created_at || new Date().toISOString(),
+        deviceId: item.deviceId || null,
+        deviceName: item.deviceName || parsed.name || "Logitech G502",
+        source: item.kind === "auto" ? "promoted" : item.kind || "manual",
+        name: item.label || "Saved Backup",
+        sectorSize: parsed.sectorSize,
+        sectorCount: parsed.sectors.size,
+        summary: summary.text,
+        backup: item.backup,
+      });
     }
 
     writeSavedBackupsRaw(existingSaved, storage);
-    writeChangeLogRaw(existingLog, storage);
     storage.removeItem(LEGACY_V1_STORAGE_KEY);
   } catch {
     // leave legacy key intact if malformed
@@ -586,6 +1013,25 @@ export function loadSavedBackups(storage = defaultStorage()) {
 }
 
 /**
+ * Find the newest saved backup that applies to the connected mouse (used as the
+ * baseline for the Changes tab).
+ */
+export function getLatestBackupForDevice(backups, { deviceId = null, sectorSize = null } = {}) {
+  const list = backups ?? [];
+  if (list.length === 0) return null;
+  if (deviceId) {
+    const exact = list.find((e) => e.deviceId === deviceId && (!sectorSize || e.sectorSize === sectorSize));
+    if (exact) return exact;
+    const unpinnedImport = list.find((e) => !e.deviceId && (!sectorSize || e.sectorSize === sectorSize));
+    return unpinnedImport ?? null;
+  }
+  if (sectorSize) {
+    return list.find((e) => e.sectorSize === sectorSize) ?? null;
+  }
+  return list[0];
+}
+
+/**
  * Save a full, self-contained `g502-hub` JSON backup into permanent Saved Backups.
  */
 export function saveBackupEntry(
@@ -599,8 +1045,8 @@ export function saveBackupEntry(
   const existing = readSavedBackupsRaw(storage);
 
   if (dedupeWithLatest) {
-    const latest = existing.find((e) => !deviceId || !e.deviceId || e.deviceId === deviceId);
-    if (latest && backupSectorsEqual(latest.backup, normalizedBackup)) {
+    const latest = getLatestBackupForDevice(existing, { deviceId, sectorSize: parsed.sectorSize });
+    if (latest && backupSectorsEqual(latest.backup, normalizedBackup, { includeCurrentProfile: false })) {
       return { entry: latest, entries: existing, deduplicated: true };
     }
   }
@@ -608,11 +1054,13 @@ export function saveBackupEntry(
   const summary = summarizeBackupDocument(normalizedBackup);
   const defaultName =
     source === "initial"
-      ? "Original (Pre-Edit)"
-      : source === "promoted"
-      ? "Saved from Change Log"
+      ? "Original (Initial)"
+      : source === "load"
+      ? "Session Load"
       : source === "imported"
       ? "Imported Backup"
+      : source === "promoted"
+      ? "Saved Backup"
       : "Manual Snapshot";
 
   const entry = {
@@ -629,27 +1077,7 @@ export function saveBackupEntry(
   };
 
   const next = [entry, ...existing];
-  // If localStorage is full, prune Change Log entries first to make room for permanent backups
-  try {
-    writeSavedBackupsRaw(next, storage);
-  } catch (err) {
-    const logStore = readChangeLogRaw(storage);
-    let freed = false;
-    while (logStore.entries.length > 0) {
-      logStore.entries.pop();
-      gcUnusedAnchors(logStore);
-      writeChangeLogRaw(logStore, storage);
-      try {
-        writeSavedBackupsRaw(next, storage);
-        freed = true;
-        break;
-      } catch {
-        // continue freeing log entries
-      }
-    }
-    if (!freed) throw err;
-  }
-
+  writeSavedBackupsRaw(next, storage);
   return { entry, entries: next, deduplicated: false };
 }
 
@@ -685,227 +1113,6 @@ export function deleteSavedBackups(ids, storage = defaultStorage()) {
   return { entries: next, removedCount: existing.length - next.length };
 }
 
-// ---------------------------------------------------------------- Patch-Based Change Log Store
-
-function emptyChangeLogStore() {
-  return { version: 2, anchors: {}, entries: [] };
-}
-
-function readChangeLogRaw(storage) {
-  if (!storage) return emptyChangeLogStore();
-  try {
-    const raw = storage.getItem(CHANGELOG_STORAGE_KEY);
-    if (!raw) return emptyChangeLogStore();
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return emptyChangeLogStore();
-    const anchors = parsed.anchors && typeof parsed.anchors === "object" ? parsed.anchors : {};
-    const entries = Array.isArray(parsed.entries)
-      ? parsed.entries
-          .filter((e) => e && typeof e === "object" && e.id && e.anchorId && anchors[e.anchorId])
-          .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0))
-      : [];
-    return { version: 2, anchors, entries };
-  } catch {
-    return emptyChangeLogStore();
-  }
-}
-
-function gcUnusedAnchors(store) {
-  const used = new Set(store.entries.map((e) => e.anchorId));
-  for (const anchorId of Object.keys(store.anchors)) {
-    if (!used.has(anchorId)) {
-      delete store.anchors[anchorId];
-    }
-  }
-}
-
-function writeChangeLogRaw(store, storage) {
-  if (!storage) return { store, evictedCount: 0 };
-  let evictedCount = 0;
-
-  while (store.entries.length > MAX_CHANGELOG_ENTRIES) {
-    store.entries.pop();
-    evictedCount += 1;
-  }
-  gcUnusedAnchors(store);
-
-  while (true) {
-    try {
-      storage.setItem(CHANGELOG_STORAGE_KEY, JSON.stringify(store));
-      return { store, evictedCount };
-    } catch (err) {
-      if (store.entries.length <= 1) {
-        throw err;
-      }
-      store.entries.pop();
-      evictedCount += 1;
-      gcUnusedAnchors(store);
-    }
-  }
-}
-
-function findOrCreateAnchor(store, baseDoc, { deviceId, deviceName, sectorSize }) {
-  for (const anchor of Object.values(store.anchors)) {
-    const sameDev = (anchor.deviceId || null) === (deviceId || null);
-    const sameSize = anchor.sectorSize === sectorSize;
-    const sameName = anchor.deviceName === (deviceName || baseDoc.name);
-    if ((deviceId ? sameDev : sameName) && sameSize) {
-      return anchor;
-    }
-  }
-  const createdAt = baseDoc.created || baseDoc.created_at || new Date().toISOString();
-  const anchor = {
-    id: makeId("anc", createdAt),
-    createdAt,
-    deviceId: deviceId || null,
-    deviceName: deviceName || baseDoc.name || "Logitech G502",
-    sectorSize,
-    backup: baseDoc,
-  };
-  store.anchors[anchor.id] = anchor;
-  return anchor;
-}
-
-function appendLogEntryToStore(
-  store,
-  { beforeDoc, afterDoc, deviceId = null, deviceName = null, label = "", createdAt = null, dedupeWithLatest = true }
-) {
-  const parsedAfter = parseBackupDocument(afterDoc);
-  const normAfter = typeof afterDoc === "string" ? JSON.parse(afterDoc) : afterDoc;
-  const normBefore = beforeDoc ? (typeof beforeDoc === "string" ? JSON.parse(beforeDoc) : beforeDoc) : normAfter;
-
-  if (dedupeWithLatest && store.entries.length > 0) {
-    const latest = store.entries.find((e) => !deviceId || !e.deviceId || e.deviceId === deviceId);
-    if (latest) {
-      const latestAnchor = store.anchors[latest.anchorId];
-      if (latestAnchor) {
-        const latestFull = reconstructBackupFromAnchor(latestAnchor.backup, latest);
-        if (backupSectorsEqual(latestFull, normAfter)) {
-          return { entry: latest, deduplicated: true };
-        }
-      }
-    }
-  }
-
-  const anchor = findOrCreateAnchor(store, normBefore, {
-    deviceId,
-    deviceName: deviceName || parsedAfter.name,
-    sectorSize: parsedAfter.sectorSize,
-  });
-
-  const { delta, changedBytes, changedSectors } = computeBackupDelta(anchor.backup, normAfter);
-  const diff = diffBackupDocuments(normBefore, normAfter, { deviceId });
-  const summary = summarizeBackupDocument(normAfter);
-  const ts = createdAt || normAfter.created || normAfter.created_at || new Date().toISOString();
-
-  const entry = {
-    id: makeId("tx", ts),
-    createdAt: ts,
-    anchorId: anchor.id,
-    deviceId: deviceId || null,
-    deviceName: deviceName || parsedAfter.name || "Logitech G502",
-    label: String(label || "").trim() || diff.changes[0] || "Onboard profile update",
-    changes: diff.changes,
-    summary: summary.text,
-    currentProfile: parsedAfter.currentProfile ?? 1,
-    mode: parsedAfter.mode ?? 1,
-    firmware: Array.isArray(normAfter.firmware) ? normAfter.firmware : [],
-    sectorSize: parsedAfter.sectorSize,
-    sectorCount: parsedAfter.sectors.size,
-    changedBytes,
-    changedSectors,
-    delta,
-  };
-
-  store.entries.unshift(entry);
-  return { entry, deduplicated: false };
-}
-
-export function loadChangeLog(storage = defaultStorage()) {
-  migrateV1IfNeeded(storage);
-  return readChangeLogRaw(storage);
-}
-
-export function appendChangeLogEntry(options, storage = defaultStorage()) {
-  migrateV1IfNeeded(storage);
-  const store = readChangeLogRaw(storage);
-  const { entry, deduplicated } = appendLogEntryToStore(store, options);
-  if (deduplicated) {
-    return { entry, entries: store.entries, anchors: store.anchors, deduplicated: true, evictedCount: 0 };
-  }
-  const { store: persisted, evictedCount } = writeChangeLogRaw(store, storage);
-  return {
-    entry,
-    entries: persisted.entries,
-    anchors: persisted.anchors,
-    deduplicated: false,
-    evictedCount,
-  };
-}
-
-export function reconstructChangeLogBackup(entryId, storage = defaultStorage()) {
-  migrateV1IfNeeded(storage);
-  const store = readChangeLogRaw(storage);
-  const entry = store.entries.find((e) => e.id === entryId);
-  if (!entry) return null;
-  const anchor = store.anchors[entry.anchorId];
-  if (!anchor) return null;
-  return {
-    entry,
-    backup: reconstructBackupFromAnchor(anchor.backup, entry),
-  };
-}
-
-/**
- * Promote a Change Log patch entry into a permanent, full `g502-hub` Saved Backup.
- */
-export function promoteChangeLogToBackup(entryId, { name = "" } = {}, storage = defaultStorage()) {
-  const reconstructed = reconstructChangeLogBackup(entryId, storage);
-  if (!reconstructed) {
-    throw new Error("Change log entry not found");
-  }
-  const { entry, backup } = reconstructed;
-  return saveBackupEntry(
-    {
-      backup,
-      deviceId: entry.deviceId,
-      deviceName: entry.deviceName,
-      source: "promoted",
-      name: String(name || "").trim() || entry.label,
-      dedupeWithLatest: false,
-    },
-    storage
-  );
-}
-
-export function deleteChangeLogEntry(id, storage = defaultStorage()) {
-  migrateV1IfNeeded(storage);
-  const store = readChangeLogRaw(storage);
-  store.entries = store.entries.filter((e) => e.id !== id);
-  const { store: persisted } = writeChangeLogRaw(store, storage);
-  return persisted.entries;
-}
-
-export function deleteChangeLogEntries(ids, storage = defaultStorage()) {
-  migrateV1IfNeeded(storage);
-  const idSet = ids instanceof Set ? ids : new Set(ids ?? []);
-  const store = readChangeLogRaw(storage);
-  if (idSet.size === 0) return { entries: store.entries, removedCount: 0 };
-  const before = store.entries.length;
-  store.entries = store.entries.filter((e) => !idSet.has(e.id));
-  const { store: persisted } = writeChangeLogRaw(store, storage);
-  return { entries: persisted.entries, removedCount: before - persisted.entries.length };
-}
-
-export function clearChangeLog(storage = defaultStorage()) {
-  migrateV1IfNeeded(storage);
-  const store = readChangeLogRaw(storage);
-  const removedCount = store.entries.length;
-  const cleared = emptyChangeLogStore();
-  writeChangeLogRaw(cleared, storage);
-  return { entries: [], removedCount };
-}
-
 // ---------------------------------------------------------------- Filtering, Pagination & URL Params
 
 export function filterRecords(entries, { query = "", source = "all", deviceId = null, deviceOnly = false } = {}) {
@@ -920,13 +1127,22 @@ export function filterRecords(entries, { query = "", source = "all", deviceId = 
       return false;
     }
     if (source && source !== "all") {
-      if ((entry.source || "") !== source) return false;
+      if (source === "load") {
+        if (entry.source !== "load" && entry.source !== "initial") return false;
+      } else if ((entry.source || "") !== source) {
+        return false;
+      }
     }
     if (terms.length > 0) {
       const haystack = [
         entry.name,
         entry.label,
-        ...(Array.isArray(entry.changes) ? entry.changes : []),
+        entry.scopeLabel,
+        entry.category,
+        entry.fieldLabel,
+        entry.beforeText,
+        entry.afterText,
+        entry.description,
         entry.summary,
         entry.deviceName,
         entry.deviceId,
@@ -968,8 +1184,6 @@ export function parseUrlViewParams(search = "") {
   const params = new URLSearchParams(search);
   const rawTab = params.get("tab") || "sensitivity";
   const tab = VALID_TABS.includes(rawTab) ? rawTab : "sensitivity";
-  const rawView = params.get("view") || "saved";
-  const view = VALID_BACKUP_VIEWS.includes(rawView) ? rawView : "saved";
   const query = params.get("q") || "";
   const rawSource = params.get("source") || "all";
   const source = VALID_SAVED_SOURCES.includes(rawSource) ? rawSource : "all";
@@ -978,12 +1192,11 @@ export function parseUrlViewParams(search = "") {
   const rawPer = Number.parseInt(params.get("per") || String(DEFAULT_BACKUP_PAGE_SIZE), 10);
   const pageSize = BACKUP_PAGE_SIZES.includes(rawPer) ? rawPer : DEFAULT_BACKUP_PAGE_SIZE;
   const deviceOnly = params.get("device") === "1";
-  return { tab, view, query, source, page, pageSize, deviceOnly };
+  return { tab, query, source, page, pageSize, deviceOnly };
 }
 
 export function buildUrlViewParams({
   tab = "sensitivity",
-  view = "saved",
   query = "",
   source = "all",
   page = 1,
@@ -994,35 +1207,29 @@ export function buildUrlViewParams({
   if (tab && tab !== "sensitivity" && VALID_TABS.includes(tab)) {
     params.set("tab", tab);
   }
-  if (tab === "backups") {
-    if (view && view !== "saved" && VALID_BACKUP_VIEWS.includes(view)) {
-      params.set("view", view);
-    }
+  if (tab === "backups" || tab === "changes") {
     const cleanQ = String(query ?? "").trim();
     if (cleanQ) params.set("q", cleanQ);
-    if (view === "saved" && source && source !== "all" && VALID_SAVED_SOURCES.includes(source)) {
+    if (tab === "backups" && source && source !== "all" && VALID_SAVED_SOURCES.includes(source)) {
       params.set("source", source);
     }
     if (Number.isInteger(page) && page > 1) params.set("page", String(page));
     if (BACKUP_PAGE_SIZES.includes(pageSize) && pageSize !== DEFAULT_BACKUP_PAGE_SIZE) {
       params.set("per", String(pageSize));
     }
-    if (deviceOnly) params.set("device", "1");
+    if (tab === "backups" && deviceOnly) params.set("device", "1");
   }
   const qs = params.toString();
   return qs ? `?${qs}` : "";
 }
 
-export function estimateStorageBreakdown(storage = defaultStorage()) {
-  if (!storage) return { savedBytes: 0, logBytes: 0, totalBytes: 0 };
+export function estimateBackupStorageBytes(storage = defaultStorage()) {
+  if (!storage) return 0;
   try {
-    const savedRaw = storage.getItem(SAVED_BACKUPS_KEY);
-    const logRaw = storage.getItem(CHANGELOG_STORAGE_KEY);
-    const savedBytes = savedRaw ? savedRaw.length * 2 : 0;
-    const logBytes = logRaw ? logRaw.length * 2 : 0;
-    return { savedBytes, logBytes, totalBytes: savedBytes + logBytes };
+    const raw = storage.getItem(SAVED_BACKUPS_KEY);
+    return raw ? raw.length * 2 : 0;
   } catch {
-    return { savedBytes: 0, logBytes: 0, totalBytes: 0 };
+    return 0;
   }
 }
 

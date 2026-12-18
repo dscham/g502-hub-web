@@ -35,6 +35,10 @@
       </div>
 
       <div class="topbar-right">
+        <button id="btn-undo" class="btn btn-ghost btn-sm" type="button" hidden title="Undo last edit (Ctrl+Z)">
+          ↶ Undo
+        </button>
+
         <div id="autosave-controls" class="autosave-controls" hidden>
           <span id="save-status-pill" class="save-status-pill" hidden></span>
           <div class="control-with-tip">
@@ -46,7 +50,7 @@
               type="button"
               class="info-tip"
               aria-label="About Auto-Save"
-              data-tip="Automatically writes your edits to onboard flash after a short pause (700 ms) and saves a full backup snapshot to browser storage after every change. Turn off to batch multiple edits and save manually."
+              data-tip="Automatically writes your edits to onboard flash after a short pause (700 ms). Review or selectively revert any edit since the latest backup in the Changes tab, or press Ctrl+Z to undo."
             >?</button>
           </div>
         </div>
@@ -97,6 +101,9 @@
             <div class="welcome-actions">
               <button id="welcome-connect" class="btn btn-primary btn-lg" type="button">
                 Connect G502 via WebHID
+              </button>
+              <button id="welcome-offline-backups" class="btn btn-secondary btn-lg" type="button">
+                Saved Backups
               </button>
             </div>
 
@@ -154,6 +161,18 @@
         </div>
       </section>
 
+      <!-- Offline Backups View (when disconnected) -->
+      <section id="offline-backups-view" class="workspace-view" hidden>
+        <div class="offline-bar">
+          <div class="btn-row">
+            <button id="btn-offline-back" class="btn btn-ghost btn-sm" type="button">← Back</button>
+            <span class="offline-bar-note">Offline Backups Manager — inspect, rename, import, download, or delete saved backups without connecting a mouse.</span>
+          </div>
+          <button id="btn-offline-connect" class="btn btn-accent btn-sm" type="button">Connect Mouse</button>
+        </div>
+        <div id="offline-backups-panel" class="tab-panel"></div>
+      </section>
+
       <!-- Connected Workspace -->
       <section id="workspace-view" class="workspace-view" hidden>
         <nav class="tab-bar" role="tablist" aria-label="Configuration sections">
@@ -168,6 +187,9 @@
           </button>
           <button type="button" class="tab-btn" role="tab" data-tab="profiles" aria-selected="false">
             <span class="tab-icon">▤</span> Profiles
+          </button>
+          <button type="button" class="tab-btn" role="tab" data-tab="changes" id="tab-btn-changes" aria-selected="false">
+            <span class="tab-icon">±</span> Changes <span class="tab-count is-changes" id="changes-tab-count" hidden>0</span>
           </button>
           <button type="button" class="tab-btn" role="tab" data-tab="backups" id="tab-btn-backups" aria-selected="false">
             <span class="tab-icon">⛁</span> Backups <span class="tab-count" id="backups-tab-count" hidden>0</span>

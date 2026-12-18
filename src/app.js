@@ -49,25 +49,21 @@ import {
 import { renderMouseSvg } from "./svg-mouse.js";
 import {
   BACKUP_PAGE_SIZES,
-  appendChangeLogEntry,
   buildPatchedBackupDocument,
   buildUrlViewParams,
-  clearChangeLog,
-  deleteChangeLogEntries,
-  deleteChangeLogEntry,
+  computeDetailedChanges,
+  computeSelectiveRevertSectors,
   deleteSavedBackup,
   deleteSavedBackups,
   diffBackupDocuments,
-  estimateStorageBreakdown,
+  estimateBackupStorageBytes,
   filterRecords,
   formatByteSize,
-  loadChangeLog,
+  getLatestBackupForDevice,
   loadSavedBackups,
   loadUserSettings,
   paginateBackups,
   parseUrlViewParams,
-  promoteChangeLogToBackup,
-  reconstructChangeLogBackup,
   renameSavedBackup,
   saveBackupEntry,
   saveUserSettings,
@@ -110,19 +106,26 @@ const state = {
   emptySlots: new Set(),         // slots with erased/bad-CRC user flash
   romProfiles: [],               // factory ROM Profile[]
 
-  // Safety session backup (auto-captured before first flash write) & browser backup history
-  sessionBackup: null,
+  // Page-load backup tracking, browser backups, session Undo stack, & Changes view state
+  pageLoadBackedUpDevices: new Set(),
   latestBackupDoc: null,
   savedBackups: loadSavedBackups(),
-  changeLog: loadChangeLog().entries,
-  backupView: initialUrlView.view,       // "saved" | "log"
-  backupQuery: initialUrlView.query,
-  backupSource: initialUrlView.source,   // "all" | "initial" | "manual" | "promoted" | "imported"
-  backupPage: initialUrlView.page,
-  backupPageSize: initialUrlView.pageSize,
-  backupFilterDeviceOnly: initialUrlView.deviceOnly,
+  undoStack: [],
+  offlineBackupsOpen: initialUrlView.tab === "backups",
+
+  backupQuery: initialUrlView.tab === "backups" ? initialUrlView.query : "",
+  backupSource: initialUrlView.tab === "backups" ? initialUrlView.source : "all",
+  backupPage: initialUrlView.tab === "backups" ? initialUrlView.page : 1,
+  backupPageSize: initialUrlView.tab === "backups" ? initialUrlView.pageSize : 10,
+  backupFilterDeviceOnly: initialUrlView.tab === "backups" ? initialUrlView.deviceOnly : false,
   selectedBackupIds: new Set(),
   lastCheckedBackupId: null,
+
+  changesQuery: initialUrlView.tab === "changes" ? initialUrlView.query : "",
+  changesPage: initialUrlView.tab === "changes" ? initialUrlView.page : 1,
+  changesPageSize: initialUrlView.tab === "changes" ? initialUrlView.pageSize : 10,
+  selectedChangeIds: new Set(),
+  lastCheckedChangeId: null,
 
   // Auto-save state (enabled by default, persisted in localStorage)
   autoSave: loadUserSettings().autoSave,
@@ -273,25 +276,77 @@ function clearAutoSaveTimers() {
   }
 }
 
-function updateBackupsTabBadge() {
-  const badge = $("#backups-tab-count");
-  if (!badge) return;
-  const count = state.savedBackups.length + state.changeLog.length;
-  badge.textContent = String(count);
-  badge.hidden = count === 0;
+function getLiveChangesState() {
+  if (!state.connected || !state.info) {
+    return { baselineEntry: null, liveDoc: null, diff: { items: [], changedSectorCount: 0, isIdentical: true } };
+  }
+  const baselineEntry = getLatestBackupForDevice(state.savedBackups, {
+    deviceId: state.dev?.deviceId ?? null,
+    sectorSize: state.info.sectorSize,
+  });
+  const liveDoc = buildCurrentLiveBackupDoc();
+  if (!baselineEntry || !liveDoc) {
+    return { baselineEntry, liveDoc, diff: { items: [], changedSectorCount: 0, isIdentical: true } };
+  }
+  const diff = computeDetailedChanges(baselineEntry.backup, liveDoc, {
+    deviceId: state.dev?.deviceId ?? null,
+    positions: state.dev?.modelInfo?.positions ?? null,
+  });
+  return { baselineEntry, liveDoc, diff };
+}
+
+function updateTabBadges() {
+  const backupsBadge = $("#backups-tab-count");
+  if (backupsBadge) {
+    const count = state.savedBackups.length;
+    backupsBadge.textContent = String(count);
+    backupsBadge.hidden = count === 0;
+  }
+
+  const changesBadge = $("#changes-tab-count");
+  if (changesBadge) {
+    const changeCount = state.connected ? getLiveChangesState().diff.items.length : 0;
+    changesBadge.textContent = String(changeCount);
+    changesBadge.hidden = changeCount === 0;
+  }
+
+  const undoBtn = $("#btn-undo");
+  if (undoBtn) {
+    const canUndo = state.connected && state.undoStack.length > 0;
+    undoBtn.hidden = !canUndo;
+    undoBtn.disabled = state.busy;
+    if (canUndo) {
+      const top = state.undoStack[state.undoStack.length - 1];
+      undoBtn.title = `Undo: ${top.label} (Ctrl+Z)`;
+    }
+  }
+
+  const welcomeBackupsBtn = $("#welcome-offline-backups");
+  if (welcomeBackupsBtn) {
+    welcomeBackupsBtn.textContent =
+      state.savedBackups.length > 0 ? `Saved Backups (${state.savedBackups.length})` : "Saved Backups";
+  }
 }
 
 function syncUrlParams({ push = false } = {}) {
   if (typeof window === "undefined" || typeof history === "undefined" || typeof location === "undefined") return;
-  const qs = buildUrlViewParams({
-    tab: state.activeTab,
-    view: state.backupView,
-    query: state.backupQuery,
-    source: state.backupSource,
-    page: state.backupPage,
-    pageSize: state.backupPageSize,
-    deviceOnly: state.backupFilterDeviceOnly,
-  });
+  const effectiveTab = !state.connected && state.offlineBackupsOpen ? "backups" : state.activeTab;
+  const qs =
+    effectiveTab === "changes"
+      ? buildUrlViewParams({
+          tab: "changes",
+          query: state.changesQuery,
+          page: state.changesPage,
+          pageSize: state.changesPageSize,
+        })
+      : buildUrlViewParams({
+          tab: effectiveTab,
+          query: state.backupQuery,
+          source: state.backupSource,
+          page: state.backupPage,
+          pageSize: state.backupPageSize,
+          deviceOnly: state.backupFilterDeviceOnly,
+        });
   const nextUrl = `${location.pathname}${qs}${location.hash}`;
   const currentUrl = `${location.pathname}${location.search}${location.hash}`;
   if (nextUrl === currentUrl) return;
@@ -328,7 +383,7 @@ function renderSaveStatusPill() {
   } else if (state.saveStatus === "saved") {
     pill.hidden = false;
     pill.className = "save-status-pill is-saved";
-    pill.textContent = "✓ Saved & backed up";
+    pill.textContent = "✓ Saved to mouse";
   } else if (state.saveStatus === "error") {
     pill.hidden = false;
     pill.className = "save-status-pill is-error";
@@ -641,13 +696,14 @@ function attachDeviceEventListener(dev) {
   state._unsubDeviceEvents = dev.onDeviceEvent(handleDeviceEvent);
 }
 
-async function loadDeviceState(dev, { preserveSessionBackup = false } = {}) {
+async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   clearAutoSaveTimers();
   state.dev = dev;
   state.connected = true;
-  if (!preserveSessionBackup) {
-    state.sessionBackup = null;
+  state.offlineBackupsOpen = false;
+  if (isPageLoad) {
     state.latestBackupDoc = null;
+    state.undoStack = [];
   }
   state.saveStatus = "idle";
   state.lastEditReason = null;
@@ -655,7 +711,6 @@ async function loadDeviceState(dev, { preserveSessionBackup = false } = {}) {
   state.activeDpiIndex = null;
   state.isDraggingDpi = false;
   state.savedBackups = loadSavedBackups();
-  state.changeLog = loadChangeLog().entries;
   attachTraceListener(dev);
   attachDeviceEventListener(dev);
 
@@ -759,6 +814,17 @@ async function loadDeviceState(dev, { preserveSessionBackup = false } = {}) {
   state.selectedSlot = dev.modelInfo.positions.indexOf(5);
   if (state.selectedSlot < 0) state.selectedSlot = 0;
 
+  // Capture a full g502-hub backup once per page load (deduplicated against the latest backup for this mouse)
+  if (isPageLoad) {
+    await capturePageLoadBackup(dev);
+  } else {
+    try {
+      state.latestBackupDoc = await dev.dumpBackup();
+    } catch {
+      // keep existing baseline doc if dump fails
+    }
+  }
+
   renderAll();
 }
 
@@ -767,7 +833,7 @@ async function connectFirstResponding(hidDevices, { silent = false } = {}) {
   for (const hidDevice of hidDevices) {
     try {
       const dev = await G502Device.connect(hidDevice);
-      await loadDeviceState(dev);
+      await loadDeviceState(dev, { isPageLoad: true });
       return dev;
     } catch (err) {
       lastErr = err;
@@ -831,8 +897,10 @@ async function disconnectDevice(silent = false) {
   state.isDraggingDpi = false;
   state.saveStatus = "idle";
   state.lastEditReason = null;
-  state.sessionBackup = null;
   state.latestBackupDoc = null;
+  state.undoStack = [];
+  state.selectedChangeIds.clear();
+  state.lastCheckedChangeId = null;
   state.profiles.clear();
   state.originalProfileBytes.clear();
   state.emptySlots.clear();
@@ -922,62 +990,85 @@ function buildCurrentLiveBackupDoc() {
   };
 }
 
-function recordChangeLogPatch({ updatedSectors = null, freshDoc = null, label = "", dedupeWithLatest = true }) {
+function pushUndoSnapshot(label) {
+  const doc = buildCurrentLiveBackupDoc();
+  if (!doc) return;
+  state.undoStack.push({ label: label || "Last change", backupDoc: doc });
+  if (state.undoStack.length > 25) state.undoStack.shift();
+  updateTabBadges();
+}
+
+async function performUndo() {
+  if (!state.dev || !state.connected || state.busy || state.undoStack.length === 0) return;
+  const step = state.undoStack.pop();
+  clearAutoSaveTimers();
+  state.busy = true;
+  updateTabBadges();
   try {
-    const beforeDoc = state.latestBackupDoc ?? freshDoc;
-    let afterDoc = freshDoc;
-    if (!afterDoc) {
-      if (!state.latestBackupDoc) return null;
-      const activeSector = state.directory?.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
-      afterDoc = buildPatchedBackupDocument(state.latestBackupDoc, {
-        updatedSectors: updatedSectors ?? new Map(),
-        currentProfile: activeSector,
-        mode: state.mode,
-        name: state.name || state.dev?.model,
-        firmware: state.firmware.map((e) => e.label),
-      });
-    }
-    state.latestBackupDoc = afterDoc;
-    const { entry, entries } = appendChangeLogEntry({
-      beforeDoc: beforeDoc ?? afterDoc,
-      afterDoc,
-      deviceId: state.dev?.deviceId ?? null,
-      deviceName: state.name || state.dev?.model || afterDoc.name,
-      label,
-      dedupeWithLatest,
-    });
-    state.changeLog = entries;
-    updateBackupsTabBadge();
-    return entry;
+    const written = await state.dev.restoreBackup(step.backupDoc);
+    await loadDeviceState(state.dev, { isPageLoad: false });
+    toast(
+      written.length > 0 ? `Undid: ${step.label}` : "Mouse flash already matches previous state.",
+      "info",
+      2800
+    );
   } catch (err) {
-    toast(`Could not record change log entry: ${err.message}`, "error", 5000);
-    return null;
+    state.undoStack.push(step);
+    toast(`Undo failed: ${err.message}`, "error", 6000);
+  } finally {
+    state.busy = false;
+    renderAll();
   }
 }
 
-async function captureSessionBackupIfNeeded() {
-  if (!state.dev) return;
-  if (state.sessionBackup) {
-    if (!state.latestBackupDoc) state.latestBackupDoc = state.sessionBackup;
-    return;
-  }
-  toast("Capturing original pre-edit backup to browser storage…", "info", 2200);
-  const doc = await state.dev.dumpBackup();
-  state.sessionBackup = doc;
-  state.latestBackupDoc = doc;
+function updateLiveBackupDocWithSectors(updatedSectors) {
+  if (!state.latestBackupDoc) return;
+  const activeSector = state.directory?.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
+  state.latestBackupDoc = buildPatchedBackupDocument(state.latestBackupDoc, {
+    updatedSectors: updatedSectors ?? new Map(),
+    currentProfile: activeSector,
+    mode: state.mode,
+    name: state.name || state.dev?.model,
+    firmware: state.firmware.map((e) => e.label),
+  });
+}
+
+async function capturePageLoadBackup(dev) {
+  if (!dev || !state.info) return;
+  const devKey = `${dev.deviceId || dev.model}:${state.info.sectorSize}`;
   try {
-    const { entries } = saveBackupEntry({
+    const doc = await dev.dumpBackup();
+    state.latestBackupDoc = doc;
+    if (state.pageLoadBackedUpDevices.has(devKey)) return;
+    state.pageLoadBackedUpDevices.add(devKey);
+
+    const hasExisting = Boolean(
+      getLatestBackupForDevice(state.savedBackups, {
+        deviceId: dev.deviceId,
+        sectorSize: state.info.sectorSize,
+      })
+    );
+    const { entry, entries, deduplicated } = saveBackupEntry({
       backup: doc,
-      deviceId: state.dev.deviceId,
-      deviceName: state.name || state.dev.model || doc.name,
-      source: "initial",
-      name: "Original (Pre-Edit)",
+      deviceId: dev.deviceId,
+      deviceName: state.name || dev.model || doc.name,
+      source: hasExisting ? "load" : "initial",
+      name: hasExisting ? "Session Load" : "Original (Initial)",
       dedupeWithLatest: true,
     });
     state.savedBackups = entries;
-    updateBackupsTabBadge();
+    updateTabBadges();
+    if (!deduplicated) {
+      toast(
+        hasExisting
+          ? `Saved page-load backup (${entry.sectorCount} sectors)`
+          : `Captured initial backup (${entry.sectorCount} sectors)`,
+        "info",
+        2800
+      );
+    }
   } catch (err) {
-    toast(`Could not store initial backup: ${err.message}`, "error", 5000);
+    toast(`Could not capture page-load backup: ${err.message}`, "error", 5000);
   }
 }
 
@@ -986,16 +1077,10 @@ async function initializeUserFlashFromRom() {
   state.busy = true;
   renderBanners();
   try {
-    await captureSessionBackupIfNeeded();
+    pushUndoSnapshot("Initialize user flash from factory ROM");
     await state.dev.initUserProfiles();
-    await loadDeviceState(state.dev, { preserveSessionBackup: true });
-    const postDoc = await state.dev.dumpBackup();
-    recordChangeLogPatch({
-      freshDoc: postDoc,
-      label: "Initialized user flash from factory ROM",
-      dedupeWithLatest: true,
-    });
-    toast("Factory ROM profiles copied to writable user flash & logged!", "success", 5000);
+    await loadDeviceState(state.dev, { isPageLoad: false });
+    toast("Factory ROM profiles copied to writable user flash!", "success", 5000);
   } catch (err) {
     toast(`Initialization failed: ${err.message}`, "error", 6000);
   } finally {
@@ -1023,6 +1108,9 @@ async function saveChangesToMouse({ auto = false } = {}) {
 
   const editReason = state.lastEditReason;
   state.lastEditReason = null;
+  const changeLabel = describeSavedChanges(slotsToWrite, dirChanged, editReason);
+  pushUndoSnapshot(changeLabel);
+
   state.busy = true;
   state.saveStatus = "saving";
   renderSaveStatusPill();
@@ -1034,8 +1122,6 @@ async function saveChangesToMouse({ auto = false } = {}) {
 
   let succeeded = false;
   try {
-    await captureSessionBackupIfNeeded();
-
     const updatedSectors = new Map();
     for (const slot of slotsToWrite) {
       const entry = state.directory.entries[slot - 1];
@@ -1075,13 +1161,8 @@ async function saveChangesToMouse({ auto = false } = {}) {
       }
     }
 
-    // Record compact anchor-relative patch in browser Change Log after every change
-    const changeLabel = describeSavedChanges(slotsToWrite, dirChanged, editReason);
-    recordChangeLogPatch({
-      updatedSectors,
-      label: changeLabel,
-      dedupeWithLatest: true,
-    });
+    updateLiveBackupDocWithSectors(updatedSectors);
+    updateTabBadges();
 
     succeeded = true;
     state.saveStatus = "saved";
@@ -1097,12 +1178,13 @@ async function saveChangesToMouse({ auto = false } = {}) {
     if (!auto) {
       const totalSectors = slotsToWrite.length + (dirChanged ? 1 : 0);
       toast(
-        `Saved ${totalSectors} ${totalSectors === 1 ? "sector" : "sectors"} to onboard flash & stored backup!`,
+        `Saved ${totalSectors} ${totalSectors === 1 ? "sector" : "sectors"} to onboard flash!`,
         "success",
-        4200
+        3800
       );
     }
   } catch (err) {
+    state.undoStack.pop();
     state.saveStatus = "error";
     toast(`Save failed: ${err.message}`, "error", 7500);
   } finally {
@@ -1113,9 +1195,10 @@ async function saveChangesToMouse({ auto = false } = {}) {
     }
     renderHeader();
     renderBanners();
+    updateTabBadges();
     updateDirtyHeader({ edited: false });
     if (!isEditingTextInput() && !state.isDraggingDpi) {
-      if (state.activeTab === "backups" || state.activeTab === "profiles" || !auto) {
+      if (state.activeTab === "changes" || state.activeTab === "backups" || state.activeTab === "profiles" || !auto) {
         renderActiveTab();
       } else {
         syncSensitivityLiveIndicators();
@@ -1125,6 +1208,72 @@ async function saveChangesToMouse({ auto = false } = {}) {
     if (succeeded && state.autoSave && !state.usingRom && hasUnsavedChanges()) {
       scheduleAutoSave();
     }
+  }
+}
+
+async function applySelectiveRevertItems(baselineEntry, items, { label = null } = {}) {
+  if (!state.dev || !state.info || !baselineEntry || !items || items.length === 0) return;
+  const liveDoc = buildCurrentLiveBackupDoc();
+  if (!liveDoc) return;
+
+  let plan;
+  try {
+    plan = computeSelectiveRevertSectors(baselineEntry.backup, liveDoc, items);
+  } catch (err) {
+    toast(err.message, "error", 6500);
+    return;
+  }
+
+  if (plan.sectorsToWrite.length === 0) {
+    toast("Selected items already match the latest backup.", "info", 2600);
+    return;
+  }
+
+  const undoLabel =
+    label || (items.length === 1 ? `Revert ${items[0].description}` : `Revert ${items.length} changes`);
+  pushUndoSnapshot(undoLabel);
+
+  clearAutoSaveTimers();
+  state.busy = true;
+  updateTabBadges();
+  try {
+    const activeSector = state.directory?.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
+    let touchedActive = false;
+    let wroteDir = false;
+
+    for (const { sector, data, allowBadCrc } of plan.sectorsToWrite) {
+      await state.dev.writeSector(sector, data, { allowBadCrc });
+      if (sector === 0x0000) wroteDir = true;
+      if (sector === activeSector) touchedActive = true;
+    }
+
+    if (wroteDir) {
+      const nextDir = Directory.decode(plan.sectorsToWrite.find((s) => s.sector === 0x0000).data);
+      if (nextDir) {
+        const targetSec = nextDir.entries[state.activeSlot - 1]?.sector ?? nextDir.entries.find((e) => e.enabled)?.sector ?? 1;
+        await state.dev.setCurrentProfile(targetSec);
+      }
+    } else if (touchedActive && state.mode === MODE_ONBOARD) {
+      await state.dev.reloadCurrentProfile();
+    }
+
+    for (const it of items) {
+      state.selectedChangeIds.delete(it.id);
+    }
+    await loadDeviceState(state.dev, { isPageLoad: false });
+    toast(
+      items.length === 1
+        ? `Reverted ${items[0].scopeLabel} · ${items[0].fieldLabel} → ${items[0].beforeText}`
+        : `Reverted ${items.length} changes back to "${baselineEntry.name}"!`,
+      "success",
+      3600
+    );
+  } catch (err) {
+    state.undoStack.pop();
+    toast(`Revert failed: ${err.message}`, "error", 6500);
+  } finally {
+    state.busy = false;
+    renderAll();
   }
 }
 
@@ -1152,7 +1301,7 @@ function revertChanges() {
   renderAll();
 }
 
-function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", label = "backup", recordSnapshot = true } = {}) {
+function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", label = "backup", confirmLabel = "Apply to Mouse" } = {}) {
   if (!state.dev || !state.info) {
     toast("Connect your mouse first to apply a backup.", "error");
     return;
@@ -1200,7 +1349,7 @@ function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", lab
       ${diffHtml}
       <div class="btn-row" style="justify-content:flex-end">
         <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
-        <button type="button" class="btn btn-primary" id="modal-confirm">Apply to Mouse</button>
+        <button type="button" class="btn btn-primary" id="modal-confirm">${esc(confirmLabel)}</button>
       </div>
     `,
     (dialog, close) => {
@@ -1209,30 +1358,22 @@ function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", lab
         $("#modal-confirm", dialog).disabled = true;
         $("#modal-confirm", dialog).textContent = "Applying & verifying…";
         clearAutoSaveTimers();
+        pushUndoSnapshot(`${title}: ${label}`);
         state.busy = true;
         try {
-          await captureSessionBackupIfNeeded();
           const written = await state.dev.restoreBackup(backupDoc);
           close();
-          await loadDeviceState(state.dev, { preserveSessionBackup: true });
-          const postDoc = await state.dev.dumpBackup();
-          if (recordSnapshot && written.length > 0) {
-            recordChangeLogPatch({
-              freshDoc: postDoc,
-              label: `Applied: ${label}`,
-              dedupeWithLatest: true,
-            });
-          } else {
-            state.latestBackupDoc = postDoc;
-          }
+          await loadDeviceState(state.dev, { isPageLoad: false });
+          state.selectedChangeIds.clear();
           toast(
             written.length > 0
               ? `Applied (${written.length} ${written.length === 1 ? "sector" : "sectors"} updated & verified)!`
               : "Mouse onboard memory already matches this backup.",
             "success",
-            5000
+            4500
           );
         } catch (err) {
+          state.undoStack.pop();
           close();
           toast(`Apply failed: ${err.message}`, "error", 7000);
         } finally {
@@ -1249,18 +1390,26 @@ function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", lab
 function renderAll() {
   renderHeader();
   renderBanners();
-  $("#welcome-view").hidden = state.connected;
+  state.savedBackups = loadSavedBackups();
+  updateTabBadges();
+
+  const showOfflineBackups = !state.connected && state.offlineBackupsOpen;
+  $("#welcome-view").hidden = state.connected || showOfflineBackups;
+  $("#offline-backups-view").hidden = !showOfflineBackups;
   $("#workspace-view").hidden = !state.connected;
 
   if (!state.connected) {
-    renderWelcomePreview();
+    if (showOfflineBackups) {
+      renderBackupsTab($("#offline-backups-panel"), { offline: true });
+    } else {
+      renderWelcomePreview();
+    }
     return;
   }
 
   // Hide Lighting tab cleanly when device has no 0x8070 ColorLedEffects
   const hasLighting = state.ledZones.length > 0;
   $("#tab-btn-lighting").hidden = !hasLighting;
-  updateBackupsTabBadge();
 
   for (const btn of $$(".tab-btn")) {
     const active = btn.dataset.tab === state.activeTab;
@@ -1392,8 +1541,11 @@ function renderActiveTab() {
     case "profiles":
       renderProfilesTab(panel);
       break;
+    case "changes":
+      renderChangesTab(panel);
+      break;
     case "backups":
-      renderBackupsTab(panel);
+      renderBackupsTab(panel, { offline: false });
       break;
     case "diagnostics":
       renderDiagnosticsTab(panel);
@@ -1464,9 +1616,23 @@ function renderSensitivityTab(panel) {
       const isSniper = profile.shiftDpiIndex === i;
       const isLiveStage = isLiveProfile && state.activeDpiIndex === i;
       const stepHere = enabled ? stepForDpi(val, segments) : stepForDpi(800, segments);
+      const canSwitchLiveStage = enabled && isLiveProfile && state.mode === MODE_ONBOARD;
       return `
         <div class="dpi-stage-row ${enabled ? "" : "is-disabled"} ${isLiveStage ? "is-live-stage" : ""}" data-stage-row="${i}">
-          <span class="stage-dot" style="background:${enabled ? STAGE_COLORS[i] : "#334155"}">${i + 1}</span>
+          <button
+            type="button"
+            class="stage-dot ${canSwitchLiveStage ? "is-clickable" : ""}"
+            data-activate-stage="${i}"
+            style="background:${enabled ? STAGE_COLORS[i] : "#334155"}"
+            ${!enabled ? "disabled" : ""}
+            title="${
+              canSwitchLiveStage
+                ? `Click to switch mouse live to Stage ${i + 1} (${val} DPI)`
+                : enabled
+                ? `Activate Slot ${state.editingSlot} on the mouse to switch live DPI stages`
+                : `Stage ${i + 1} disabled`
+            }"
+          >${i + 1}</button>
           <div class="dpi-stepper">
             <button type="button" data-dpi-step="-1" data-stage="${i}" ${!enabled || state.usingRom ? "disabled" : ""} title="Decrease by ${stepHere} DPI">−</button>
             <input type="number" data-dpi-input="${i}" value="${enabled ? val : ""}" placeholder="Off" min="${min}" max="${max}" ${!enabled || state.usingRom ? "disabled" : ""} />
@@ -1795,6 +1961,31 @@ function renderSensitivityTab(panel) {
         reason: `${enabled ? "Disabled" : "Enabled"} DPI Stage ${idx + 1} on ${slotDisplayName(state.editingSlot)}`,
       });
       renderSensitivityTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-activate-stage]", panel)) {
+    btn.onclick = async () => {
+      const idx = Number(btn.dataset.activateStage);
+      const dpi = currentProfile().dpi[idx];
+      if (!dpi || dpi === 0xffff) return;
+      if (state.editingSlot !== state.activeSlot) {
+        toast(`Slot ${state.editingSlot} is not active on the mouse — activate it in Profiles first to switch live DPI stages.`, "info", 3800);
+        return;
+      }
+      try {
+        await state.dev.setCurrentDpiIndex(idx);
+        state.activeDpiIndex = idx;
+        if (state.dpiInfo) {
+          state.dpiInfo.dpiX = dpi;
+          state.dpiInfo.dpiY = dpi;
+        }
+        renderLiveDpiPill({ pulse: true });
+        syncSensitivityLiveIndicators();
+        toast(`Active DPI → Stage ${idx + 1} (${dpi} DPI)`, "info", 2000);
+      } catch (err) {
+        toast(`Could not switch DPI stage: ${err.message}`, "error", 4500);
+      }
     };
   }
 
@@ -2698,16 +2889,19 @@ function renderProfilesTab(panel) {
       <div class="card">
         <div class="card-head" style="margin-bottom:0">
           <div>
-            <h3>Saved Backups &amp; Change Log</h3>
+            <h3>Changes &amp; Saved Backups</h3>
             <p class="card-sub">
-              ${state.savedBackups.length} permanent <code>g502-hub</code> ${state.savedBackups.length === 1 ? "backup" : "backups"} · ${state.changeLog.length} patch ${
-    state.changeLog.length === 1 ? "entry" : "entries"
-  } in Change Log.
+              ${getLiveChangesState().diff.items.length} live ${getLiveChangesState().diff.items.length === 1 ? "change" : "changes"} since latest backup · ${state.savedBackups.length} saved <code>g502-hub</code> ${state.savedBackups.length === 1 ? "backup" : "backups"}.
             </p>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-backups">
-            Open Backups Tab →
-          </button>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-changes">
+              Open Changes →
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-backups">
+              Open Backups →
+            </button>
+          </div>
         </div>
         <input type="file" id="file-import-profile" accept=".g502profile,.json" hidden />
       </div>
@@ -2747,8 +2941,11 @@ function renderProfilesTab(panel) {
         // Ensure slot exists in flash & is enabled before activating
         const entry = state.directory.entries[slot - 1];
         const updatedSectors = new Map();
+        const needsWrite = state.emptySlots.has(slot) || (entry && !entry.enabled);
+        if (needsWrite) {
+          pushUndoSnapshot(`Activate ${slotDisplayName(slot)}`);
+        }
         if (state.emptySlots.has(slot)) {
-          await captureSessionBackupIfNeeded();
           ensureSlotSeeded(slot);
           const p = state.profiles.get(slot);
           const encoded = p.encode();
@@ -2757,7 +2954,6 @@ function renderProfilesTab(panel) {
           updatedSectors.set(entry.sector, encoded);
         }
         if (entry && !entry.enabled) {
-          await captureSessionBackupIfNeeded();
           entry.enabled = true;
           const dirBytes = state.directory.encode(state.info.sectorSize);
           await state.dev.writeSector(0x0000, dirBytes);
@@ -2776,11 +2972,8 @@ function renderProfilesTab(panel) {
           // ignore
         }
         if (updatedSectors.size > 0) {
-          recordChangeLogPatch({
-            updatedSectors,
-            label: `Activated ${slotDisplayName(slot)}`,
-            dedupeWithLatest: true,
-          });
+          updateLiveBackupDocWithSectors(updatedSectors);
+          updateTabBadges();
         }
         toast(`Activated ${slotDisplayName(slot)} on mouse`, "success");
         renderAll();
@@ -2876,6 +3069,10 @@ function renderProfilesTab(panel) {
     }
   };
 
+  const gotoChanges = $("#btn-goto-changes", panel);
+  if (gotoChanges) {
+    gotoChanges.onclick = () => setActiveTab("changes");
+  }
   const gotoBackups = $("#btn-goto-backups", panel);
   if (gotoBackups) {
     gotoBackups.onclick = () => setActiveTab("backups");
@@ -2898,14 +3095,17 @@ function buildPageNumbers(current, total) {
   return out;
 }
 
-function activeBackupRecords() {
-  return state.backupView === "log" ? state.changeLog : state.savedBackups;
-}
-
 function pruneSelectedBackups() {
-  const validIds = new Set(activeBackupRecords().map((e) => e.id));
+  const validIds = new Set(state.savedBackups.map((e) => e.id));
   for (const id of [...state.selectedBackupIds]) {
     if (!validIds.has(id)) state.selectedBackupIds.delete(id);
+  }
+}
+
+function pruneSelectedChanges(changeItems) {
+  const validIds = new Set((changeItems ?? []).map((e) => e.id));
+  for (const id of [...state.selectedChangeIds]) {
+    if (!validIds.has(id)) state.selectedChangeIds.delete(id);
   }
 }
 
@@ -2957,36 +3157,498 @@ function promptNameModal({ title, description, placeholder, initialValue, confir
   );
 }
 
-function renderBackupsListSection(panel) {
-  state.savedBackups = loadSavedBackups();
-  state.changeLog = loadChangeLog().entries;
-  pruneSelectedBackups();
-  updateBackupsTabBadge();
+function openSnapshotNowModal({ onSaved = null } = {}) {
+  if (!state.dev || state.busy) return;
+  const defaultLabel = `${state.name || state.dev.model} · ${new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+  promptNameModal({
+    title: "Create Saved Backup Snapshot",
+    description: `Reads all onboard & ROM sectors directly from your mouse and stores a permanent <code>g502-hub</code> JSON backup. This becomes your new latest baseline for the <strong>Changes</strong> tab.`,
+    placeholder: "e.g. Daily Desktop or CS2 Config",
+    initialValue: defaultLabel,
+    confirmLabel: "Snapshot Now",
+    onSubmit: async (val, close) => {
+      state.busy = true;
+      try {
+        const doc = await state.dev.dumpBackup();
+        state.latestBackupDoc = doc;
+        const { entry, entries } = saveBackupEntry({
+          backup: doc,
+          deviceId: state.dev.deviceId,
+          deviceName: state.name || state.dev.model || doc.name,
+          source: "manual",
+          name: val || defaultLabel,
+          dedupeWithLatest: false,
+        });
+        state.savedBackups = entries;
+        state.selectedChangeIds.clear();
+        state.lastCheckedChangeId = null;
+        close();
+        toast(`Saved "${entry.name}" (${entry.sectorCount} sectors) as latest backup!`, "success");
+        if (onSaved) onSaved(entry);
+      } catch (err) {
+        close();
+        toast(`Snapshot failed: ${err.message}`, "error");
+      } finally {
+        state.busy = false;
+        renderAll();
+      }
+    },
+  });
+}
 
-  const isLog = state.backupView === "log";
-  const allEntries = activeBackupRecords();
+// ---------------------------------------------------------------- TAB 5: CHANGES (Diff vs Latest Backup)
+
+function renderChangesListSection(panel) {
+  state.savedBackups = loadSavedBackups();
+  const { baselineEntry, diff } = getLiveChangesState();
+  const allChanges = diff.items;
+  pruneSelectedChanges(allChanges);
+  updateTabBadges();
+
+  const countPill = $("#changes-count-pill", panel);
+  if (countPill) {
+    countPill.textContent =
+      allChanges.length === 0
+        ? "In sync with latest backup"
+        : `${allChanges.length} ${allChanges.length === 1 ? "change" : "changes"} across ${diff.changedSectorCount} ${
+            diff.changedSectorCount === 1 ? "sector" : "sectors"
+          }`;
+  }
+  const revertAllBtn = $("#btn-revert-all-changes", panel);
+  if (revertAllBtn) {
+    revertAllBtn.disabled = state.busy || !baselineEntry || allChanges.length === 0;
+    revertAllBtn.textContent = `Revert All (${allChanges.length})`;
+  }
+
+  const filtered = filterRecords(allChanges, { query: state.changesQuery });
+  const paged = paginateBackups(filtered, {
+    page: state.changesPage,
+    pageSize: state.changesPageSize,
+  });
+  if (paged.page !== state.changesPage) {
+    state.changesPage = paged.page;
+    syncUrlParams({ push: false });
+  }
+
+  const pageIds = paged.items.map((item) => item.id);
+  const selectedOnPage = pageIds.filter((id) => state.selectedChangeIds.has(id));
+  const allOnPageSelected = pageIds.length > 0 && selectedOnPage.length === pageIds.length;
+  const someOnPageSelected = selectedOnPage.length > 0 && !allOnPageSelected;
+
+  const selectedItems = allChanges.filter((item) => state.selectedChangeIds.has(item.id));
+  const selectedCount = selectedItems.length;
+  const allMatchingSelected =
+    filtered.length > 0 && filtered.every((item) => state.selectedChangeIds.has(item.id));
+  const hasActiveFilter = Boolean(state.changesQuery.trim());
+
+  // Selected-item actions placed on the LEFT right next to selection checkbox
+  const selectBarHtml =
+    filtered.length > 0 || selectedCount > 0
+      ? `
+        <div class="backup-select-bar ${selectedCount > 0 ? "has-selection" : ""}">
+          <div class="backup-select-left">
+            <label class="backup-check-label">
+              <input type="checkbox" id="chk-select-changes-page" ${allOnPageSelected ? "checked" : ""} ${
+        pageIds.length === 0 ? "disabled" : ""
+      } />
+              <span>${selectedCount > 0 ? `${selectedCount} selected` : "Select page"}</span>
+            </label>
+            ${
+              selectedCount > 0
+                ? `<button type="button" class="btn btn-primary btn-sm" id="btn-revert-selected" ${state.busy ? "disabled" : ""}>
+                    Revert Selected (${selectedCount})
+                  </button>`
+                : ""
+            }
+            ${
+              allOnPageSelected && filtered.length > pageIds.length && !allMatchingSelected
+                ? `<button type="button" class="link-btn" id="btn-select-all-changes" style="font-size:12px">
+                    Select all ${filtered.length} matching
+                  </button>`
+                : ""
+            }
+            ${
+              selectedCount > 0
+                ? `<button type="button" class="link-btn" id="btn-clear-change-selection" style="font-size:12px;color:var(--text-2)">
+                    Clear
+                  </button>`
+                : ""
+            }
+          </div>
+
+          <span class="pagination-info">Showing ${paged.from}–${paged.to} of ${paged.totalItems}${
+        hasActiveFilter ? ` matching (${allChanges.length} total)` : ""
+      }</span>
+        </div>
+      `
+      : "";
+
+  const listHtml =
+    !baselineEntry
+      ? `
+        <div class="backup-empty">
+          <strong>No baseline backup found for this mouse yet.</strong><br />
+          Click <strong>Save Snapshot Now</strong> above to store a full backup so future edits can be tracked and reverted here.
+        </div>
+      `
+      : paged.items.length === 0
+      ? `
+        <div class="backup-empty">
+          ${
+            allChanges.length === 0
+              ? `<strong>No changes since "${esc(baselineEntry.name)}".</strong><br />
+                 Your mouse's onboard memory matches the latest backup byte-for-byte. Any edits you make will appear here with per-item and bulk revert controls.`
+              : `<strong>No changes match "${esc(state.changesQuery)}".</strong><br />
+                 <button type="button" class="link-btn" id="btn-reset-changes-filter" style="margin-top:6px">Clear search</button>`
+          }
+        </div>
+      `
+      : paged.items
+          .map((item) => {
+            const isSelected = state.selectedChangeIds.has(item.id);
+            return `
+              <article class="change-item ${isSelected ? "is-selected" : ""}" data-change-id="${esc(item.id)}">
+                <div class="change-item-left">
+                  <input
+                    type="checkbox"
+                    class="backup-item-check"
+                    data-select-change="${esc(item.id)}"
+                    aria-label="Select change ${esc(item.description)}"
+                    ${isSelected ? "checked" : ""}
+                  />
+                  <div class="change-item-body">
+                    <div class="change-item-meta">
+                      <span class="backup-kind is-promoted">${esc(item.scopeLabel)}</span>
+                      <span class="backup-kind">${esc(item.category)}</span>
+                      <span class="change-field-title">${esc(item.fieldLabel)}</span>
+                    </div>
+                    <div class="change-diff-line">
+                      <span class="diff-val-before" title="Backup value (restored on revert)">${esc(item.beforeText)}</span>
+                      <span class="diff-arrow" aria-hidden="true">→</span>
+                      <span class="diff-val-after" title="Current value on mouse">${esc(item.afterText)}</span>
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  data-revert-single="${esc(item.id)}"
+                  ${state.busy ? "disabled" : ""}
+                  title="Revert this setting back to ${esc(item.beforeText)}"
+                >
+                  Revert
+                </button>
+              </article>
+            `;
+          })
+          .join("");
+
+  const pageTokens = buildPageNumbers(paged.page, paged.totalPages);
+  const paginationHtml =
+    filtered.length > 0 && paged.totalPages > 1
+      ? `
+        <div class="pagination-bar">
+          <span class="pagination-info">
+            Page ${paged.page} of ${paged.totalPages} · Showing ${paged.from}–${paged.to} of ${paged.totalItems}
+          </span>
+          <div class="pagination-pages">
+            <button type="button" class="page-btn" data-changes-page="${paged.page - 1}" ${paged.page <= 1 ? "disabled" : ""}>
+              ‹ Prev
+            </button>
+            ${pageTokens
+              .map((tok) =>
+                tok === "…"
+                  ? `<span class="page-ellipsis">…</span>`
+                  : `<button type="button" class="page-btn ${tok === paged.page ? "is-active" : ""}" data-changes-page="${tok}" aria-current="${
+                      tok === paged.page ? "page" : "false"
+                    }">${tok}</button>`
+              )
+              .join("")}
+            <button type="button" class="page-btn" data-changes-page="${paged.page + 1}" ${paged.page >= paged.totalPages ? "disabled" : ""}>
+              Next ›
+            </button>
+          </div>
+        </div>
+      `
+      : "";
+
+  const host = $("#changes-dynamic-host", panel);
+  if (!host) return;
+  host.innerHTML = `
+    ${selectBarHtml}
+    <div class="change-list">${listHtml}</div>
+    ${paginationHtml}
+  `;
+
+  const selectPageChk = $("#chk-select-changes-page", host);
+  if (selectPageChk) {
+    selectPageChk.indeterminate = someOnPageSelected;
+    selectPageChk.onchange = () => {
+      if (selectPageChk.checked) {
+        for (const id of pageIds) state.selectedChangeIds.add(id);
+      } else {
+        for (const id of pageIds) state.selectedChangeIds.delete(id);
+      }
+      renderChangesListSection(panel);
+    };
+  }
+
+  const selectAllBtn = $("#btn-select-all-changes", host);
+  if (selectAllBtn) {
+    selectAllBtn.onclick = () => {
+      for (const item of filtered) state.selectedChangeIds.add(item.id);
+      renderChangesListSection(panel);
+    };
+  }
+
+  const clearSelBtn = $("#btn-clear-change-selection", host);
+  if (clearSelBtn) {
+    clearSelBtn.onclick = () => {
+      state.selectedChangeIds.clear();
+      state.lastCheckedChangeId = null;
+      renderChangesListSection(panel);
+    };
+  }
+
+  const resetFilterBtn = $("#btn-reset-changes-filter", host);
+  if (resetFilterBtn) {
+    resetFilterBtn.onclick = () => {
+      state.changesQuery = "";
+      state.changesPage = 1;
+      syncUrlParams({ push: false });
+      renderChangesTab(panel);
+    };
+  }
+
+  const revertSelBtn = $("#btn-revert-selected", host);
+  if (revertSelBtn && baselineEntry) {
+    revertSelBtn.onclick = () => {
+      if (selectedItems.length === 0) return;
+      if (selectedItems.length === 1) {
+        applySelectiveRevertItems(baselineEntry, selectedItems);
+        return;
+      }
+      showModal(
+        `
+          <h3>Revert ${selectedItems.length} Selected Changes?</h3>
+          <p style="color:var(--text-1);margin:8px 0 0">
+            Restores only the selected settings back to <strong>${esc(baselineEntry.name)}</strong> while keeping all other edits intact.
+          </p>
+          <div class="diff-preview-box">
+            <div class="diff-preview-head">Reverting (${selectedItems.length})</div>
+            <ul class="diff-preview-list">
+              ${selectedItems.map((it) => `<li>${esc(it.scopeLabel)} · ${esc(it.fieldLabel)}: ${esc(it.afterText)} → ${esc(it.beforeText)}</li>`).join("")}
+            </ul>
+          </div>
+          <div class="btn-row" style="justify-content:flex-end">
+            <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="modal-confirm">Revert ${selectedItems.length} Changes</button>
+          </div>
+        `,
+        (dialog, close) => {
+          $("#modal-cancel", dialog).onclick = close;
+          $("#modal-confirm", dialog).onclick = async () => {
+            close();
+            await applySelectiveRevertItems(baselineEntry, selectedItems);
+          };
+        }
+      );
+    };
+  }
+
+  for (const chk of $$("[data-select-change]", host)) {
+    chk.onclick = (e) => {
+      const id = chk.dataset.selectChange;
+      if (e.shiftKey && state.lastCheckedChangeId && pageIds.includes(state.lastCheckedChangeId)) {
+        const a = pageIds.indexOf(state.lastCheckedChangeId);
+        const b = pageIds.indexOf(id);
+        const [lo, hi] = a <= b ? [a, b] : [b, a];
+        for (let i = lo; i <= hi; i++) {
+          if (chk.checked) state.selectedChangeIds.add(pageIds[i]);
+          else state.selectedChangeIds.delete(pageIds[i]);
+        }
+      } else if (chk.checked) {
+        state.selectedChangeIds.add(id);
+      } else {
+        state.selectedChangeIds.delete(id);
+      }
+      state.lastCheckedChangeId = id;
+      renderChangesListSection(panel);
+    };
+  }
+
+  for (const btn of $$("[data-revert-single]", host)) {
+    btn.onclick = () => {
+      if (!baselineEntry) return;
+      const item = allChanges.find((it) => it.id === btn.dataset.revertSingle);
+      if (!item) return;
+      applySelectiveRevertItems(baselineEntry, [item]);
+    };
+  }
+
+  for (const btn of $$("[data-changes-page]", host)) {
+    btn.onclick = () => {
+      const targetPage = Number(btn.dataset.changesPage);
+      if (!Number.isInteger(targetPage) || targetPage < 1 || targetPage > paged.totalPages) return;
+      state.changesPage = targetPage;
+      state.lastCheckedChangeId = null;
+      syncUrlParams({ push: true });
+      renderChangesListSection(panel);
+      panel.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+  }
+}
+
+function renderChangesTab(panel) {
+  state.savedBackups = loadSavedBackups();
+  const { baselineEntry, diff } = getLiveChangesState();
+  const allChanges = diff.items;
+  const baselineMeta = baselineEntry
+    ? `Comparing live mouse flash against <strong>${esc(baselineEntry.name)}</strong> (${esc(
+        formatLocalTimestamp(baselineEntry.createdAt)
+      )}${formatRelativeTime(baselineEntry.createdAt) ? ` · ${esc(formatRelativeTime(baselineEntry.createdAt))}` : ""}).`
+    : `No saved backup exists for this mouse yet.`;
+
+  panel.innerHTML = `
+    <div class="stack-lg">
+      <div class="card stack-lg" style="gap:14px">
+        <div class="card-head" style="margin-bottom:0">
+          <div>
+            <h3>Changes Since Latest Backup</h3>
+            <p class="card-sub">${baselineMeta}</p>
+          </div>
+          <span class="storage-pill" id="changes-count-pill">
+            ${
+              allChanges.length === 0
+                ? "In sync with latest backup"
+                : `${allChanges.length} ${allChanges.length === 1 ? "change" : "changes"} across ${diff.changedSectorCount} ${
+                    diff.changedSectorCount === 1 ? "sector" : "sectors"
+                  }`
+            }
+          </span>
+        </div>
+
+        <div class="backup-view-row">
+          <div class="btn-row">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              id="btn-revert-all-changes"
+              ${state.busy || !baselineEntry || allChanges.length === 0 ? "disabled" : ""}
+            >
+              Revert All (${allChanges.length})
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-changes-snapshot" ${state.busy ? "disabled" : ""}>
+              Save Snapshot Now
+            </button>
+          </div>
+          <button type="button" class="link-btn" id="btn-changes-open-backups" style="font-size:12.5px">
+            View all backups (${state.savedBackups.length}) →
+          </button>
+        </div>
+
+        <div class="backup-toolbar">
+          <div class="backup-search-wrap">
+            <span class="backup-search-icon" aria-hidden="true">⌕</span>
+            <input
+              type="search"
+              id="changes-search-input"
+              class="backup-search-input"
+              placeholder="Filter changes (slot, DPI, polling, button, G-Shift, LED)…"
+              value="${esc(state.changesQuery)}"
+              autocomplete="off"
+            />
+            <button
+              type="button"
+              id="btn-changes-search-clear"
+              class="backup-search-clear"
+              aria-label="Clear search"
+              ${state.changesQuery ? "" : "hidden"}
+            >×</button>
+          </div>
+
+          <label class="backup-toolbar-select">
+            <span>Per page</span>
+            <select id="changes-page-size">
+              ${BACKUP_PAGE_SIZES.map(
+                (sz) => `<option value="${sz}" ${state.changesPageSize === sz ? "selected" : ""}>${sz}</option>`
+              ).join("")}
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <div id="changes-dynamic-host" class="stack-lg" style="gap:12px"></div>
+    </div>
+  `;
+
+  $("#btn-revert-all-changes", panel).onclick = () => {
+    const latest = getLiveChangesState();
+    if (!latest.baselineEntry || latest.diff.items.length === 0) return;
+    confirmAndApplyBackup(latest.baselineEntry.backup, {
+      title: "Revert All Changes to Latest Backup",
+      label: latest.baselineEntry.name,
+      confirmLabel: `Revert All (${latest.diff.items.length})`,
+    });
+  };
+
+  $("#btn-changes-snapshot", panel).onclick = () => openSnapshotNowModal();
+  $("#btn-changes-open-backups", panel).onclick = () => setActiveTab("backups");
+
+  const searchInput = $("#changes-search-input", panel);
+  const searchClear = $("#btn-changes-search-clear", panel);
+  searchInput.oninput = () => {
+    state.changesQuery = searchInput.value;
+    state.changesPage = 1;
+    searchClear.hidden = !state.changesQuery;
+    syncUrlParams({ push: false });
+    renderChangesListSection(panel);
+  };
+  searchClear.onclick = () => {
+    state.changesQuery = "";
+    state.changesPage = 1;
+    searchInput.value = "";
+    searchClear.hidden = true;
+    searchInput.focus();
+    syncUrlParams({ push: false });
+    renderChangesListSection(panel);
+  };
+
+  $("#changes-page-size", panel).onchange = (e) => {
+    state.changesPageSize = Number(e.target.value);
+    state.changesPage = 1;
+    syncUrlParams({ push: false });
+    renderChangesListSection(panel);
+  };
+
+  renderChangesListSection(panel);
+}
+
+// ---------------------------------------------------------------- TAB 6: BACKUPS (Full g502-hub JSON Store)
+
+function renderBackupsListSection(panel, { offline = !state.connected } = {}) {
+  state.savedBackups = loadSavedBackups();
+  pruneSelectedBackups();
+  updateTabBadges();
+
+  const allEntries = state.savedBackups;
   const curDevId = state.dev?.deviceId ?? null;
-  const { savedBytes, logBytes } = estimateStorageBreakdown();
+  const latestForMouse =
+    !offline && state.info
+      ? getLatestBackupForDevice(allEntries, { deviceId: curDevId, sectorSize: state.info.sectorSize })
+      : null;
+  const storageBytes = estimateBackupStorageBytes();
 
   const storagePill = $("#backups-storage-pill", panel);
   if (storagePill) {
-    storagePill.textContent = `${state.savedBackups.length} saved (${formatByteSize(savedBytes)}) · ${state.changeLog.length} log patches (${formatByteSize(logBytes)})`;
-  }
-  const savedTabBtn = $('[data-backup-view="saved"]', panel);
-  if (savedTabBtn) savedTabBtn.textContent = `Saved Backups (${state.savedBackups.length})`;
-  const logTabBtn = $('[data-backup-view="log"]', panel);
-  if (logTabBtn) logTabBtn.textContent = `Change Log (${state.changeLog.length})`;
-  const clearLogBtn = $("#btn-clear-changelog", panel);
-  if (clearLogBtn) {
-    clearLogBtn.disabled = state.changeLog.length === 0;
-    clearLogBtn.textContent = `Clear Log (${state.changeLog.length})`;
+    storagePill.textContent = `${allEntries.length} ${allEntries.length === 1 ? "backup" : "backups"} (${formatByteSize(storageBytes)})`;
   }
 
   const filteredEntries = filterRecords(allEntries, {
     query: state.backupQuery,
-    source: isLog ? "all" : state.backupSource,
+    source: state.backupSource,
     deviceId: curDevId,
-    deviceOnly: state.backupFilterDeviceOnly,
+    deviceOnly: !offline && state.backupFilterDeviceOnly,
   });
 
   const paged = paginateBackups(filteredEntries, {
@@ -3009,19 +3671,27 @@ function renderBackupsListSection(panel) {
     filteredEntries.length > 0 && filteredEntries.every((e) => state.selectedBackupIds.has(e.id));
 
   const hasActiveFilter =
-    Boolean(state.backupQuery.trim()) || (!isLog && state.backupSource !== "all") || state.backupFilterDeviceOnly;
+    Boolean(state.backupQuery.trim()) || state.backupSource !== "all" || (!offline && state.backupFilterDeviceOnly);
 
+  // Selected-item actions placed on the LEFT right next to selection checkbox
   const selectBarHtml =
     filteredEntries.length > 0 || selectedCount > 0
       ? `
         <div class="backup-select-bar ${selectedCount > 0 ? "has-selection" : ""}">
-          <div class="btn-row" style="gap:10px">
+          <div class="backup-select-left">
             <label class="backup-check-label">
               <input type="checkbox" id="chk-select-backup-page" ${allOnPageSelected ? "checked" : ""} ${
         pageIds.length === 0 ? "disabled" : ""
       } />
               <span>${selectedCount > 0 ? `${selectedCount} selected` : "Select page"}</span>
             </label>
+            ${
+              selectedCount > 0
+                ? `<button type="button" class="btn btn-danger-ghost btn-sm" id="btn-bulk-delete">
+                    Delete (${selectedCount})
+                  </button>`
+                : ""
+            }
             ${
               allOnPageSelected && filteredEntries.length > pageIds.length && !allMatchingSelected
                 ? `<button type="button" class="link-btn" id="btn-select-all-matching" style="font-size:12px">
@@ -3032,25 +3702,15 @@ function renderBackupsListSection(panel) {
             ${
               selectedCount > 0
                 ? `<button type="button" class="link-btn" id="btn-clear-selection" style="font-size:12px;color:var(--text-2)">
-                    Clear selection
+                    Clear
                   </button>`
                 : ""
             }
           </div>
 
-          <div class="btn-row">
-            ${
-              selectedCount > 0
-                ? `
-                  <button type="button" class="btn btn-danger-ghost btn-sm" id="btn-bulk-delete">
-                    Delete (${selectedCount})
-                  </button>
-                `
-                : `<span class="pagination-info">Showing ${paged.from}–${paged.to} of ${paged.totalItems}${
-                    hasActiveFilter ? ` matching (${allEntries.length} total)` : ""
-                  }</span>`
-            }
-          </div>
+          <span class="pagination-info">Showing ${paged.from}–${paged.to} of ${paged.totalItems}${
+        hasActiveFilter ? ` matching (${allEntries.length} total)` : ""
+      }</span>
         </div>
       `
       : "";
@@ -3061,117 +3721,49 @@ function renderBackupsListSection(panel) {
         <div class="backup-empty">
           ${
             allEntries.length === 0
-              ? isLog
-                ? `<strong>No changes logged yet.</strong><br />
-                   Every saved edit automatically appends a compact byte-run patch here so you can inspect diffs, revert to any step, or promote a point to a permanent Saved Backup.`
-                : `<strong>No saved backups in this browser yet.</strong><br />
-                   An <code>Original (Pre-Edit)</code> backup is captured automatically before your first write. You can also click <strong>Snapshot Mouse Now</strong> or promote any entry from the <strong>Change Log</strong>.`
-              : `<strong>No ${isLog ? "change log entries" : "saved backups"} match your current search or filter.</strong><br />
+              ? `<strong>No saved backups in this browser yet.</strong><br />
+                 A full <code>g502-hub</code> JSON backup is captured automatically whenever you load the page with updated mouse settings. You can also import a <code>.json</code> backup file${
+                   offline ? " or connect your mouse to snapshot it." : " or click <strong>Snapshot Mouse Now</strong>."
+                 }`
+              : `<strong>No saved backups match your current search or filter.</strong><br />
                  <button type="button" class="link-btn" id="btn-reset-backup-filters" style="margin-top:6px">Clear search &amp; filters</button>`
           }
         </div>
       `
       : paged.items
           .map((entry) => {
-            const sizeMismatch = state.info && entry.sectorSize !== state.info.sectorSize;
-            const modelMismatch = Boolean(curDevId && entry.deviceId && entry.deviceId !== curDevId);
+            const sizeMismatch = !offline && state.info && entry.sectorSize !== state.info.sectorSize;
+            const modelMismatch = Boolean(!offline && curDevId && entry.deviceId && entry.deviceId !== curDevId);
             const isSelected = state.selectedBackupIds.has(entry.id);
+            const isLatestBaseline = Boolean(latestForMouse && latestForMouse.id === entry.id);
             const rel = formatRelativeTime(entry.createdAt);
             const abs = formatLocalTimestamp(entry.createdAt);
-
-            if (!isLog) {
-              const sourceClass = `is-${entry.source || "manual"}`;
-              const sourceLabel =
-                entry.source === "initial"
-                  ? "Original"
-                  : entry.source === "promoted"
-                  ? "From Log"
-                  : entry.source === "imported"
-                  ? "Imported"
-                  : "Manual";
-              return `
-                <article class="backup-item is-pinned ${isSelected ? "is-selected" : ""}" data-backup-id="${esc(entry.id)}">
-                  <div class="backup-item-head">
-                    <div class="backup-item-head-left">
-                      <input
-                        type="checkbox"
-                        class="backup-item-check"
-                        data-select-backup="${esc(entry.id)}"
-                        aria-label="Select backup ${esc(entry.name)}"
-                        ${isSelected ? "checked" : ""}
-                      />
-                      <div class="backup-badges">
-                        <span class="backup-kind ${sourceClass}">${sourceLabel}</span>
-                        <span class="backup-kind">${esc(entry.deviceName || "Logitech G502")}</span>
-                        ${sizeMismatch ? `<span class="backup-kind is-warn-tag">Sector size mismatch (${entry.sectorSize} B)</span>` : ""}
-                        ${!sizeMismatch && modelMismatch ? `<span class="backup-kind is-warn-tag">Different model (${esc(entry.deviceId)})</span>` : ""}
-                      </div>
-                    </div>
-                    <span class="backup-time" title="${esc(entry.createdAt)}">${esc(abs)}${rel ? ` (${esc(rel)})` : ""}</span>
-                  </div>
-
-                  <div>
-                    <div class="backup-title">${esc(entry.name)}</div>
-                    <div class="backup-summary">${esc(entry.summary)} · ${entry.sectorCount} sectors (${entry.sectorSize} B) · full <code>g502-hub</code> JSON</div>
-                  </div>
-
-                  <div class="backup-actions">
-                    <div class="btn-row">
-                      <button
-                        type="button"
-                        class="btn btn-primary btn-sm"
-                        data-apply-saved="${esc(entry.id)}"
-                        ${state.busy || sizeMismatch ? "disabled" : ""}
-                      >
-                        Apply to Mouse
-                      </button>
-                      <button type="button" class="btn btn-secondary btn-sm" data-download-saved="${esc(entry.id)}">
-                        Download (.json)
-                      </button>
-                    </div>
-                    <div class="btn-row">
-                      <button type="button" class="btn btn-ghost btn-sm" data-rename-saved="${esc(entry.id)}">
-                        Rename
-                      </button>
-                      <button type="button" class="btn btn-ghost btn-sm" data-delete-saved="${esc(entry.id)}">
-                        Delete
-                      </button>
-                    </div>
-                  </div>
-                </article>
-              `;
-            }
-
-            // Change Log patch card
-            const diffChips = Array.isArray(entry.changes) && entry.changes.length > 0
-              ? `<div class="diff-pills">${entry.changes
-                  .slice(0, 8)
-                  .map((c) => `<span class="diff-pill">${esc(c)}</span>`)
-                  .join("")}${
-                  entry.changes.length > 8
-                    ? `<span class="diff-pill">+${entry.changes.length - 8} more</span>`
-                    : ""
-                }</div>`
-              : "";
-            const patchMeta =
-              entry.changedBytes > 0
-                ? `${entry.changedBytes} B delta (${entry.changedSectors} ${entry.changedSectors === 1 ? "sector" : "sectors"})`
-                : "matches anchor";
+            const sourceClass = `is-${entry.source || "manual"}`;
+            const sourceLabel =
+              entry.source === "initial"
+                ? "Initial Load"
+                : entry.source === "load"
+                ? "On Load"
+                : entry.source === "imported"
+                ? "Imported"
+                : entry.source === "promoted"
+                ? "Saved"
+                : "Manual";
 
             return `
-              <article class="backup-item ${isSelected ? "is-selected" : ""}" data-backup-id="${esc(entry.id)}">
+              <article class="backup-item is-pinned ${isSelected ? "is-selected" : ""}" data-backup-id="${esc(entry.id)}">
                 <div class="backup-item-head">
                   <div class="backup-item-head-left">
                     <input
                       type="checkbox"
                       class="backup-item-check"
                       data-select-backup="${esc(entry.id)}"
-                      aria-label="Select change log entry ${esc(entry.label)}"
+                      aria-label="Select backup ${esc(entry.name)}"
                       ${isSelected ? "checked" : ""}
                     />
                     <div class="backup-badges">
-                      <span class="backup-kind is-auto">Patch</span>
-                      <span class="backup-kind is-patch-tag">${esc(patchMeta)}</span>
+                      <span class="backup-kind ${sourceClass}">${sourceLabel}</span>
+                      ${isLatestBaseline ? `<span class="backup-kind is-latest-tag">Latest Baseline</span>` : ""}
                       <span class="backup-kind">${esc(entry.deviceName || "Logitech G502")}</span>
                       ${sizeMismatch ? `<span class="backup-kind is-warn-tag">Sector size mismatch (${entry.sectorSize} B)</span>` : ""}
                       ${!sizeMismatch && modelMismatch ? `<span class="backup-kind is-warn-tag">Different model (${esc(entry.deviceId)})</span>` : ""}
@@ -3181,9 +3773,16 @@ function renderBackupsListSection(panel) {
                 </div>
 
                 <div>
-                  <div class="backup-title">${esc(entry.label)}</div>
-                  <div class="backup-summary">${esc(entry.summary)}</div>
-                  ${diffChips}
+                  <button
+                    type="button"
+                    class="backup-title-btn"
+                    data-rename-saved="${esc(entry.id)}"
+                    title="Click to rename backup"
+                  >
+                    <span>${esc(entry.name)}</span>
+                    <span class="backup-title-edit-hint">✎ Rename</span>
+                  </button>
+                  <div class="backup-summary">${esc(entry.summary)} · ${entry.sectorCount} sectors (${entry.sectorSize} B) · full <code>g502-hub</code> JSON</div>
                 </div>
 
                 <div class="backup-actions">
@@ -3191,20 +3790,21 @@ function renderBackupsListSection(panel) {
                     <button
                       type="button"
                       class="btn btn-primary btn-sm"
-                      data-revert-log="${esc(entry.id)}"
-                      ${state.busy || sizeMismatch ? "disabled" : ""}
+                      data-apply-saved="${esc(entry.id)}"
+                      ${offline || state.busy || sizeMismatch ? "disabled" : ""}
+                      title="${offline ? "Connect your mouse to apply this backup" : "Apply this backup to mouse onboard memory"}"
                     >
-                      Revert to Here
+                      Apply to Mouse
                     </button>
-                    <button type="button" class="btn btn-secondary btn-sm" data-promote-log="${esc(entry.id)}">
-                      Save as Backup…
-                    </button>
-                    <button type="button" class="btn btn-ghost btn-sm" data-download-log="${esc(entry.id)}">
+                    <button type="button" class="btn btn-secondary btn-sm" data-download-saved="${esc(entry.id)}">
                       Download (.json)
                     </button>
                   </div>
                   <div class="btn-row">
-                    <button type="button" class="btn btn-ghost btn-sm" data-delete-log="${esc(entry.id)}">
+                    <button type="button" class="btn btn-ghost btn-sm" data-rename-saved="${esc(entry.id)}">
+                      Rename
+                    </button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-delete-saved="${esc(entry.id)}">
                       Delete
                     </button>
                   </div>
@@ -3260,7 +3860,7 @@ function renderBackupsListSection(panel) {
       } else {
         for (const id of pageIds) state.selectedBackupIds.delete(id);
       }
-      renderBackupsListSection(panel);
+      renderBackupsListSection(panel, { offline });
     };
   }
 
@@ -3268,7 +3868,7 @@ function renderBackupsListSection(panel) {
   if (selectAllMatchingBtn) {
     selectAllMatchingBtn.onclick = () => {
       for (const e of filteredEntries) state.selectedBackupIds.add(e.id);
-      renderBackupsListSection(panel);
+      renderBackupsListSection(panel, { offline });
     };
   }
 
@@ -3277,7 +3877,7 @@ function renderBackupsListSection(panel) {
     clearSelBtn.onclick = () => {
       state.selectedBackupIds.clear();
       state.lastCheckedBackupId = null;
-      renderBackupsListSection(panel);
+      renderBackupsListSection(panel, { offline });
     };
   }
 
@@ -3289,7 +3889,7 @@ function renderBackupsListSection(panel) {
       state.backupFilterDeviceOnly = false;
       state.backupPage = 1;
       syncUrlParams({ push: false });
-      renderBackupsTab(panel);
+      renderBackupsTab(panel, { offline });
     };
   }
 
@@ -3298,12 +3898,11 @@ function renderBackupsListSection(panel) {
     bulkDeleteBtn.onclick = () => {
       const count = selectedEntries.length;
       if (count === 0) return;
-      const noun = isLog ? (count === 1 ? "log entry" : "log entries") : count === 1 ? "saved backup" : "saved backups";
       showModal(
         `
-          <h3>Delete ${count} Selected ${isLog ? (count === 1 ? "Log Entry" : "Log Entries") : count === 1 ? "Saved Backup" : "Saved Backups"}?</h3>
+          <h3>Delete ${count} Selected ${count === 1 ? "Saved Backup" : "Saved Backups"}?</h3>
           <p style="color:var(--text-1);margin:8px 0 14px">
-            Permanently remove <strong>${count}</strong> selected ${noun} from browser storage?
+            Permanently remove <strong>${count}</strong> selected ${count === 1 ? "backup" : "backups"} from browser storage?
           </p>
           <div class="btn-row" style="justify-content:flex-end">
             <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
@@ -3313,19 +3912,13 @@ function renderBackupsListSection(panel) {
         (dialog, close) => {
           $("#modal-cancel", dialog).onclick = close;
           $("#modal-confirm", dialog).onclick = () => {
-            if (isLog) {
-              const { entries, removedCount } = deleteChangeLogEntries(state.selectedBackupIds);
-              state.changeLog = entries;
-              toast(`Deleted ${removedCount} change log ${removedCount === 1 ? "entry" : "entries"}.`, "info", 2600);
-            } else {
-              const { entries, removedCount } = deleteSavedBackups(state.selectedBackupIds);
-              state.savedBackups = entries;
-              toast(`Deleted ${removedCount} saved ${removedCount === 1 ? "backup" : "backups"}.`, "info", 2600);
-            }
+            const { entries, removedCount } = deleteSavedBackups(state.selectedBackupIds);
+            state.savedBackups = entries;
             state.selectedBackupIds.clear();
             state.lastCheckedBackupId = null;
             close();
-            renderBackupsListSection(panel);
+            toast(`Deleted ${removedCount} saved ${removedCount === 1 ? "backup" : "backups"}.`, "info", 2600);
+            renderBackupsListSection(panel, { offline });
           };
         }
       );
@@ -3349,7 +3942,7 @@ function renderBackupsListSection(panel) {
         state.selectedBackupIds.delete(id);
       }
       state.lastCheckedBackupId = id;
-      renderBackupsListSection(panel);
+      renderBackupsListSection(panel, { offline });
     };
   }
 
@@ -3360,12 +3953,11 @@ function renderBackupsListSection(panel) {
       state.backupPage = targetPage;
       state.lastCheckedBackupId = null;
       syncUrlParams({ push: true });
-      renderBackupsListSection(panel);
+      renderBackupsListSection(panel, { offline });
       panel.scrollIntoView({ behavior: "smooth", block: "start" });
     };
   }
 
-  // Saved Backups per-card actions
   const findSaved = (id) => state.savedBackups.find((e) => e.id === id);
 
   for (const btn of $$("[data-apply-saved]", host)) {
@@ -3413,7 +4005,7 @@ function renderBackupsListSection(panel) {
           state.savedBackups = entries;
           close();
           toast(`Renamed backup to "${val}"`, "success", 2200);
-          renderBackupsListSection(panel);
+          renderBackupsListSection(panel, { offline });
         },
       });
     };
@@ -3441,133 +4033,52 @@ function renderBackupsListSection(panel) {
             state.selectedBackupIds.delete(entry.id);
             close();
             toast("Deleted saved backup.", "info", 2200);
-            renderBackupsListSection(panel);
+            renderBackupsListSection(panel, { offline });
           };
         }
       );
     };
   }
-
-  // Change Log per-card actions
-  for (const btn of $$("[data-revert-log]", host)) {
-    btn.onclick = () => {
-      const rec = reconstructChangeLogBackup(btn.dataset.revertLog);
-      if (!rec) {
-        toast("Could not reconstruct change log snapshot.", "error");
-        return;
-      }
-      confirmAndApplyBackup(rec.backup, {
-        title: "Revert Mouse to Change Log Point",
-        label: rec.entry.label,
-      });
-    };
-  }
-
-  for (const btn of $$("[data-promote-log]", host)) {
-    btn.onclick = () => {
-      const id = btn.dataset.promoteLog;
-      const entry = state.changeLog.find((e) => e.id === id);
-      if (!entry) return;
-      promptNameModal({
-        title: "Save Change Log Point as Backup",
-        description: `Creates a permanent, standalone <code>g502-hub</code> JSON backup in <strong>Saved Backups</strong> that will never be auto-pruned.`,
-        placeholder: "e.g. Daily Desktop or FPS Preset",
-        initialValue: entry.label,
-        confirmLabel: "Save Backup",
-        onSubmit: (val, close) => {
-          try {
-            const { entry: saved, entries } = promoteChangeLogToBackup(id, { name: val || entry.label });
-            state.savedBackups = entries;
-            close();
-            toast(`Saved "${saved.name}" to Saved Backups!`, "success", 3200);
-            renderBackupsListSection(panel);
-          } catch (err) {
-            toast(`Failed to save backup: ${err.message}`, "error");
-          }
-        },
-      });
-    };
-  }
-
-  for (const btn of $$("[data-download-log]", host)) {
-    btn.onclick = () => {
-      const rec = reconstructChangeLogBackup(btn.dataset.downloadLog);
-      if (!rec) {
-        toast("Could not reconstruct change log snapshot.", "error");
-        return;
-      }
-      const stamp = String(rec.entry.createdAt || new Date().toISOString())
-        .slice(0, 19)
-        .replace(/[:T]/g, "-");
-      const slug = (rec.entry.deviceName || "g502").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-      downloadJson(`${slug}-log-${stamp}.json`, rec.backup);
-      toast(`Downloaded full g502-hub backup (${rec.entry.sectorCount} sectors)`, "success");
-    };
-  }
-
-  for (const btn of $$("[data-delete-log]", host)) {
-    btn.onclick = () => {
-      const id = btn.dataset.deleteLog;
-      state.changeLog = deleteChangeLogEntry(id);
-      state.selectedBackupIds.delete(id);
-      toast("Removed change log entry.", "info", 2000);
-      renderBackupsListSection(panel);
-    };
-  }
 }
 
-function renderBackupsTab(panel) {
+function renderBackupsTab(panel, { offline = !state.connected } = {}) {
   state.savedBackups = loadSavedBackups();
-  state.changeLog = loadChangeLog().entries;
   pruneSelectedBackups();
-  updateBackupsTabBadge();
+  updateTabBadges();
 
-  const isLog = state.backupView === "log";
-  const combinedDevices = new Set(
-    [...state.savedBackups, ...state.changeLog].map((e) => e.deviceId).filter(Boolean)
-  );
-  const hasMultipleDevices = combinedDevices.size > 1;
-  const { savedBytes, logBytes } = estimateStorageBreakdown();
+  const distinctDevices = new Set(state.savedBackups.map((e) => e.deviceId).filter(Boolean));
+  const hasMultipleDevices = !offline && distinctDevices.size > 1;
+  const storageBytes = estimateBackupStorageBytes();
 
   panel.innerHTML = `
     <div class="stack-lg">
       <div class="card stack-lg" style="gap:14px">
         <div class="card-head" style="margin-bottom:0">
           <div>
-            <h3>Saved Backups &amp; Change Log</h3>
+            <h3>Saved Backups</h3>
             <p class="card-sub">
-              <strong>Saved Backups</strong> keep permanent full <code>g502-hub</code> JSON dumps; <strong>Change Log</strong> records compact byte-run patches after every save.
+              Full <code>g502-hub</code> JSON backups captured automatically on page load when settings differ, plus manual snapshots and imported files.
             </p>
           </div>
           <span class="storage-pill" id="backups-storage-pill">
-            ${state.savedBackups.length} saved (${formatByteSize(savedBytes)}) · ${state.changeLog.length} log patches (${formatByteSize(logBytes)})
+            ${state.savedBackups.length} ${state.savedBackups.length === 1 ? "backup" : "backups"} (${formatByteSize(storageBytes)})
           </span>
         </div>
 
         <div class="backup-view-row">
-          <div class="segmented" role="tablist" aria-label="Backup view">
-            <button type="button" class="seg-btn ${!isLog ? "is-active" : ""}" data-backup-view="saved">
-              Saved Backups (${state.savedBackups.length})
-            </button>
-            <button type="button" class="seg-btn ${isLog ? "is-active" : ""}" data-backup-view="log">
-              Change Log (${state.changeLog.length})
-            </button>
-          </div>
-
           <div class="btn-row">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-snapshot-now" ${state.busy ? "disabled" : ""}>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              id="btn-snapshot-now"
+              ${offline || state.busy ? "disabled" : ""}
+              title="${offline ? "Connect your mouse to create a live snapshot" : "Read all onboard sectors and save a named backup"}"
+            >
               Snapshot Mouse Now
             </button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-import-backup-file" ${state.busy ? "disabled" : ""}>
               Import Backup (.json)…
             </button>
-            ${
-              isLog
-                ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-clear-changelog" ${state.changeLog.length === 0 ? "disabled" : ""}>
-                    Clear Log (${state.changeLog.length})
-                  </button>`
-                : ""
-            }
           </div>
         </div>
 
@@ -3578,11 +4089,7 @@ function renderBackupsTab(panel) {
               type="search"
               id="backup-search-input"
               class="backup-search-input"
-              placeholder="${
-                isLog
-                  ? "Search change log (diff, DPI, Hz, button, slot, date)…"
-                  : "Search saved backups (name, DPI, Hz, slot, model, date)…"
-              }"
+              placeholder="Search saved backups (name, DPI, Hz, slot, model, date)…"
               value="${esc(state.backupQuery)}"
               autocomplete="off"
             />
@@ -3595,20 +4102,15 @@ function renderBackupsTab(panel) {
             >×</button>
           </div>
 
-          ${
-            !isLog
-              ? `<label class="backup-toolbar-select">
-                  <span>Source</span>
-                  <select id="backup-source-filter">
-                    <option value="all" ${state.backupSource === "all" ? "selected" : ""}>All sources</option>
-                    <option value="initial" ${state.backupSource === "initial" ? "selected" : ""}>Original</option>
-                    <option value="manual" ${state.backupSource === "manual" ? "selected" : ""}>Manual</option>
-                    <option value="promoted" ${state.backupSource === "promoted" ? "selected" : ""}>From Log</option>
-                    <option value="imported" ${state.backupSource === "imported" ? "selected" : ""}>Imported</option>
-                  </select>
-                </label>`
-              : ""
-          }
+          <label class="backup-toolbar-select">
+            <span>Source</span>
+            <select id="backup-source-filter">
+              <option value="all" ${state.backupSource === "all" ? "selected" : ""}>All sources</option>
+              <option value="load" ${state.backupSource === "load" || state.backupSource === "initial" ? "selected" : ""}>On Load</option>
+              <option value="manual" ${state.backupSource === "manual" ? "selected" : ""}>Manual</option>
+              <option value="imported" ${state.backupSource === "imported" ? "selected" : ""}>Imported</option>
+            </select>
+          </label>
 
           <label class="backup-toolbar-select">
             <span>Per page</span>
@@ -3636,54 +4138,11 @@ function renderBackupsTab(panel) {
     </div>
   `;
 
-  for (const btn of $$("[data-backup-view]", panel)) {
-    btn.onclick = () => {
-      const nextView = btn.dataset.backupView;
-      if (nextView === state.backupView) return;
-      state.backupView = nextView;
-      state.backupPage = 1;
-      state.selectedBackupIds.clear();
-      state.lastCheckedBackupId = null;
-      syncUrlParams({ push: true });
-      renderBackupsTab(panel);
-    };
-  }
-
   $("#btn-snapshot-now", panel).onclick = () => {
-    if (!state.dev || state.busy) return;
-    const defaultLabel = `${state.name || state.dev.model} · ${new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
-    promptNameModal({
-      title: "Create Saved Backup Snapshot",
-      description: `Reads all onboard & ROM sectors directly from your mouse and stores a permanent <code>g502-hub</code> JSON backup.`,
-      placeholder: "e.g. Daily Desktop or CS2 Config",
-      initialValue: defaultLabel,
-      confirmLabel: "Snapshot Now",
-      onSubmit: async (val, close) => {
-        state.busy = true;
-        try {
-          const doc = await state.dev.dumpBackup();
-          state.latestBackupDoc = doc;
-          const { entry, entries } = saveBackupEntry({
-            backup: doc,
-            deviceId: state.dev.deviceId,
-            deviceName: state.name || state.dev.model || doc.name,
-            source: "manual",
-            name: val || defaultLabel,
-            dedupeWithLatest: false,
-          });
-          state.savedBackups = entries;
-          state.backupView = "saved";
-          state.backupPage = 1;
-          syncUrlParams({ push: false });
-          close();
-          toast(`Saved "${entry.name}" (${entry.sectorCount} sectors) to Saved Backups!`, "success");
-        } catch (err) {
-          close();
-          toast(`Snapshot failed: ${err.message}`, "error");
-        } finally {
-          state.busy = false;
-          renderBackupsTab(panel);
-        }
+    openSnapshotNowModal({
+      onSaved: () => {
+        state.backupPage = 1;
+        syncUrlParams({ push: false });
       },
     });
   };
@@ -3710,13 +4169,12 @@ function renderBackupsTab(panel) {
         dedupeWithLatest: false,
       });
       state.savedBackups = entries;
-      state.backupView = "saved";
       state.backupPage = 1;
       syncUrlParams({ push: false });
-      updateBackupsTabBadge();
-      renderBackupsTab(panel);
+      updateTabBadges();
+      renderBackupsTab(panel, { offline });
       toast(`Imported "${entry.name}" into Saved Backups!`, "success", 4000);
-      if (entry && state.info && entry.sectorSize === state.info.sectorSize) {
+      if (!offline && entry && state.info && entry.sectorSize === state.info.sectorSize) {
         confirmAndApplyBackup(entry.backup, {
           title: "Apply Imported Backup Now?",
           label: entry.name,
@@ -3727,38 +4185,6 @@ function renderBackupsTab(panel) {
     }
   };
 
-  const clearLogBtn = $("#btn-clear-changelog", panel);
-  if (clearLogBtn) {
-    clearLogBtn.onclick = () => {
-      const count = state.changeLog.length;
-      showModal(
-        `
-          <h3>Clear Change Log?</h3>
-          <p style="color:var(--text-1);margin:8px 0 14px">
-            Remove all <strong>${count}</strong> patch entries from the Change Log?
-            Your permanent <strong>Saved Backups</strong> will not be touched.
-          </p>
-          <div class="btn-row" style="justify-content:flex-end">
-            <button type="button" class="btn btn-ghost" id="modal-cancel">Cancel</button>
-            <button type="button" class="btn btn-primary" id="modal-confirm">Clear Log</button>
-          </div>
-        `,
-        (dialog, close) => {
-          $("#modal-cancel", dialog).onclick = close;
-          $("#modal-confirm", dialog).onclick = () => {
-            const { entries, removedCount } = clearChangeLog();
-            state.changeLog = entries;
-            state.selectedBackupIds.clear();
-            state.lastCheckedBackupId = null;
-            close();
-            toast(`Cleared ${removedCount} change log ${removedCount === 1 ? "entry" : "entries"}.`, "info");
-            renderBackupsListSection(panel);
-          };
-        }
-      );
-    };
-  }
-
   const searchInput = $("#backup-search-input", panel);
   const searchClear = $("#btn-backup-search-clear", panel);
   searchInput.oninput = () => {
@@ -3766,7 +4192,7 @@ function renderBackupsTab(panel) {
     state.backupPage = 1;
     searchClear.hidden = !state.backupQuery;
     syncUrlParams({ push: false });
-    renderBackupsListSection(panel);
+    renderBackupsListSection(panel, { offline });
   };
   searchClear.onclick = () => {
     state.backupQuery = "";
@@ -3775,24 +4201,21 @@ function renderBackupsTab(panel) {
     searchClear.hidden = true;
     searchInput.focus();
     syncUrlParams({ push: false });
-    renderBackupsListSection(panel);
+    renderBackupsListSection(panel, { offline });
   };
 
-  const sourceSelect = $("#backup-source-filter", panel);
-  if (sourceSelect) {
-    sourceSelect.onchange = (e) => {
-      state.backupSource = e.target.value;
-      state.backupPage = 1;
-      syncUrlParams({ push: false });
-      renderBackupsListSection(panel);
-    };
-  }
+  $("#backup-source-filter", panel).onchange = (e) => {
+    state.backupSource = e.target.value;
+    state.backupPage = 1;
+    syncUrlParams({ push: false });
+    renderBackupsListSection(panel, { offline });
+  };
 
   $("#backup-page-size", panel).onchange = (e) => {
     state.backupPageSize = Number(e.target.value);
     state.backupPage = 1;
     syncUrlParams({ push: false });
-    renderBackupsListSection(panel);
+    renderBackupsListSection(panel, { offline });
   };
 
   const filterChk = $("#chk-backup-this-mouse", panel);
@@ -3801,11 +4224,11 @@ function renderBackupsTab(panel) {
       state.backupFilterDeviceOnly = e.target.checked;
       state.backupPage = 1;
       syncUrlParams({ push: false });
-      renderBackupsTab(panel);
+      renderBackupsTab(panel, { offline });
     };
   }
 
-  renderBackupsListSection(panel);
+  renderBackupsListSection(panel, { offline });
 }
 
 // ---------------------------------------------------------------- TAB 5: DIAGNOSTICS & SETUP
@@ -3975,9 +4398,37 @@ function initApp() {
   // Header controls
   $("#btn-connect").onclick = connectWebHid;
   $("#welcome-connect").onclick = connectWebHid;
+  $("#btn-offline-connect").onclick = connectWebHid;
   $("#btn-disconnect").onclick = () => disconnectDevice(false);
   $("#btn-save").onclick = () => saveChangesToMouse({ auto: false });
   $("#btn-revert").onclick = revertChanges;
+  $("#btn-undo").onclick = performUndo;
+
+  // Offline Backups entry from Welcome screen
+  $("#welcome-offline-backups").onclick = () => {
+    state.offlineBackupsOpen = true;
+    state.activeTab = "backups";
+    syncUrlParams({ push: true });
+    renderAll();
+  };
+  $("#btn-offline-back").onclick = () => {
+    state.offlineBackupsOpen = false;
+    state.activeTab = "sensitivity";
+    syncUrlParams({ push: true });
+    renderAll();
+  };
+
+  // Global Ctrl+Z / Cmd+Z undo shortcut for connected flash edits
+  window.addEventListener("keydown", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+    if (e.key.toLowerCase() !== "z") return;
+    if (!state.connected || state.busy || state.recordingKey || state.undoStack.length === 0) return;
+    if (isEditingTextInput()) return;
+    const modalBackdrop = $("#modal-backdrop");
+    if (modalBackdrop && !modalBackdrop.hidden) return;
+    e.preventDefault();
+    performUndo();
+  });
 
   const autoSaveChk = $("#chk-auto-save");
   if (autoSaveChk) {
@@ -4027,18 +4478,28 @@ function initApp() {
     btn.onclick = () => setActiveTab(btn.dataset.tab, { pushHistory: true });
   }
 
-  // Browser Back / Forward navigation syncs tab & Backups view/filters/page
+  // Browser Back / Forward navigation syncs tab & Changes / Backups filters/page
   window.addEventListener("popstate", () => {
     const view = parseUrlViewParams(location.search);
     state.activeTab = view.tab;
-    state.backupView = view.view;
-    state.backupQuery = view.query;
-    state.backupSource = view.source;
-    state.backupPage = view.page;
-    state.backupPageSize = view.pageSize;
-    state.backupFilterDeviceOnly = view.deviceOnly;
+    if (!state.connected) {
+      state.offlineBackupsOpen = view.tab === "backups";
+    }
+    if (view.tab === "changes") {
+      state.changesQuery = view.query;
+      state.changesPage = view.page;
+      state.changesPageSize = view.pageSize;
+    } else if (view.tab === "backups") {
+      state.backupQuery = view.query;
+      state.backupSource = view.source;
+      state.backupPage = view.page;
+      state.backupPageSize = view.pageSize;
+      state.backupFilterDeviceOnly = view.deviceOnly;
+    }
     state.selectedBackupIds.clear();
     state.lastCheckedBackupId = null;
+    state.selectedChangeIds.clear();
+    state.lastCheckedChangeId = null;
     state.recordingKey = false;
     renderAll();
   });
