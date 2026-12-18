@@ -393,7 +393,11 @@ export const LED_EFFECTS = Object.freeze({
   0x00: "off",
   0x01: "fixed",
   0x03: "cycle",
+  0x04: "wave",
   0x0a: "breathing",
+  0x0c: "custom",
+  0x0f: "pulsar-point",
+  0x10: "neutron-null",
 });
 
 export const LED_EFFECT_LABELS = Object.freeze({
@@ -401,30 +405,65 @@ export const LED_EFFECT_LABELS = Object.freeze({
   0x01: "Fixed",
   0x0a: "Breathing",
   0x03: "Color cycle",
+  0x04: "Color wave",
+  0x0f: "Pulsar Point",
+  0x10: "Neutron Null",
+  0x0c: "Custom animation",
 });
 
-function brightnessToIntensity(brightness) {
+export const WAVE_DIRECTIONS = Object.freeze({
+  0x01: "Horizontal",
+  0x06: "Reverse horizontal",
+});
+
+// Effects stored in slot 0 (all-LEDs slot) on 0x8071 / format-5 profiles (G502 X PLUS).
+export const ALL_SLOT_EFFECTS = new Set([0x04, 0x0c, 0x0f, 0x10]);
+
+// Standard G HUB inactivity timer presets (seconds; null encodes as 0xFFFF = Never).
+export const INACTIVITY_TIMER_OPTIONS = Object.freeze([
+  { label: "Never", seconds: null },
+  { label: "1 min", seconds: 60 },
+  { label: "2 min", seconds: 120 },
+  { label: "5 min", seconds: 300 },
+  { label: "10 min", seconds: 600 },
+  { label: "15 min", seconds: 900 },
+]);
+
+function brightnessToIntensity(brightness, layout8071 = false) {
   const b = Math.round(Number(brightness));
   if (!Number.isFinite(b) || b < 1 || b > 100) {
     throw new Error("brightness must be 1-100");
   }
+  if (layout8071) return b;
   return b === 100 ? 0 : b;
 }
 
 export class LedEffect {
-  constructor({ effect = 0x00, color = [0, 0, 0], periodMs = 0, intensity = 0, raw = new Uint8Array(0) } = {}) {
+  constructor({
+    effect = 0x00,
+    color = [0, 0, 0],
+    periodMs = 0,
+    intensity = 0,
+    direction = 0x01,
+    slot = 0,
+    layout8071 = false,
+    raw = new Uint8Array(0),
+  } = {}) {
     this.effect = effect & 0xff;
     this.color = [color[0] & 0xff, color[1] & 0xff, color[2] & 0xff];
     this.periodMs = periodMs & 0xffff;
-    this.intensity = intensity & 0xff; // 0 means 100%
+    this.intensity = intensity & 0xff; // 0 means 100% on 0x8070; 1-100 literal on 0x8071
+    this.direction = direction & 0xff;
+    this.slot = slot & 0xff;
+    this.layout8071 = Boolean(layout8071);
     this.raw = raw instanceof Uint8Array ? new Uint8Array(raw) : new Uint8Array(raw);
   }
 
-  static decode(rawInput) {
+  static decode(rawInput, { layout8071 = false } = {}) {
     const raw = rawInput instanceof Uint8Array ? new Uint8Array(rawInput) : new Uint8Array(rawInput);
     const effect = raw[0];
     if (effect === 0x01) {
-      return new LedEffect({ effect, color: [raw[1], raw[2], raw[3]], raw });
+      return new LedEffect({ effect, color: [raw[1], raw[2], raw[3]], layout8071, raw });
     }
     if (effect === 0x0a) {
       return new LedEffect({
@@ -432,6 +471,7 @@ export class LedEffect {
         color: [raw[1], raw[2], raw[3]],
         periodMs: (raw[4] << 8) | raw[5],
         intensity: raw[7],
+        layout8071,
         raw,
       });
     }
@@ -440,43 +480,130 @@ export class LedEffect {
         effect,
         periodMs: (raw[6] << 8) | raw[7],
         intensity: raw[8],
+        layout8071,
         raw,
       });
     }
-    return new LedEffect({ effect, raw });
+    if (effect === 0x04) {
+      return new LedEffect({
+        effect,
+        periodMs: (raw[10] << 8) | raw[7],
+        direction: raw[8] || 0x01,
+        intensity: raw[9],
+        layout8071,
+        raw,
+      });
+    }
+    if (effect === 0x0f || effect === 0x10) {
+      return new LedEffect({
+        effect,
+        periodMs: (raw[6] << 8) | raw[7],
+        intensity: raw[8],
+        layout8071,
+        raw,
+      });
+    }
+    if (effect === 0x0c) {
+      return new LedEffect({
+        effect,
+        slot: raw[1],
+        periodMs: (raw[6] << 8) | raw[7],
+        intensity: raw[8],
+        layout8071,
+        raw,
+      });
+    }
+    return new LedEffect({ effect, layout8071, raw });
   }
 
-  static off() {
-    return new LedEffect({ effect: 0x00 });
+  static for8071(effect) {
+    if (!effect) return LedEffect.off({ layout8071: true });
+    const keepRaw =
+      effect.raw.length === LED_BLOCK &&
+      effect.raw[0] === effect.effect &&
+      (effect.effect === 0x0c || effect.effect === 0x0a);
+    return new LedEffect({
+      effect: effect.effect,
+      color: effect.color,
+      periodMs: effect.periodMs,
+      intensity: effect.effect === 0x00 || effect.effect === 0x01 ? 0 : effect.brightness,
+      direction: effect.direction || 0x01,
+      slot: effect.slot ?? 0,
+      layout8071: true,
+      raw: keepRaw ? effect.raw : new Uint8Array(0),
+    });
   }
 
-  static fixed(color) {
-    return new LedEffect({ effect: 0x01, color });
+  static off({ layout8071 = false } = {}) {
+    return new LedEffect({ effect: 0x00, layout8071 });
   }
 
-  static breathing(color, periodMs = 8000, brightness = 100) {
+  static fixed(color, { layout8071 = false } = {}) {
+    return new LedEffect({ effect: 0x01, color, layout8071 });
+  }
+
+  static breathing(color, periodMs = 8000, brightness = 100, { layout8071 = false } = {}) {
     return new LedEffect({
       effect: 0x0a,
       color,
       periodMs,
-      intensity: brightnessToIntensity(brightness),
+      intensity: brightnessToIntensity(brightness, layout8071),
+      layout8071,
     });
   }
 
-  static cycle(periodMs = 8000, brightness = 100) {
+  static cycle(periodMs = 8000, brightness = 100, { layout8071 = false } = {}) {
     return new LedEffect({
       effect: 0x03,
       periodMs,
-      intensity: brightnessToIntensity(brightness),
+      intensity: brightnessToIntensity(brightness, layout8071),
+      layout8071,
+    });
+  }
+
+  static wave(periodMs = 5000, direction = 0x01, brightness = 100, { layout8071 = true } = {}) {
+    return new LedEffect({
+      effect: 0x04,
+      periodMs,
+      direction,
+      intensity: brightnessToIntensity(brightness, layout8071),
+      layout8071,
+    });
+  }
+
+  static pulsarPoint(frameMs = 32, brightness = 100, { layout8071 = true } = {}) {
+    return new LedEffect({
+      effect: 0x0f,
+      periodMs: frameMs,
+      intensity: brightnessToIntensity(brightness, layout8071),
+      layout8071,
+    });
+  }
+
+  static neutronNull(frameMs = 32, brightness = 100, { layout8071 = true } = {}) {
+    return new LedEffect({
+      effect: 0x10,
+      periodMs: frameMs,
+      intensity: brightnessToIntensity(brightness, layout8071),
+      layout8071,
     });
   }
 
   get brightness() {
-    return this.intensity === 0 ? 100 : this.intensity;
+    const v = this.intensity & 0xff;
+    return v === 0 ? 100 : Math.min(100, Math.max(1, v));
   }
 
   get hexColor() {
     return "#" + bytesToHex(this.color);
+  }
+
+  _encodedIntensity() {
+    if (this.layout8071) {
+      const v = this.intensity & 0xff;
+      return v === 0 ? 100 : Math.min(100, Math.max(1, v));
+    }
+    return this.intensity & 0xff;
   }
 
   encode() {
@@ -488,17 +615,29 @@ export class LedEffect {
       out[1] = this.color[0];
       out[2] = this.color[1];
       out[3] = this.color[2];
+      if (this.layout8071 && !same) {
+        out[4] = 0x02; // G HUB format-5 fixed ramp marker
+      }
     } else if (this.effect === 0x0a) {
       out[1] = this.color[0];
       out[2] = this.color[1];
       out[3] = this.color[2];
       out[4] = (this.periodMs >> 8) & 0xff;
       out[5] = this.periodMs & 0xff;
-      out[7] = this.intensity;
+      out[7] = this._encodedIntensity();
     } else if (this.effect === 0x03) {
       out[6] = (this.periodMs >> 8) & 0xff;
       out[7] = this.periodMs & 0xff;
-      out[8] = this.intensity;
+      out[8] = this._encodedIntensity();
+    } else if (this.effect === 0x04) {
+      out[7] = this.periodMs & 0xff;
+      out[8] = this.direction & 0xff;
+      out[9] = this._encodedIntensity();
+      out[10] = (this.periodMs >> 8) & 0xff;
+    } else if (this.effect === 0x0f || this.effect === 0x10) {
+      out[6] = (this.periodMs >> 8) & 0xff;
+      out[7] = this.periodMs & 0xff;
+      out[8] = this._encodedIntensity();
     }
     return out;
   }
@@ -508,6 +647,17 @@ export class LedEffect {
     if (this.effect === 0x01) return `${name} ${this.hexColor}`;
     if (this.effect === 0x0a) return `${name} ${this.hexColor} ${this.periodMs} ms ${this.brightness}%`;
     if (this.effect === 0x03) return `${name} ${this.periodMs} ms ${this.brightness}%`;
+    if (this.effect === 0x04) {
+      const dir = WAVE_DIRECTIONS[this.direction] ?? `dir-${this.direction}`;
+      return `${name} ${this.periodMs} ms ${dir} ${this.brightness}%`;
+    }
+    if (this.effect === 0x0f || this.effect === 0x10) {
+      const rate = this.periodMs ? `${this.periodMs} ms ` : "";
+      return `${name} ${rate}${this.brightness}%`;
+    }
+    if (this.effect === 0x0c) {
+      return `custom slot ${this.slot + 1} (${this.brightness}%)`;
+    }
     return name;
   }
 
@@ -567,11 +717,15 @@ export class Profile {
     dpi,
     color,
     angleSnapping,
+    dimAfterSeconds = null,
+    lightsOffAfterSeconds = null,
     buttons,
     gshift,
     name,
     leds,
     altLeds,
+    ledFlags = 0xff,
+    layout8071 = false,
     raw,
   }) {
     this.reportIntervalMs = reportIntervalMs;
@@ -580,15 +734,19 @@ export class Profile {
     this.dpi = [...dpi];
     this.color = [...color];
     this.angleSnapping = angleSnapping;
+    this.dimAfterSeconds = dimAfterSeconds;
+    this.lightsOffAfterSeconds = lightsOffAfterSeconds;
     this.buttons = [...buttons];
     this.gshift = [...gshift];
     this.name = name; // null = default all-0xFF name
     this.leds = [...leds];
     this.altLeds = [...altLeds];
+    this.ledFlags = ledFlags & 0xff;
+    this.layout8071 = Boolean(layout8071);
     this.raw = new Uint8Array(raw);
   }
 
-  static decode(sectorData) {
+  static decode(sectorData, { layout8071 = false } = {}) {
     const data = sectorData instanceof Uint8Array ? new Uint8Array(sectorData) : new Uint8Array(sectorData);
     if (data.length < 254) {
       throw new Error(`Profile sector too small (${data.length} bytes)`);
@@ -603,6 +761,8 @@ export class Profile {
       buttons.push(Binding.decode(data.subarray(32 + 4 * i, 36 + 4 * i)));
       gshift.push(Binding.decode(data.subarray(96 + 4 * i, 100 + 4 * i)));
     }
+    const rawDim = data[28] | (data[29] << 8);
+    const rawOff = data[30] | (data[31] << 8);
     return new Profile({
       reportIntervalMs: data[0],
       defaultDpiIndex: data[1],
@@ -610,17 +770,21 @@ export class Profile {
       dpi,
       color: [data[13], data[14], data[15]],
       angleSnapping: data[17],
+      dimAfterSeconds: rawDim === 0xffff ? null : rawDim,
+      lightsOffAfterSeconds: rawOff === 0xffff ? null : rawOff,
       buttons,
       gshift,
       name: decodeUtf16LeName(data.subarray(160, 208)),
       leds: [
-        LedEffect.decode(data.subarray(208, 219)),
-        LedEffect.decode(data.subarray(219, 230)),
+        LedEffect.decode(data.subarray(208, 219), { layout8071 }),
+        LedEffect.decode(data.subarray(219, 230), { layout8071 }),
       ],
       altLeds: [
-        LedEffect.decode(data.subarray(230, 241)),
-        LedEffect.decode(data.subarray(241, 252)),
+        LedEffect.decode(data.subarray(230, 241), { layout8071 }),
+        LedEffect.decode(data.subarray(241, 252), { layout8071 }),
       ],
+      ledFlags: data[252],
+      layout8071,
       raw: data,
     });
   }
@@ -639,6 +803,15 @@ export class Profile {
     out[14] = (this.color[1] ?? 0xff) & 0xff;
     out[15] = (this.color[2] ?? 0xff) & 0xff;
     out[17] = this.angleSnapping & 0xff;
+    const dimVal = this.dimAfterSeconds === null || this.dimAfterSeconds === undefined ? 0xffff : this.dimAfterSeconds & 0xffff;
+    out[28] = dimVal & 0xff;
+    out[29] = (dimVal >> 8) & 0xff;
+    const offVal =
+      this.lightsOffAfterSeconds === null || this.lightsOffAfterSeconds === undefined
+        ? 0xffff
+        : this.lightsOffAfterSeconds & 0xffff;
+    out[30] = offVal & 0xff;
+    out[31] = (offVal >> 8) & 0xff;
     for (let i = 0; i < BUTTON_SLOTS; i++) {
       out.set(this.buttons[i].encode(), 32 + 4 * i);
       out.set(this.gshift[i].encode(), 96 + 4 * i);
@@ -651,11 +824,68 @@ export class Profile {
         out.set(allLeds[i].encode(), ledOffsets[i]);
       }
     }
+    out[252] = this.ledFlags & 0xff;
     return seal(out);
   }
 
+  /**
+   * Format-5 (0x8071 / G502 X PLUS) active lighting slot reader.
+   * Bit 0 of byte 252 selects slot 0 (all-LEDs: Wave, Pulsar Point, Custom) vs slot 1 (primary: Off, Fixed, Cycle, Breathing).
+   */
+  getActive8071Led() {
+    const usesAll = (this.ledFlags & 0x01) !== 0;
+    return (usesAll ? this.leds[0] : this.leds[1]) ?? LedEffect.off({ layout8071: true });
+  }
+
+  /**
+   * Format-5 (0x8071 / G502 X PLUS) inactive (dim) lighting slot reader.
+   * Bit 1 of byte 252 selects alt slot 0 (all-LEDs) vs alt slot 1 (primary).
+   */
+  getInactive8071Led() {
+    const usesAll = (this.ledFlags & 0x02) !== 0;
+    return (usesAll ? this.altLeds[0] : this.altLeds[1]) ?? LedEffect.off({ layout8071: true });
+  }
+
+  /**
+   * Route an active 0x8071 effect into the G HUB-exact format-5 slot (0 = all-LEDs, 1 = primary)
+   * and update byte 252 bit 0 accordingly, clearing the inactive counterpart slot to Off.
+   */
+  setActive8071Led(effect) {
+    const eff = LedEffect.for8071(effect);
+    const off = LedEffect.off({ layout8071: true });
+    const baseFlags = this.ledFlags === 0xff ? 0x00 : this.ledFlags;
+    if (ALL_SLOT_EFFECTS.has(eff.effect)) {
+      this.leds[0] = eff;
+      this.leds[1] = off;
+      this.ledFlags = (baseFlags & ~0x01) | 0x01;
+    } else {
+      this.leds[0] = off;
+      this.leds[1] = eff;
+      this.ledFlags = baseFlags & ~0x01;
+    }
+  }
+
+  /**
+   * Route an inactive (dim) 0x8071 effect into alt slot 0 (all-LEDs) or alt slot 1 (primary)
+   * and update byte 252 bit 1 accordingly.
+   */
+  setInactive8071Led(effect) {
+    const eff = LedEffect.for8071(effect);
+    const off = LedEffect.off({ layout8071: true });
+    const baseFlags = this.ledFlags === 0xff ? 0x00 : this.ledFlags;
+    if (ALL_SLOT_EFFECTS.has(eff.effect)) {
+      this.altLeds[0] = eff;
+      this.altLeds[1] = off;
+      this.ledFlags = (baseFlags & ~0x02) | 0x02;
+    } else {
+      this.altLeds[0] = off;
+      this.altLeds[1] = eff;
+      this.ledFlags = baseFlags & ~0x02;
+    }
+  }
+
   clone() {
-    return Profile.decode(this.encode());
+    return Profile.decode(this.encode(), { layout8071: this.layout8071 });
   }
 
   get label() {

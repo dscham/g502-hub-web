@@ -26,15 +26,21 @@ Then open **http://localhost:8765** in **Chromium, Chrome, Vivaldi, Edge, or Bra
 
 ## Supported Mice
 
-| Model | USB Cable PID | Wireless Node PID | Receiver PID(s) | Button Map | RGB (`0x8070`) | Battery |
-|---|---|---|---|---|---|---|
-| **G502 X LIGHTSPEED** | `046d:c098` | `046d:409f` | `c547`, `c53a` | G502 X | No | `0x1004` Unified |
-| **G502 X** (wired) | `046d:c099` | — | — | G502 X | No | — |
-| **G502 X PLUS** | `046d:c095` | `046d:4099` | `c547`, `c53a` | G502 X | `0x8071` *(not yet supported)* | `0x1004` Unified |
-| **G502 LIGHTSPEED** | `046d:c08d` | `046d:407f` | `c53a` | HERO | Yes (2 zones) | `0x1001` Voltage |
-| **G502 HERO** | `046d:c08b` | — | — | HERO | Yes (2 zones) | — |
-| **G502 Proteus Spectrum** | `046d:c332` | — | — | HERO | Yes (2 zones) | — |
-| **G502 Proteus Core** | `046d:c07d` | — | — | HERO | `0x1300` *(not yet supported)* | — |
+Every Logitech G502 model is supported with full onboard DPI, report rate, 11-button + G-Shift remapping, backup/restore, and lighting control:
+
+| Model | USB Cable PID | Wireless Node PID | Receiver PID(s) | Sensor & DPI | Onboard Profiles | Button Map | Lighting | Battery |
+|---|---|---|---|---|---|---|---|---|
+| **G502 X LIGHTSPEED** | `046d:c098` | `046d:409f` | `c547`, `c53a`\* | HERO 25K / HERO 2 up to 44K (`0x2201` / `0x2202`) | 5 × 255 B (fmt 3 / 10) | G502 X | None *(no RGB hardware)* | `0x1004` Unified |
+| **G502 X** (wired) | `046d:c099` | — | — | HERO 25K (`0x2201`) | 5 × 255 B (fmt 4) | G502 X | None *(no RGB hardware)* | Wired |
+| **G502 X PLUS** | `046d:c095` | `046d:4099` | `c547`, `c53a`\* | HERO 25K / HERO 2 up to 44K (`0x2201` / `0x2202` + LOD) | 5 × 255 B (fmt 5) | G502 X | **`0x8071` Onboard RGB Strip** *(Off, Fixed, Breathing, Cycle, Color Wave, Pulsar Point, Neutron Null, idle timers & startup toggle)* | `0x1004` Unified |
+| **G502 LIGHTSPEED** | `046d:c08d` | `046d:407f` | `c53a`\* | HERO 25K (`0x2201`) | 5 × 255 B (fmt 3) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | `0x1001` Voltage |
+| **G502 HERO** | `046d:c08b` | — | — | HERO 25K (`0x2201`) | 5 × 255 B (fmt 2) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | Wired |
+| **G502 Proteus Spectrum** | `046d:c332` | — | — | PMW3366 12K (`0x2201`) | 3 × 256 B (fmt 2) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | Wired |
+| **G502 Proteus Core** | `046d:c07d` | — | — | PMW3366 12K (`0x2201`) | 3 × 256 B (fmt 1) | HERO | **`0x1300` Blue LEDs** *(DPI & G Logo: Off, On, Breathing)* | Wired |
+
+*\* `046d:c53a` covers both the G502 LIGHTSPEED receiver and the Logitech POWERPLAY (1st-gen) charging mousepad's built-in receiver.*
+
+> **Hardware testing note:** Direct hardware testing was performed on a physical **G502 X LIGHTSPEED** (`MPM 30.01.B0019`). Support for **G502 X PLUS** (`0x8071` / format 5 onboard lighting), **G502 Proteus Core** (`0x1300`), and the remaining G502 models is implemented from verified real-device wire captures & G HUB dumps and covered by automated protocol tests — real-hardware feedback via issues is very welcome.
 
 ## Platform Notes
 
@@ -75,6 +81,10 @@ Unplug and replug the mouse or receiver after reloading udev rules.
   - Legacy `0x2201` AdjustableDpi + `0x8060` AdjustableReportRate
   - Modern `0x2202` ExtendedAdjustableDpi (multi-page split-BE16 piecewise ranges up to 44,000 DPI, separate X/Y reading, and Lift-Off Distance preservation) + `0x8061` ExtendedAdjustableReportRate
   - Onboard profile formats `1–5` and `10` (`0x0A`)
+- **Complete Lighting Stack (`0x8070`, `0x8071`, `0x1300`)**:
+  - **`0x8070` ColorLedEffects** (G502 HERO, LIGHTSPEED, Proteus Spectrum): 2-zone RGB (DPI Lights + G Logo) with sync toggle, Off / Fixed / Breathing / Color Cycle, and volatile RAM live preview.
+  - **`0x8071` RgbEffects + Onboard Format 5** (G502 X PLUS): Built-in onboard 8-LED strip effects saved directly to flash (Off, Fixed, Breathing, Color Cycle, Color Wave Horizontal / Reverse, Pulsar Point), inactivity lighting (Dim Active, Neutron Null, Breathing, Off) + dim/sleep timers (bytes `28–31`), and device-wide `0x8071` NvConfig startup animation toggle — persisting over LIGHTSPEED with zero background software while preserving any stored custom animation slots (`0x0C`).
+  - **`0x1300` LedControl** (G502 Proteus Core): Monochrome blue LED control (DPI Indicator & G Logo: Off, On, Breathing) that immediately restores hardware indicator ownership after each write.
 - **Real-Time Hardware Listener & Auto-Save**:
   - Always-on HID++ 2.0 event listener updates the active profile, live DPI stage, and battery indicator immediately whenever you press hardware DPI or profile-cycle buttons on the mouse.
   - Debounced Auto-Save (enabled by default, toggleable) writes verified edits straight to onboard flash; `Ctrl+Z` / `⌘+Z` (and the topbar Undo button) step back across up to 25 session flash writes.
@@ -95,7 +105,9 @@ Unplug and replug the mouse or receiver after reloading udev rules.
 | Install footprint | Zero install (static files in browser) | Python + PySide6 desktop app |
 | Sensitivity, horizontal slider-sorted DPI stages (up to 44K), Polling, Angle Snapping, LOD | Yes | Yes |
 | 11-button Normal & G-Shift remapping on real mouse product photos | Yes | Yes |
-| `0x8070` RGB Lighting (HERO / LIGHTSPEED / Proteus Spectrum) | Yes | Yes |
+| `0x8070` 2-Zone RGB Lighting (HERO / LIGHTSPEED / Proteus Spectrum) | Yes | Yes |
+| `0x8071` Onboard RGB Strip + Idle Timers & Startup Toggle (G502 X PLUS) | Yes (format 5 onboard) | Pending ([#30](https://github.com/Ahmedxsaad/g502-hub/issues/30)) |
+| `0x1300` Monochrome Blue LED Control (G502 Proteus Core) | Yes (Off / On / Breathing) | Not yet supported |
 | Always-on hardware event sync (DPI / profile / battery) & debounced Auto-Save | Yes | Yes |
 | Page-load `localStorage` backups, **Changes** selective revert, `Ctrl+Z` Undo & offline backup manager | Yes (100% `g502-hub` JSON compatible) | Disk backups (`g502hub restore`) |
 | Profile slots, factory ROM init/reset, `.g502profile` sharing | Yes (100% compatible) | Yes |
@@ -120,11 +132,15 @@ For testing button overlays, photo alignment, and reduced/extended model configu
 
 When enabled, a **DEV MODE** bar lets you connect simulated HID++ 2.0 instances of all 7 G502 models (plus a blank factory-ROM mouse) using isolated in-memory backup storage so your real browser backups are never modified.
 
+## AI Attribution
+
+This project was built using **Antigravity** (Google DeepMind's agentic AI coding assistant), guided, reviewed, and hardware-tested by [@dscham](https://github.com/dscham). The codebase, WebHID transport, protocol codecs, UI, and automated test suite were written collaboratively with Antigravity.
+
 ## Credits & Acknowledgments
 
 A huge thank you to **Ahmed Saad** ([Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub)) for building the original **G502 Hub** and documenting the G502 HID++ 2.0 wire protocol, hardware quirks, button layouts, photo hotspot geometry, safety rules, and udev rules that this browser rewrite is ported from.
 
-As with the original `g502-hub`, this project also stands on the shoulders of the open-source Logitech reverse-engineering community: [libratbag](https://github.com/libratbag/libratbag), [Solaar](https://github.com/pwr-Solaar/Solaar), [cvuchener/hidpp](https://github.com/cvuchener/hidpp), [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), [OpenLogi](https://github.com/AprilNEA/OpenLogi), [omalogi](https://github.com/elberacasa/omalogi), and the Linux kernel's `hid-logitech-hidpp` driver.
+As with the original `g502-hub`, this project also stands on the shoulders of the open-source Logitech reverse-engineering community: [CharlExMachina/LibreHub](https://github.com/CharlExMachina/LibreHub) (for the G502 X PLUS `0x8071` / format-5 G HUB protocol map), [g502-hub #30](https://github.com/Ahmedxsaad/g502-hub/issues/30), [libratbag](https://github.com/libratbag/libratbag), [Solaar](https://github.com/pwr-Solaar/Solaar), [cvuchener/hidpp](https://github.com/cvuchener/hidpp), [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), [OpenLogi](https://github.com/AprilNEA/OpenLogi), [omalogi](https://github.com/elberacasa/omalogi), and the Linux kernel's `hid-logitech-hidpp` driver.
 
 ### Mouse Product Photos
 

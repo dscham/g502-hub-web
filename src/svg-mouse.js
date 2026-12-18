@@ -113,7 +113,18 @@ export const MOUSE_PHOTOS = Object.freeze({
     height: 1110,
     viewBox: "-190 -10 990 1130",
     halo: { cx: 310, cy: 560, r: 580 },
-    leds: [],
+    // Calibrated Y/arch LIGHTSYNC 8-LED strip seam on G502 X PLUS
+    leds: [
+      {
+        zone: 0,
+        label: "8-LED STRIP",
+        isStrip8071: true,
+        path: "M 122 606 L 314 558 Q 366 608 422 565 L 584 514",
+        hit: `<path class="led-hit" d="M 122 606 L 314 558 Q 366 608 422 565 L 584 514" fill="none" stroke="transparent" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" />`,
+        anchor: [584, 514],
+        end: [794, 514],
+      },
+    ],
     hotspots: [
       {
         heroSlot: 0,
@@ -182,20 +193,21 @@ function escapeXml(str) {
     .replace(/"/g, "&quot;");
 }
 
-function ledEffectCss(effect) {
+function ledEffectCss(effect, uid = "") {
   if (!effect || effect.effect === 0x00) {
-    return { active: false, color: "#1e293b", anim: "" };
+    return { active: false, color: "#1e293b", stroke: "#1e293b", anim: "" };
   }
   const color = effect.hexColor || "#06d6f0";
   const periodSec = Math.max(1, (effect.periodMs || 8000) / 1000).toFixed(2);
-  const opacity = Math.max(0.18, (effect.brightness ?? 100) / 100).toFixed(2);
+  const opacity = Math.max(0.22, (effect.brightness ?? 100) / 100).toFixed(2);
   if (effect.effect === 0x01) {
-    return { active: true, color, anim: `opacity:${opacity};` };
+    return { active: true, color, stroke: color, anim: `opacity:${opacity};` };
   }
   if (effect.effect === 0x0a) {
     return {
       active: true,
       color,
+      stroke: color,
       anim: `--led-max-opacity:${opacity};animation:led-breathe ${periodSec}s ease-in-out infinite;`,
     };
   }
@@ -203,10 +215,38 @@ function ledEffectCss(effect) {
     return {
       active: true,
       color: "#06d6f0",
+      stroke: "#06d6f0",
       anim: `--led-max-opacity:${opacity};animation:led-cycle ${periodSec}s linear infinite;`,
     };
   }
-  return { active: true, color, anim: "" };
+  if (effect.effect === 0x04) {
+    const rev = effect.direction === 0x06;
+    const waveSec = Math.max(1.2, (effect.periodMs || 5000) / 1000).toFixed(2);
+    return {
+      active: true,
+      color: "#06d6f0",
+      stroke: `url(#stripWave-${uid})`,
+      anim: `--led-max-opacity:${opacity};animation:${rev ? "led-cycle-rev" : "led-cycle"} ${waveSec}s linear infinite;`,
+    };
+  }
+  if (effect.effect === 0x0f || effect.effect === 0x10) {
+    const rate = effect.effect === 0x10 ? 4.5 : Math.max(1.6, ((effect.periodMs || 32) / 32) * 2.4);
+    return {
+      active: true,
+      color: "#06d6f0",
+      stroke: `url(#stripPulsar-${uid})`,
+      anim: `--led-max-opacity:${opacity};animation:led-breathe ${rate.toFixed(2)}s ease-in-out infinite;`,
+    };
+  }
+  if (effect.effect === 0x0c) {
+    return {
+      active: true,
+      color: "#ec4899",
+      stroke: `url(#stripWave-${uid})`,
+      anim: `opacity:${opacity};`,
+    };
+  }
+  return { active: true, color, stroke: color, anim: "" };
 }
 
 /**
@@ -244,7 +284,7 @@ export function renderMouseSvg({
   }
 
   const showLeds = hasRgb && photo.leds.length > 0;
-  const zoneStates = showLeds ? photo.leds.map((z) => ledEffectCss(leds[z.zone])) : [];
+  const zoneStates = showLeds ? photo.leds.map((z) => ledEffectCss(leds[z.zone], uid)) : [];
 
   // RGB glow overlays (shown subtly on Assign/Plain, prominently + clickable + callouts on Light)
   const ledsSvg = showLeds
@@ -253,7 +293,15 @@ export function renderMouseSvg({
           const st = zoneStates[idx];
           const isSelected = mode === "light" && (selectedZone === null || selectedZone === z.zone);
           const glowEl = st.active
-            ? `
+            ? z.isStrip8071
+              ? `
+              <g class="led-glow-group" style="${st.anim}">
+                <path d="${z.path}" fill="none" stroke="${st.stroke}" stroke-width="38" stroke-linecap="round" stroke-linejoin="round" filter="url(#ledGlow-${uid})" opacity="0.72" />
+                <path d="${z.path}" fill="none" stroke="${st.stroke}" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" filter="url(#ledSoft-${uid})" opacity="0.92" />
+                <path d="${z.path}" fill="none" stroke="${st.stroke}" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" opacity="0.95" />
+              </g>
+            `
+              : `
               <g class="led-glow-group" style="${st.anim}">
                 <ellipse cx="${z.cx}" cy="${z.cy}" rx="${z.rx}" ry="${z.ry}" fill="${st.color}" filter="url(#ledGlow-${uid})" opacity="0.72" />
                 ${
@@ -370,6 +418,18 @@ export function renderMouseSvg({
           <stop offset="55%" stop-color="#0f172a" stop-opacity="0.14" />
           <stop offset="100%" stop-color="#0f172a" stop-opacity="0" />
         </radialGradient>
+        <linearGradient id="stripWave-${uid}" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#ff0080" />
+          <stop offset="25%" stop-color="#ffaa00" />
+          <stop offset="50%" stop-color="#22c55e" />
+          <stop offset="75%" stop-color="#06d6f0" />
+          <stop offset="100%" stop-color="#a855f7" />
+        </linearGradient>
+        <linearGradient id="stripPulsar-${uid}" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#ff0081" />
+          <stop offset="50%" stop-color="#7c3aed" />
+          <stop offset="100%" stop-color="#06d6f0" />
+        </linearGradient>
         <filter id="ledGlow-${uid}" x="-90%" y="-90%" width="280%" height="280%">
           <feGaussianBlur stdDeviation="28" />
         </filter>

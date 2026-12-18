@@ -3,6 +3,7 @@
  */
 
 import {
+  ALL_MODELS,
   CONSUMER,
   CONSUMER_LABELS,
   DOM_CODE_TO_HID,
@@ -11,6 +12,7 @@ import {
   HERO_BUTTONS,
   HERO_POSITIONS,
   KEYS,
+  LED_1300_MODES,
   MODIFIERS,
   MODIFIER_LABELS,
   buttonMetaForSlot,
@@ -23,6 +25,7 @@ import {
   DirEntry,
   Directory,
   Disabled,
+  INACTIVITY_TIMER_OPTIONS,
   Key,
   LED_EFFECT_LABELS,
   LedEffect,
@@ -33,6 +36,7 @@ import {
   SPECIAL_LABELS,
   Special,
   Unassigned,
+  WAVE_DIRECTIONS,
   bytesEqual,
   bytesToHex,
   crcOk,
@@ -104,7 +108,9 @@ const state = {
   battery: null,
   dpiInfo: null,
   rateInfo: null,
+  ledFeature: null,
   ledZones: [],
+  startupEffect8071: { supported: false, enabled: false },
 
   // Onboard memory state
   usingRom: false,
@@ -272,11 +278,37 @@ function hasUnsavedChanges() {
   return isDirectoryDirty() || dirtySlots().length > 0;
 }
 
+function decodeProfile(raw) {
+  return Profile.decode(raw, { layout8071: state.info?.profileFormat === 5 });
+}
+
+function previewLedsForSvg(profile) {
+  if (!state.ledZones.length) return [];
+  if (state.ledFeature === FEATURES.RGB_EFFECTS) {
+    return [profile ? profile.getActive8071Led() : LedEffect.off({ layout8071: true })];
+  }
+  if (state.ledFeature === FEATURES.LED_CONTROL) {
+    const cyan = [0, 184, 255];
+    const toPreview = (zone) => {
+      const st = zone?.state;
+      if (!st || st.mode === LED_1300_MODES.OFF) return LedEffect.off();
+      if (st.mode === LED_1300_MODES.BREATHING) {
+        return LedEffect.breathing(cyan, st.periodMs || 4000, st.brightness || 100);
+      }
+      return LedEffect.fixed(cyan);
+    };
+    const dpiZone = state.ledZones.find((z) => z.ledType === 2) ?? state.ledZones[0];
+    const logoZone = state.ledZones.find((z) => z.ledType === 4) ?? state.ledZones[1];
+    return [toPreview(dpiZone), toPreview(logoZone)];
+  }
+  return profile?.leds ?? [];
+}
+
 function ensureSlotSeeded(slot) {
   if (!state.emptySlots.has(slot)) return;
   const romSrc = state.romProfiles[Math.min(slot - 1, state.romProfiles.length - 1)] ?? state.romProfiles[0];
   if (romSrc) {
-    state.profiles.set(slot, Profile.decode(seal(romSrc.raw)));
+    state.profiles.set(slot, decodeProfile(seal(romSrc.raw)));
   }
   state.emptySlots.delete(slot);
 }
@@ -725,7 +757,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   attachTraceListener(dev);
   attachDeviceEventListener(dev);
 
-  const [name, firmware, features, info, mode, dpiInfo, rateInfo, ledZones, battery] = await Promise.all([
+  const [name, firmware, features, info, mode, dpiInfo, rateInfo, ledFeature, ledZones, battery] = await Promise.all([
     dev.name(),
     dev.firmware().catch(() => []),
     dev.features().catch(() => []),
@@ -733,6 +765,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
     dev.getMode().catch(() => MODE_ONBOARD),
     dev.readDpiInfo(),
     dev.readReportRateInfo(),
+    dev.ledFeature().catch(() => null),
     dev.ledZones().catch(() => []),
     dev.battery().catch(() => null),
   ]);
@@ -744,15 +777,20 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   state.mode = mode;
   state.dpiInfo = dpiInfo;
   state.rateInfo = rateInfo;
+  state.ledFeature = ledFeature;
   state.ledZones = ledZones;
   state.battery = battery;
+  state.startupEffect8071 =
+    ledFeature === FEATURES.RGB_EFFECTS
+      ? await dev.readStartupEffect8071().catch(() => ({ supported: false, enabled: false }))
+      : { supported: false, enabled: false };
 
   // Read ROM profiles first so we always have factory defaults available
   state.romProfiles = [];
   for (let r = 1; r <= Math.max(1, info.romProfileCount); r++) {
     try {
       const romBytes = await dev.readSector(ROM + r);
-      state.romProfiles.push(Profile.decode(romBytes));
+      state.romProfiles.push(decodeProfile(romBytes));
     } catch {
       break;
     }
@@ -790,7 +828,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
     for (let slot = 1; slot <= info.profileCount; slot++) {
       const romP = state.romProfiles[Math.min(slot - 1, state.romProfiles.length - 1)] ?? state.romProfiles[0];
       if (romP) {
-        const copy = Profile.decode(romP.raw);
+        const copy = decodeProfile(romP.raw);
         state.profiles.set(slot, copy);
         state.originalProfileBytes.set(slot, new Uint8Array(romP.raw));
       }
@@ -804,12 +842,12 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
       const raw = await dev.readSector(sector);
       state.originalProfileBytes.set(slot, new Uint8Array(raw));
       if (crcOk(raw)) {
-        state.profiles.set(slot, Profile.decode(raw));
+        state.profiles.set(slot, decodeProfile(raw));
       } else {
         state.emptySlots.add(slot);
         // Display factory ROM defaults for preview until edited/activated
         const romFallback = state.romProfiles[Math.min(slot - 1, state.romProfiles.length - 1)] ?? state.romProfiles[0];
-        state.profiles.set(slot, romFallback ? Profile.decode(romFallback.raw) : Profile.decode(raw));
+        state.profiles.set(slot, romFallback ? decodeProfile(romFallback.raw) : decodeProfile(raw));
       }
     }
     const foundIdx = state.directory.entries.findIndex((e) => e.sector === currentSector);
@@ -1306,11 +1344,11 @@ function revertChanges() {
     const orig = state.originalProfileBytes.get(slot);
     if (!orig) continue;
     if (crcOk(orig) || state.usingRom) {
-      state.profiles.set(slot, Profile.decode(orig));
+      state.profiles.set(slot, decodeProfile(orig));
     } else {
       state.emptySlots.add(slot);
       const rom = state.romProfiles[Math.min(slot - 1, state.romProfiles.length - 1)] ?? state.romProfiles[0];
-      state.profiles.set(slot, rom ? Profile.decode(rom.raw) : Profile.decode(orig));
+      state.profiles.set(slot, rom ? decodeProfile(rom.raw) : decodeProfile(orig));
     }
   }
   toast("Reverted unsaved edits.", "info");
@@ -2149,7 +2187,7 @@ function renderAssignmentsTab(panel) {
     bindings: layerBindings,
     gshiftActive: state.gshiftLayer,
     hasRgb: state.ledZones.length > 0,
-    leds: profile.leds,
+    leds: previewLedsForSvg(profile),
   });
 
   const editorHtml = renderBindingEditorHtml(selectedMeta, selectedBinding);
@@ -2575,21 +2613,668 @@ function bindAssignmentsEvents(panel) {
   }
 }
 
-// ---------------------------------------------------------------- TAB 3: LIGHTING (0x8070)
+// ---------------------------------------------------------------- TAB 3: LIGHTING (0x8070 / 0x8071 / 0x1300)
+
+function parseHexRgb(h) {
+  const clean = String(h ?? "").replace("#", "").trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)];
+}
 
 function renderLightingTab(panel) {
   if (state.ledZones.length === 0) {
     panel.innerHTML = `
       <div class="card">
-        <h3>No <code>0x8070</code> RGB Lighting Zones</h3>
+        <h3>No Lighting Zones Detected</h3>
         <p class="card-sub">
-          This ${esc(state.dev.model)} does not expose HID++ <code>0x8070 ColorLedEffects</code>.
+          This ${esc(state.dev.model)} does not expose a supported HID++ lighting feature (<code>0x8070</code>, <code>0x8071</code>, or <code>0x1300</code>).
         </p>
       </div>
     `;
     return;
   }
 
+  if (state.ledFeature === FEATURES.RGB_EFFECTS) {
+    renderLighting8071Tab(panel);
+    return;
+  }
+  if (state.ledFeature === FEATURES.LED_CONTROL) {
+    renderLighting1300Tab(panel);
+    return;
+  }
+  renderLighting8070Tab(panel);
+}
+
+function renderLighting8071Tab(panel) {
+  const profile = currentProfile();
+  const active = profile.getActive8071Led();
+  const inactive = profile.getInactive8071Led();
+  const hex = active.hexColor;
+  const periodMs = active.effect === 0x0f ? active.periodMs || 32 : active.periodMs || (active.effect === 0x04 ? 5000 : 8000);
+  const brightness = active.brightness;
+  const waveDir = active.direction === 0x06 ? 0x06 : 0x01;
+
+  // Determine which inactivity preset matches current inactive effect
+  const isDimmedActive =
+    inactive.effect !== 0x00 &&
+    inactive.effect !== 0x10 &&
+    inactive.effect === active.effect &&
+    (inactive.effect !== 0x0a || inactive.hexColor === active.hexColor);
+  const inactiveMode =
+    inactive.effect === 0x00
+      ? "off"
+      : inactive.effect === 0x10
+      ? "neutron"
+      : isDimmedActive
+      ? "dim"
+      : inactive.effect === 0x0a
+      ? "breathing"
+      : "dim";
+  const inactiveBright = inactive.brightness;
+  const inactiveBreathHex = inactive.effect === 0x0a ? inactive.hexColor : "#00ffff";
+  const inactiveBreathPeriod = inactive.effect === 0x0a ? inactive.periodMs || 5000 : 5000;
+
+  const timerOptionsHtml = (selectedSec) => {
+    const known = INACTIVITY_TIMER_OPTIONS.some((opt) => opt.seconds === selectedSec);
+    const list = known
+      ? INACTIVITY_TIMER_OPTIONS
+      : [...INACTIVITY_TIMER_OPTIONS, { label: `${selectedSec} s (custom)`, seconds: selectedSec }];
+    return list
+      .map(
+        (opt) =>
+          `<option value="${opt.seconds === null ? "never" : opt.seconds}" ${
+            opt.seconds === selectedSec ? "selected" : ""
+          }>${esc(opt.label)}</option>`
+      )
+      .join("");
+  };
+
+  const svgHtml = renderMouseSvg({
+    shape: state.dev.modelInfo.shape,
+    mode: "light",
+    positions: state.dev.modelInfo.positions,
+    hasRgb: true,
+    leds: [active],
+    selectedZone: 0,
+  });
+
+  const activeEffects = [0x00, 0x01, 0x0a, 0x03, 0x04, 0x0f];
+
+  panel.innerHTML = `
+    <div class="assignments-layout">
+      <div class="card mouse-stage-card">
+        <div style="font-weight:700;font-size:13px;color:var(--text-1)">LIGHTSYNC 8-LED Strip Preview</div>
+        <div id="lighting-svg-host" style="width:100%">${svgHtml}</div>
+        <div style="font-size:12px;color:var(--text-2);text-align:center">
+          Onboard format-5 lighting saves directly to flash and persists over LIGHTSPEED without background software.
+        </div>
+      </div>
+
+      <div class="card stack-lg">
+        <div class="card-head" style="margin-bottom:0">
+          <div>
+            <h3>RGB Strip Lighting — ${esc(slotDisplayName(state.editingSlot))}</h3>
+            <p class="card-sub">Feature <code>0x8071 RgbEffects</code> + Onboard Format 5 (8-LED LIGHTSYNC strip)</p>
+          </div>
+        </div>
+
+        ${
+          active.effect === 0x0c
+            ? `<div class="alert alert-info" style="margin:0">
+                <strong>Custom stored animation active</strong> (library slot ${active.slot + 1}). Choosing any built-in effect below switches this profile to that effect while leaving the stored animation intact.
+              </div>`
+            : ""
+        }
+
+        <div class="lighting-section-box">
+          <div class="lighting-section-head">
+            <span class="lighting-section-title">Active Lighting Effect</span>
+            <span class="mono" style="font-size:11.5px;color:var(--text-2)">${esc(active.describe())}</span>
+          </div>
+
+          <div class="segmented" style="flex-wrap:wrap">
+            ${activeEffects
+              .map(
+                (code) =>
+                  `<button type="button" class="seg-btn ${active.effect === code ? "is-active" : ""}" data-led8071-effect="${code}" ${
+                    state.usingRom ? "disabled" : ""
+                  }>${esc(LED_EFFECT_LABELS[code])}</button>`
+              )
+              .join("")}
+          </div>
+
+          ${
+            active.effect === 0x01 || active.effect === 0x0a
+              ? `
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+                <input type="color" id="led-color-picker" value="${hex}" ${state.usingRom ? "disabled" : ""}
+                  style="width:48px;height:38px;border:none;background:transparent;cursor:pointer" />
+                <input type="text" id="led-color-hex" class="field-input mono" value="${hex}" style="width:120px" ${
+                state.usingRom ? "disabled" : ""
+              } />
+                <div class="swatch-row">
+                  ${COLOR_SWATCHES.map(
+                    (c) => `<button type="button" class="swatch" style="background:${c}" data-swatch="${c}" title="${c}"></button>`
+                  ).join("")}
+                </div>
+              </div>
+            `
+              : ""
+          }
+
+          ${
+            active.effect === 0x04
+              ? `
+              <div>
+                <div style="font-size:12px;color:var(--text-2);margin-bottom:6px">Wave Direction</div>
+                <div class="segmented">
+                  ${Object.entries(WAVE_DIRECTIONS)
+                    .map(
+                      ([dirCode, dirLabel]) =>
+                        `<button type="button" class="seg-btn ${waveDir === Number(dirCode) ? "is-active" : ""}" data-wave-dir="${dirCode}" ${
+                          state.usingRom ? "disabled" : ""
+                        }>${esc(dirLabel)}</button>`
+                    )
+                    .join("")}
+                </div>
+              </div>
+            `
+              : ""
+          }
+
+          ${
+            active.effect === 0x0a || active.effect === 0x03 || active.effect === 0x04
+              ? `
+              <div class="stack-lg" style="gap:10px">
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+                    <span style="color:var(--text-2)">Animation Period</span>
+                    <span class="mono" id="led-period-val">${periodMs} ms</span>
+                  </div>
+                  <div class="range-row">
+                    <input type="range" id="led-period-slider" min="1000" max="20000" step="250" value="${Math.min(20000, Math.max(1000, periodMs))}" ${
+                    state.usingRom ? "disabled" : ""
+                  } />
+                  </div>
+                </div>
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+                    <span style="color:var(--text-2)">Brightness</span>
+                    <span class="mono" id="led-bright-val">${brightness}%</span>
+                  </div>
+                  <div class="range-row">
+                    <input type="range" id="led-bright-slider" min="1" max="100" step="1" value="${brightness}" ${
+                    state.usingRom ? "disabled" : ""
+                  } />
+                  </div>
+                </div>
+              </div>
+            `
+              : ""
+          }
+
+          ${
+            active.effect === 0x0f
+              ? `
+              <div class="stack-lg" style="gap:10px">
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+                    <span style="color:var(--text-2)">Frame Rate</span>
+                    <span class="mono" id="led-frame-val">${periodMs} ms</span>
+                  </div>
+                  <div class="range-row">
+                    <input type="range" id="led-frame-slider" min="32" max="64" step="2" value="${Math.min(64, Math.max(32, periodMs))}" ${
+                    state.usingRom ? "disabled" : ""
+                  } />
+                  </div>
+                </div>
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+                    <span style="color:var(--text-2)">Brightness</span>
+                    <span class="mono" id="led-bright-val">${brightness}%</span>
+                  </div>
+                  <div class="range-row">
+                    <input type="range" id="led-bright-slider" min="1" max="100" step="1" value="${brightness}" ${
+                    state.usingRom ? "disabled" : ""
+                  } />
+                  </div>
+                </div>
+              </div>
+            `
+              : ""
+          }
+        </div>
+
+        <div class="lighting-section-box">
+          <div class="lighting-section-head">
+            <span class="lighting-section-title">Inactivity Lighting &amp; Sleep Timers</span>
+            <span class="mono" style="font-size:11.5px;color:var(--text-2)">${esc(inactive.describe())}</span>
+          </div>
+
+          <div class="segmented" style="flex-wrap:wrap">
+            <button type="button" class="seg-btn ${inactiveMode === "dim" ? "is-active" : ""}" data-inactive-mode="dim" ${
+              state.usingRom ? "disabled" : ""
+            }>Dim active</button>
+            <button type="button" class="seg-btn ${inactiveMode === "neutron" ? "is-active" : ""}" data-inactive-mode="neutron" ${
+              state.usingRom ? "disabled" : ""
+            }>Neutron Null</button>
+            <button type="button" class="seg-btn ${inactiveMode === "breathing" ? "is-active" : ""}" data-inactive-mode="breathing" ${
+              state.usingRom ? "disabled" : ""
+            }>Breathing</button>
+            <button type="button" class="seg-btn ${inactiveMode === "off" ? "is-active" : ""}" data-inactive-mode="off" ${
+              state.usingRom ? "disabled" : ""
+            }>Off</button>
+          </div>
+
+          ${
+            inactiveMode === "dim" && active.effect !== 0x00 && active.effect !== 0x01
+              ? `
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+                  <span style="color:var(--text-2)">Dimmed Brightness</span>
+                  <span class="mono" id="led-dim-bright-val">${inactiveBright}%</span>
+                </div>
+                <div class="range-row">
+                  <input type="range" id="led-dim-bright-slider" min="1" max="100" step="1" value="${inactiveBright}" ${
+                  state.usingRom ? "disabled" : ""
+                } />
+                </div>
+              </div>
+            `
+              : ""
+          }
+
+          ${
+            inactiveMode === "breathing"
+              ? `
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+                <input type="color" id="led-inactive-color-picker" value="${inactiveBreathHex}" ${state.usingRom ? "disabled" : ""}
+                  style="width:42px;height:34px;border:none;background:transparent;cursor:pointer" />
+                <input type="text" id="led-inactive-color-hex" class="field-input mono" value="${inactiveBreathHex}" style="width:110px" ${
+                state.usingRom ? "disabled" : ""
+              } />
+                <div style="flex:1;min-width:160px">
+                  <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:2px">
+                    <span style="color:var(--text-2)">Idle Brightness</span>
+                    <span class="mono" id="led-inactive-bright-val">${inactiveBright}%</span>
+                  </div>
+                  <input type="range" id="led-inactive-bright-slider" min="1" max="100" step="1" value="${inactiveBright}" style="width:100%" ${
+                  state.usingRom ? "disabled" : ""
+                } />
+                </div>
+              </div>
+            `
+              : ""
+          }
+
+          <div class="timer-grid">
+            <label style="display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--text-2)">
+              Start inactivity effect after
+              <select id="sel-dim-after" class="field-input" ${state.usingRom ? "disabled" : ""}>
+                ${timerOptionsHtml(profile.dimAfterSeconds)}
+              </select>
+            </label>
+            <label style="display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--text-2)">
+              Turn all lights off after
+              <select id="sel-lights-off-after" class="field-input" ${state.usingRom ? "disabled" : ""}>
+                ${timerOptionsHtml(profile.lightsOffAfterSeconds)}
+              </select>
+            </label>
+          </div>
+        </div>
+
+        ${
+          state.startupEffect8071?.supported
+            ? `
+            <div class="lighting-section-box">
+              <div class="lighting-section-head">
+                <div>
+                  <div class="lighting-section-title">Device Startup Animation (<code>0x8071</code> NvConfig)</div>
+                  <div style="font-size:12px;color:var(--text-2);margin-top:2px">
+                    Firmware wake/power-on animation stored globally on the mouse across all profiles.
+                  </div>
+                </div>
+                <label class="switch" title="Toggle firmware startup animation">
+                  <input type="checkbox" id="chk-startup-anim" ${state.startupEffect8071.enabled ? "checked" : ""} />
+                  <span class="switch-slider"></span>
+                </label>
+              </div>
+            </div>
+          `
+            : ""
+        }
+      </div>
+    </div>
+  `;
+
+  const applyActive8071 = (nextEff) => {
+    if (state.usingRom) return;
+    ensureSlotSeeded(state.editingSlot);
+    const p = currentProfile();
+    p.setActive8071Led(nextEff);
+    // Keep "Dim active" synced if that's the current inactivity mode
+    if (inactiveMode === "dim") {
+      if (nextEff.effect === 0x00 || nextEff.effect === 0x01) {
+        p.setInactive8071Led(nextEff);
+      } else {
+        const dimmed = makeDimmedCopy(nextEff, Math.min(inactiveBright, nextEff.brightness));
+        p.setInactive8071Led(dimmed);
+      }
+    }
+    updateDirtyHeader({ edited: true, reason: `G502 X PLUS lighting updated on ${slotDisplayName(state.editingSlot)}` });
+    renderLightingTab(panel);
+  };
+
+  const makeDimmedCopy = (eff, dimBr) => {
+    const br = Math.min(100, Math.max(1, dimBr));
+    if (eff.effect === 0x0a) return LedEffect.breathing(eff.color, eff.periodMs || 8000, br, { layout8071: true });
+    if (eff.effect === 0x03) return LedEffect.cycle(eff.periodMs || 8000, br, { layout8071: true });
+    if (eff.effect === 0x04) return LedEffect.wave(eff.periodMs || 5000, eff.direction || 0x01, br, { layout8071: true });
+    if (eff.effect === 0x0f) return LedEffect.pulsarPoint(eff.periodMs || 32, br, { layout8071: true });
+    return LedEffect.for8071(eff);
+  };
+
+  const applyInactive8071 = (nextInactive) => {
+    if (state.usingRom) return;
+    ensureSlotSeeded(state.editingSlot);
+    const p = currentProfile();
+    p.setInactive8071Led(nextInactive);
+    updateDirtyHeader({ edited: true, reason: `Inactivity lighting updated on ${slotDisplayName(state.editingSlot)}` });
+    renderLightingTab(panel);
+  };
+
+  for (const btn of $$("[data-led8071-effect]", panel)) {
+    btn.onclick = () => {
+      const code = Number(btn.dataset.led8071Effect);
+      const color = active.color.every((c) => c === 0) ? [6, 214, 240] : active.color;
+      const keepAnimPeriod =
+        (active.effect === 0x0a || active.effect === 0x03 || active.effect === 0x04) && active.periodMs >= 1000
+          ? active.periodMs
+          : null;
+      if (code === 0x00) applyActive8071(LedEffect.off({ layout8071: true }));
+      else if (code === 0x01) applyActive8071(LedEffect.fixed(color, { layout8071: true }));
+      else if (code === 0x0a) applyActive8071(LedEffect.breathing(color, keepAnimPeriod ?? 5000, brightness, { layout8071: true }));
+      else if (code === 0x03) applyActive8071(LedEffect.cycle(keepAnimPeriod ?? 8000, brightness, { layout8071: true }));
+      else if (code === 0x04) applyActive8071(LedEffect.wave(keepAnimPeriod ?? 5000, waveDir, brightness, { layout8071: true }));
+      else if (code === 0x0f) applyActive8071(LedEffect.pulsarPoint(active.effect === 0x0f ? periodMs : 32, brightness, { layout8071: true }));
+    };
+  }
+
+  for (const btn of $$("[data-wave-dir]", panel)) {
+    btn.onclick = () => {
+      const dir = Number(btn.dataset.waveDir);
+      applyActive8071(LedEffect.wave(periodMs, dir, brightness, { layout8071: true }));
+    };
+  }
+
+  const picker = $("#led-color-picker", panel);
+  const hexInput = $("#led-color-hex", panel);
+  const updateActiveColor = (hexStr) => {
+    const rgb = parseHexRgb(hexStr);
+    if (!rgb) return;
+    if (active.effect === 0x01) applyActive8071(LedEffect.fixed(rgb, { layout8071: true }));
+    else if (active.effect === 0x0a) applyActive8071(LedEffect.breathing(rgb, periodMs, brightness, { layout8071: true }));
+  };
+  if (picker) picker.onchange = () => updateActiveColor(picker.value);
+  if (hexInput) hexInput.onchange = () => updateActiveColor(hexInput.value);
+  for (const sw of $$("[data-swatch]", panel)) {
+    sw.onclick = () => updateActiveColor(sw.dataset.swatch);
+  }
+
+  const periodSlider = $("#led-period-slider", panel);
+  if (periodSlider) {
+    periodSlider.oninput = () => ($("#led-period-val", panel).textContent = `${periodSlider.value} ms`);
+    periodSlider.onchange = () => {
+      const pMs = Number(periodSlider.value);
+      if (active.effect === 0x0a) applyActive8071(LedEffect.breathing(active.color, pMs, brightness, { layout8071: true }));
+      else if (active.effect === 0x03) applyActive8071(LedEffect.cycle(pMs, brightness, { layout8071: true }));
+      else if (active.effect === 0x04) applyActive8071(LedEffect.wave(pMs, waveDir, brightness, { layout8071: true }));
+    };
+  }
+
+  const frameSlider = $("#led-frame-slider", panel);
+  if (frameSlider) {
+    frameSlider.oninput = () => ($("#led-frame-val", panel).textContent = `${frameSlider.value} ms`);
+    frameSlider.onchange = () => {
+      applyActive8071(LedEffect.pulsarPoint(Number(frameSlider.value), brightness, { layout8071: true }));
+    };
+  }
+
+  const brightSlider = $("#led-bright-slider", panel);
+  if (brightSlider) {
+    brightSlider.oninput = () => ($("#led-bright-val", panel).textContent = `${brightSlider.value}%`);
+    brightSlider.onchange = () => {
+      const br = Number(brightSlider.value);
+      if (active.effect === 0x0a) applyActive8071(LedEffect.breathing(active.color, periodMs, br, { layout8071: true }));
+      else if (active.effect === 0x03) applyActive8071(LedEffect.cycle(periodMs, br, { layout8071: true }));
+      else if (active.effect === 0x04) applyActive8071(LedEffect.wave(periodMs, waveDir, br, { layout8071: true }));
+      else if (active.effect === 0x0f) applyActive8071(LedEffect.pulsarPoint(periodMs, br, { layout8071: true }));
+    };
+  }
+
+  for (const btn of $$("[data-inactive-mode]", panel)) {
+    btn.onclick = () => {
+      const mode = btn.dataset.inactiveMode;
+      if (mode === "off") applyInactive8071(LedEffect.off({ layout8071: true }));
+      else if (mode === "neutron") applyInactive8071(LedEffect.neutronNull(32, 100, { layout8071: true }));
+      else if (mode === "breathing") {
+        const rgb = parseHexRgb(inactiveBreathHex) ?? [0, 255, 255];
+        applyInactive8071(LedEffect.breathing(rgb, inactiveBreathPeriod, 50, { layout8071: true }));
+      } else if (mode === "dim") {
+        const dimTarget = active.effect === 0x00 || active.effect === 0x01 ? active : makeDimmedCopy(active, 50);
+        applyInactive8071(dimTarget);
+      }
+    };
+  }
+
+  const dimBrightSlider = $("#led-dim-bright-slider", panel);
+  if (dimBrightSlider) {
+    dimBrightSlider.oninput = () => ($("#led-dim-bright-val", panel).textContent = `${dimBrightSlider.value}%`);
+    dimBrightSlider.onchange = () => {
+      applyInactive8071(makeDimmedCopy(active, Number(dimBrightSlider.value)));
+    };
+  }
+
+  const inactColorPicker = $("#led-inactive-color-picker", panel);
+  const inactColorHex = $("#led-inactive-color-hex", panel);
+  const inactBrightSlider = $("#led-inactive-bright-slider", panel);
+  const updateInactiveBreathing = (hexStr, brVal) => {
+    const rgb = parseHexRgb(hexStr);
+    if (!rgb) return;
+    applyInactive8071(LedEffect.breathing(rgb, inactiveBreathPeriod, brVal, { layout8071: true }));
+  };
+  if (inactColorPicker) inactColorPicker.onchange = () => updateInactiveBreathing(inactColorPicker.value, inactiveBright);
+  if (inactColorHex) inactColorHex.onchange = () => updateInactiveBreathing(inactColorHex.value, inactiveBright);
+  if (inactBrightSlider) {
+    inactBrightSlider.oninput = () => ($("#led-inactive-bright-val", panel).textContent = `${inactBrightSlider.value}%`);
+    inactBrightSlider.onchange = () => updateInactiveBreathing(inactiveBreathHex, Number(inactBrightSlider.value));
+  }
+
+  const selDim = $("#sel-dim-after", panel);
+  if (selDim) {
+    selDim.onchange = () => {
+      if (state.usingRom) return;
+      ensureSlotSeeded(state.editingSlot);
+      const p = currentProfile();
+      p.dimAfterSeconds = selDim.value === "never" ? null : Number(selDim.value);
+      updateDirtyHeader({ edited: true, reason: `Inactivity dim timer updated on ${slotDisplayName(state.editingSlot)}` });
+      renderLightingTab(panel);
+    };
+  }
+
+  const selOff = $("#sel-lights-off-after", panel);
+  if (selOff) {
+    selOff.onchange = () => {
+      if (state.usingRom) return;
+      ensureSlotSeeded(state.editingSlot);
+      const p = currentProfile();
+      p.lightsOffAfterSeconds = selOff.value === "never" ? null : Number(selOff.value);
+      updateDirtyHeader({ edited: true, reason: `Lights-off timer updated on ${slotDisplayName(state.editingSlot)}` });
+      renderLightingTab(panel);
+    };
+  }
+
+  const chkStartup = $("#chk-startup-anim", panel);
+  if (chkStartup) {
+    chkStartup.onchange = async () => {
+      const want = chkStartup.checked;
+      chkStartup.disabled = true;
+      try {
+        const res = await state.dev.setStartupEffect8071(want);
+        state.startupEffect8071 = { ...state.startupEffect8071, enabled: res.enabled };
+        toast(`Startup animation ${res.enabled ? "enabled" : "disabled"} on device.`, "success");
+      } catch (err) {
+        chkStartup.checked = !want;
+        toast(`Could not update startup animation: ${err.message}`, "error");
+      } finally {
+        chkStartup.disabled = false;
+      }
+    };
+  }
+}
+
+function renderLighting1300Tab(panel) {
+  const zIdx = Math.min(state.selectedZone, state.ledZones.length - 1);
+  const zone = state.ledZones[zIdx];
+  const st = zone?.state ?? { mode: LED_1300_MODES.ON, brightness: 100, periodMs: 4000 };
+
+  const svgHtml = renderMouseSvg({
+    shape: state.dev.modelInfo.shape,
+    mode: "light",
+    positions: state.dev.modelInfo.positions,
+    hasRgb: true,
+    leds: previewLedsForSvg(currentProfile()),
+    selectedZone: zone?.ledType === 4 ? 1 : 0,
+  });
+
+  const modeChoices = [
+    { mode: LED_1300_MODES.OFF, label: "Off" },
+    { mode: LED_1300_MODES.ON, label: "On" },
+    { mode: LED_1300_MODES.BREATHING, label: "Breathing" },
+  ].filter((m) => zone && (zone.caps & m.mode));
+
+  panel.innerHTML = `
+    <div class="assignments-layout">
+      <div class="card mouse-stage-card">
+        <div style="font-weight:700;font-size:13px;color:var(--text-1)">Monochrome Blue LED Preview</div>
+        <div id="lighting-svg-host" style="width:100%">${svgHtml}</div>
+        <div style="font-size:12px;color:var(--text-2);text-align:center">
+          Click either LED zone on the mouse to select it.
+        </div>
+      </div>
+
+      <div class="card stack-lg">
+        <div class="card-head" style="margin-bottom:0">
+          <div>
+            <h3>Blue LED Control — ${esc(state.dev.model)}</h3>
+            <p class="card-sub">Feature <code>0x1300 LedControl</code> (${state.ledZones.length} monochrome blue LED zones)</p>
+          </div>
+        </div>
+
+        <div class="segmented">
+          ${state.ledZones
+            .map(
+              (z) =>
+                `<button type="button" class="seg-btn ${z.index === zIdx ? "is-active" : ""}" data-led1300-zone="${z.index}">${esc(
+                  z.label
+                )}</button>`
+            )
+            .join("")}
+        </div>
+
+        <div>
+          <div style="font-size:12px;color:var(--text-2);margin-bottom:8px">LED Mode</div>
+          <div class="segmented">
+            ${modeChoices
+              .map(
+                (m) =>
+                  `<button type="button" class="seg-btn ${st.mode === m.mode ? "is-active" : ""}" data-led1300-mode="${m.mode}">${esc(
+                    m.label
+                  )}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+
+        ${
+          st.mode === LED_1300_MODES.BREATHING
+            ? `
+            <div class="stack-lg" style="gap:12px">
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+                  <span style="color:var(--text-2)">Breathing Period</span>
+                  <span class="mono" id="led1300-period-val">${st.periodMs} ms</span>
+                </div>
+                <div class="range-row">
+                  <input type="range" id="led1300-period-slider" min="1000" max="10000" step="250" value="${Math.min(10000, Math.max(1000, st.periodMs))}" />
+                </div>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+                  <span style="color:var(--text-2)">Brightness</span>
+                  <span class="mono" id="led1300-bright-val">${st.brightness}%</span>
+                </div>
+                <div class="range-row">
+                  <input type="range" id="led1300-bright-slider" min="1" max="100" step="1" value="${st.brightness}" />
+                </div>
+              </div>
+            </div>
+          `
+            : ""
+        }
+
+        <div style="font-size:12px;color:var(--text-2)">
+          Changes write directly via <code>0x1300 LedControl</code> and immediately hand DPI/profile indicator control back to the mouse firmware.
+        </div>
+      </div>
+    </div>
+  `;
+
+  const apply1300 = async (nextState) => {
+    try {
+      await state.dev.setLed1300State(zone.index, nextState);
+      toast(`${zone.label} updated.`, "success");
+      renderLightingTab(panel);
+    } catch (err) {
+      toast(`Failed to update ${zone.label}: ${err.message}`, "error");
+    }
+  };
+
+  for (const btn of $$("[data-led1300-zone]", panel)) {
+    btn.onclick = () => {
+      state.selectedZone = Number(btn.dataset.led1300Zone);
+      renderLightingTab(panel);
+    };
+  }
+  for (const el of $$(".mouse-led-zone", panel)) {
+    el.onclick = () => {
+      const svgZone = Number(el.dataset.zone);
+      const target = state.ledZones.find((z) => (svgZone === 1 ? z.ledType === 4 : z.ledType === 2));
+      state.selectedZone = target ? target.index : Math.min(svgZone, state.ledZones.length - 1);
+      renderLightingTab(panel);
+    };
+  }
+  for (const btn of $$("[data-led1300-mode]", panel)) {
+    btn.onclick = () => {
+      const mode = Number(btn.dataset.led1300Mode);
+      apply1300({ mode, brightness: st.brightness || 100, periodMs: st.periodMs || 4000 });
+    };
+  }
+  const pSlider = $("#led1300-period-slider", panel);
+  if (pSlider) {
+    pSlider.oninput = () => ($("#led1300-period-val", panel).textContent = `${pSlider.value} ms`);
+    pSlider.onchange = () =>
+      apply1300({ mode: LED_1300_MODES.BREATHING, brightness: st.brightness || 100, periodMs: Number(pSlider.value) });
+  }
+  const bSlider = $("#led1300-bright-slider", panel);
+  if (bSlider) {
+    bSlider.oninput = () => ($("#led1300-bright-val", panel).textContent = `${bSlider.value}%`);
+    bSlider.onchange = () =>
+      apply1300({ mode: LED_1300_MODES.BREATHING, brightness: Number(bSlider.value), periodMs: st.periodMs || 4000 });
+  }
+}
+
+function renderLighting8070Tab(panel) {
   const profile = currentProfile();
   const zIdx = Math.min(state.selectedZone, state.ledZones.length - 1);
   const effect = profile.leds[zIdx] ?? LedEffect.off();
@@ -2736,12 +3421,6 @@ function renderLightingTab(panel) {
     }
     updateDirtyHeader({ edited: true, reason: `RGB lighting updated on ${slotDisplayName(state.editingSlot)}` });
     renderLightingTab(panel);
-  };
-
-  const parseHexRgb = (h) => {
-    const clean = h.replace("#", "").trim();
-    if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
-    return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)];
   };
 
   $("#chk-sync-zones", panel).onchange = (e) => {
@@ -3028,7 +3707,7 @@ function renderProfilesTab(panel) {
         toast("No factory ROM profile available.", "error");
         return;
       }
-      state.profiles.set(slot, Profile.decode(seal(rom.raw)));
+      state.profiles.set(slot, decodeProfile(seal(rom.raw)));
       state.emptySlots.delete(slot);
       toast(
         state.autoSave ? `Reset Slot ${slot} to factory ROM defaults` : `Reset Slot ${slot} to factory ROM defaults (click Save to Mouse to flash)`,
@@ -4380,14 +5059,45 @@ function renderDiagnosticsTab(panel) {
         <table class="data-table">
           <thead><tr><th>Capability</th><th>G502 Hub Web (WebHID)</th><th>Desktop <code>g502-hub</code></th></tr></thead>
           <tbody>
-            <tr><td>Zero-install local browser UI</td><td>Yes (Chromium / Vivaldi / Edge)</td><td>Python + PySide6 desktop app</td></tr>
-            <tr><td>Onboard DPI (0x2201 &amp; 0x2202 44K), Polling (0x8060/0x8061), Angle Snap</td><td>Full support</td><td>Full support</td></tr>
+            <tr><td>Zero-install local browser UI</td><td>Yes (Linux, Windows &amp; macOS)</td><td>Linux only (Python + PySide6)</td></tr>
+            <tr><td>Onboard DPI (0x2201 &amp; 0x2202 44K + LOD), Polling (0x8060/0x8061), Angle Snap</td><td>Full support</td><td>Full support</td></tr>
             <tr><td>11-Button Normal + G-Shift Remapping &amp; Profiles</td><td>Full support (byte-exact RMW)</td><td>Full support</td></tr>
-            <tr><td>0x8070 RGB Lighting (HERO / LIGHTSPEED / Proteus Spectrum)</td><td>Full support</td><td>Full support</td></tr>
+            <tr><td>0x8070 2-Zone RGB Lighting (HERO / LIGHTSPEED / Proteus Spectrum)</td><td>Full support</td><td>Full support</td></tr>
+            <tr><td>0x8071 Onboard RGB Strip + Timers &amp; Startup Toggle (G502 X PLUS)</td><td>Full onboard support (fmt 5)</td><td>Pending (#30)</td></tr>
+            <tr><td>0x1300 Monochrome Blue LED Control (G502 Proteus Core)</td><td>Full support (Off / On / Breathing)</td><td>Not yet supported</td></tr>
             <tr><td>Page-load Backups, Granular Changes Revert &amp; <code>.g502profile</code> Sharing</td><td>Full support (100% compatible)</td><td>Disk backups &amp; sharing</td></tr>
             <tr><td>Auto per-app profile switching / uinput host macros / screen LightSync</td><td>Not possible in browser sandbox</td><td>Desktop daemon + KWin/uinput</td></tr>
           </tbody>
         </table>
+
+        <div style="margin-top:4px">
+          <h4 style="margin:0 0 8px;font-size:13px;color:var(--text-0)">Supported G502 Family Matrix</h4>
+          <div style="overflow-x:auto">
+            <table class="data-table">
+              <thead><tr><th>Model</th><th>USB / Wireless PIDs</th><th>Sensor &amp; DPI</th><th>Profiles</th><th>Lighting</th><th>Battery</th></tr></thead>
+              <tbody>
+                ${ALL_MODELS.map((m) => {
+                  const pids = [
+                    ...m.cable.map((p) => p.toString(16).padStart(4, "0")),
+                    ...m.nodes.map((p) => `${p.toString(16).padStart(4, "0")} (node)`),
+                    ...m.receivers.map((p) => `${p.toString(16).padStart(4, "0")} (rx)`),
+                  ].join(", ");
+                  const isCurrent = state.dev?.modelInfo?.deviceId === m.deviceId;
+                  return `
+                    <tr ${isCurrent ? 'style="background:rgba(6,214,240,0.08)"' : ""}>
+                      <td><strong>${esc(m.name)}</strong>${isCurrent ? ' <span class="badge-flag">Connected</span>' : ""}</td>
+                      <td class="mono" style="font-size:11.5px">${esc(pids)}</td>
+                      <td>${esc(m.sensorSummary)}</td>
+                      <td>${esc(m.profilesSummary)}</td>
+                      <td>${esc(m.lightingSummary)}</td>
+                      <td>${esc(m.batterySummary)}</td>
+                    </tr>
+                  `;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </div>
   `;

@@ -16,6 +16,8 @@ import {
   FEATURES,
   FEATURE_NAMES,
   FEATURE_TYPE_FLAGS,
+  LED_1300_MODES,
+  LED_1300_TYPES,
   isBlockedFeature,
   resolveModel,
 } from "./constants.js";
@@ -54,6 +56,34 @@ import {
 export const MODE_ONBOARD = 1;
 export const MODE_HOST = 2;
 export const ROM = ROM_BASE;
+
+// 0x8071 manageSwControl payloads (Solaar / LibreHub verified):
+// [0x01 = set, 0x03 = full SW mode, 0x04 = keep firmware NV config] / [0x01, 0x00, 0x00] to release.
+const RGB8071_SW_ACTIVE = [0x01, 0x03, 0x04];
+const RGB8071_SW_RELEASE = [0x01, 0x00, 0x00];
+
+function encodeRgb8071LiveParams(effect) {
+  const p = new Uint8Array(10);
+  const period = Math.min(0xffff, Math.max(0, Math.round(effect.periodMs || 0)));
+  const brightness = Math.min(100, Math.max(1, Math.round(effect.brightness || 100)));
+  if (effect.effect === 0x01) {
+    p[0] = effect.color[0] & 0xff;
+    p[1] = effect.color[1] & 0xff;
+    p[2] = effect.color[2] & 0xff;
+  } else if (effect.effect === 0x0a) {
+    p[0] = effect.color[0] & 0xff;
+    p[1] = effect.color[1] & 0xff;
+    p[2] = effect.color[2] & 0xff;
+    p[3] = (period >> 8) & 0xff;
+    p[4] = period & 0xff;
+    p[6] = brightness & 0xff;
+  } else if (effect.effect === 0x03) {
+    p[5] = (period >> 8) & 0xff;
+    p[6] = period & 0xff;
+    p[7] = brightness & 0xff;
+  }
+  return p;
+}
 
 export class WriteRejectedError extends Error {
   constructor(message) {
@@ -252,6 +282,9 @@ export class G502Device {
     }
     this._onboardInfo = null;
     this._zones = null;
+    this._ledFeature = undefined;
+    this._rgb8071Claimed = false;
+    this._startupNvColors = null;
     this._featureTable = null;
     this._dpiCaps = new Map();
     this._lastLod = null;
@@ -482,6 +515,9 @@ export class G502Device {
     if (mode !== MODE_ONBOARD && mode !== MODE_HOST) {
       throw new Error("mode must be 1 (onboard) or 2 (host)");
     }
+    if (mode === MODE_ONBOARD && this._rgb8071Claimed) {
+      await this.setLedSoftwareControl(false);
+    }
     await this.call(FEATURES.ONBOARD_PROFILES, 1, [mode]);
   }
 
@@ -491,6 +527,9 @@ export class G502Device {
   }
 
   async setCurrentProfile(sector) {
+    if (this._rgb8071Claimed) {
+      await this.setLedSoftwareControl(false);
+    }
     await this.call(FEATURES.ONBOARD_PROFILES, 3, [(sector >> 8) & 0xff, sector & 0xff]);
   }
 
@@ -669,7 +708,8 @@ export class G502Device {
   }
 
   async readProfile(sector) {
-    return Profile.decode(await this.readSector(sector));
+    const info = await this.onboardInfo();
+    return Profile.decode(await this.readSector(sector), { layout8071: info.profileFormat === 5 });
   }
 
   async writeProfile(sector, profile) {
@@ -678,6 +718,9 @@ export class G502Device {
 
   async reloadCurrentProfile(dpiIndex = null) {
     return this.withExclusive(async () => {
+      if (this._rgb8071Claimed) {
+        await this.setLedSoftwareControl(false);
+      }
       const current = await this.getCurrentProfile();
       let targetDpiIndex = dpiIndex;
       if (targetDpiIndex === null || targetDpiIndex === undefined) {
@@ -975,34 +1018,116 @@ export class G502Device {
     }
   }
 
-  // ---------------------------------------------------------------- LEDs (0x8070)
+  // ---------------------------------------------------------------- LEDs (0x8070, 0x8071 & 0x1300)
+
+  async ledFeature(forceRefresh = false) {
+    if (this._ledFeature !== undefined && !forceRefresh) return this._ledFeature;
+    if (await this.hasFeature(FEATURES.COLOR_LED_EFFECTS)) {
+      this._ledFeature = FEATURES.COLOR_LED_EFFECTS;
+    } else if (await this.hasFeature(FEATURES.RGB_EFFECTS)) {
+      this._ledFeature = FEATURES.RGB_EFFECTS;
+    } else if (await this.hasFeature(FEATURES.LED_CONTROL)) {
+      this._ledFeature = FEATURES.LED_CONTROL;
+    } else {
+      this._ledFeature = null;
+    }
+    return this._ledFeature;
+  }
 
   async ledZones(forceRefresh = false) {
     if (this._zones && !forceRefresh) return this._zones;
     this._zones = [];
-    if (!(await this.hasFeature(FEATURES.COLOR_LED_EFFECTS))) {
+    const fid = await this.ledFeature(forceRefresh);
+    if (!fid) return this._zones;
+
+    if (fid === FEATURES.COLOR_LED_EFFECTS) {
+      const info = await this.call(FEATURES.COLOR_LED_EFFECTS, 0);
+      const zoneCount = info[0];
+      for (let z = 0; z < zoneCount; z++) {
+        const zi = await this.call(FEATURES.COLOR_LED_EFFECTS, 1, [z]);
+        const location = (zi[1] << 8) | zi[2];
+        const effectCount = zi[3];
+        const effects = new Map(); // effectId -> zoneEffectIdx
+        for (let e = 0; e < effectCount; e++) {
+          const ei = await this.call(FEATURES.COLOR_LED_EFFECTS, 2, [z, e]);
+          const effectId = (ei[2] << 8) | ei[3];
+          effects.set(effectId, e);
+        }
+        this._zones.push({
+          index: z,
+          location,
+          feature: FEATURES.COLOR_LED_EFFECTS,
+          name: LED_LOCATIONS[location] ?? `zone-${location}`,
+          label: location === 1 ? "DPI Lights (Primary)" : location === 2 ? "G Logo" : `Zone ${z + 1}`,
+          effects,
+        });
+      }
       return this._zones;
     }
-    const info = await this.call(FEATURES.COLOR_LED_EFFECTS, 0);
-    const zoneCount = info[0];
-    for (let z = 0; z < zoneCount; z++) {
-      const zi = await this.call(FEATURES.COLOR_LED_EFFECTS, 1, [z]);
-      const location = (zi[1] << 8) | zi[2];
-      const effectCount = zi[3];
-      const effects = new Map(); // effectId -> zoneEffectIdx
-      for (let e = 0; e < effectCount; e++) {
-        const ei = await this.call(FEATURES.COLOR_LED_EFFECTS, 2, [z, e]);
-        const effectId = (ei[2] << 8) | ei[3];
-        effects.set(effectId, e);
+
+    if (fid === FEATURES.RGB_EFFECTS) {
+      const info = await this.call(FEATURES.RGB_EFFECTS, 0, [0xff, 0xff, 0x00]);
+      const zoneCount = info[2];
+      for (let z = 0; z < zoneCount; z++) {
+        const zi = await this.call(FEATURES.RGB_EFFECTS, 0, [z, 0xff, 0x00]);
+        const location = (zi[2] << 8) | zi[3];
+        const effectCount = zi[4];
+        const effects = new Map();
+        for (let e = 0; e < effectCount; e++) {
+          const ei = await this.call(FEATURES.RGB_EFFECTS, 0, [z, e, 0x00]);
+          const effectId = (ei[2] << 8) | ei[3];
+          effects.set(effectId, e);
+        }
+        this._zones.push({
+          index: z,
+          location,
+          feature: FEATURES.RGB_EFFECTS,
+          name: LED_LOCATIONS[location] ?? `zone-${location}`,
+          label: zoneCount === 1 ? "LIGHTSYNC 8-LED Strip" : LED_LOCATIONS[location] ?? `Zone ${z + 1}`,
+          effects,
+        });
       }
-      this._zones.push({
-        index: z,
-        location,
-        name: LED_LOCATIONS[location] ?? `zone-${location}`,
-        label: location === 1 ? "DPI Lights (Primary)" : location === 2 ? "G Logo" : `Zone ${z + 1}`,
-        effects,
-      });
+      return this._zones;
     }
+
+    if (fid === FEATURES.LED_CONTROL) {
+      const countReply = await this.call(FEATURES.LED_CONTROL, 0);
+      const count = countReply[0];
+      for (let i = 0; i < count; i++) {
+        const info = await this.call(FEATURES.LED_CONTROL, 1, [i]);
+        const ledType = info[1];
+        const physicalCount = info[2];
+        const caps = (info[3] << 8) | info[4];
+        const nvCaps = info[5];
+        let ledState = { mode: LED_1300_MODES.ON, brightness: 100, periodMs: 4000 };
+        try {
+          ledState = await this.readLed1300State(i);
+        } catch {
+          // keep default state if device declines getLedState
+        }
+        const effects = new Map();
+        if (caps & LED_1300_MODES.OFF) effects.set(LED_1300_MODES.OFF, 0);
+        if (caps & LED_1300_MODES.ON) effects.set(LED_1300_MODES.ON, 1);
+        if (caps & LED_1300_MODES.BREATHING) effects.set(LED_1300_MODES.BREATHING, 2);
+        const label = LED_1300_TYPES[ledType] ?? `LED ${i + 1}`;
+        this._zones.push({
+          index: i,
+          location: ledType,
+          ledType,
+          physicalCount,
+          caps,
+          nvCaps,
+          state: ledState,
+          monochrome: true,
+          feature: FEATURES.LED_CONTROL,
+          name: ledType === 4 ? "logo" : ledType === 2 ? "dpi" : `led-${i}`,
+          label,
+          effects,
+        });
+      }
+      return this._zones;
+    }
+
     return this._zones;
   }
 
@@ -1010,25 +1135,171 @@ export class G502Device {
     const zones = await this.ledZones();
     const z = zones[zoneIndex];
     if (!z) throw new Error(`Unknown LED zone ${zoneIndex}`);
-    if (!z.effects.has(effect.effect)) {
-      throw new Error(`Zone ${zoneIndex} does not support effect 0x${effect.effect.toString(16)}`);
+
+    if (z.feature === FEATURES.RGB_EFFECTS) {
+      if (!z.effects.has(effect.effect)) {
+        throw new Error(`Zone ${zoneIndex} does not support live 0x8071 effect 0x${effect.effect.toString(16)}`);
+      }
+      if (!this._rgb8071Claimed) {
+        await this.setLedSoftwareControl(true);
+      }
+      const effectIdx = z.effects.get(effect.effect);
+      const params = encodeRgb8071LiveParams(effect);
+      const payload = new Uint8Array(13);
+      payload[0] = z.index & 0xff;
+      payload[1] = effectIdx & 0xff;
+      payload.set(params, 2);
+      payload[12] = 0x01; // Solaar / G HUB 13-byte write marker
+      await this.call(FEATURES.RGB_EFFECTS, 1, payload);
+      return;
     }
-    const effectIdx = z.effects.get(effect.effect);
-    const params = effect.encode().subarray(1); // 10 parameter bytes
-    const payload = new Uint8Array(13);
-    payload[0] = zoneIndex & 0xff;
-    payload[1] = effectIdx & 0xff;
-    payload.set(params, 2);
-    if (effect.effect === 0x01) {
-      payload[5] = 0x02; // no ramp for live fixed color (matches G HUB & g502-hub)
+
+    if (z.feature === FEATURES.COLOR_LED_EFFECTS) {
+      if (!z.effects.has(effect.effect)) {
+        throw new Error(`Zone ${zoneIndex} does not support effect 0x${effect.effect.toString(16)}`);
+      }
+      const effectIdx = z.effects.get(effect.effect);
+      const params = effect.encode().subarray(1); // 10 parameter bytes
+      const payload = new Uint8Array(13);
+      payload[0] = zoneIndex & 0xff;
+      payload[1] = effectIdx & 0xff;
+      payload.set(params, 2);
+      if (effect.effect === 0x01) {
+        payload[5] = 0x02; // no ramp for live fixed color (matches G HUB & g502-hub)
+      }
+      payload[12] = persistence & 0xff; // 0 = volatile RAM only
+      await this.call(FEATURES.COLOR_LED_EFFECTS, 3, payload);
+      return;
     }
-    payload[12] = persistence & 0xff; // 0 = volatile RAM only
-    await this.call(FEATURES.COLOR_LED_EFFECTS, 3, payload);
+
+    throw new Error(`Unsupported LED feature for zone ${zoneIndex}`);
   }
 
   async setLedSoftwareControl(on) {
-    if (!(await this.hasFeature(FEATURES.COLOR_LED_EFFECTS))) return;
-    await this.call(FEATURES.COLOR_LED_EFFECTS, 8, on ? [1, 1] : [0, 0]);
+    const fid = await this.ledFeature();
+    if (fid === FEATURES.RGB_EFFECTS) {
+      const want = Boolean(on);
+      if (want === this._rgb8071Claimed) return;
+      await this.call(FEATURES.RGB_EFFECTS, 5, want ? RGB8071_SW_ACTIVE : RGB8071_SW_RELEASE);
+      this._rgb8071Claimed = want;
+      return;
+    }
+    if (fid === FEATURES.COLOR_LED_EFFECTS) {
+      await this.call(FEATURES.COLOR_LED_EFFECTS, 8, on ? [1, 1] : [0, 0]);
+    }
+  }
+
+  /**
+   * Read 0x8071 fn 3 NvConfig startup animation (capability 0x0001).
+   * Persisted non-volatile on the mouse; on G502 X PLUS only the On/Off toggle is honored.
+   */
+  async readStartupEffect8071() {
+    if (!(await this.hasFeature(FEATURES.RGB_EFFECTS))) {
+      return { supported: false, enabled: false };
+    }
+    try {
+      const r = await this.call(FEATURES.RGB_EFFECTS, 3, [0x00, 0x00, 0x01]);
+      if (!r || r.length < 10) return { supported: false, enabled: false };
+      this._startupNvColors = new Uint8Array(r.subarray(4, 10));
+      return {
+        supported: true,
+        enabled: r[3] === 0x01,
+        rawColors: new Uint8Array(this._startupNvColors),
+      };
+    } catch {
+      return { supported: false, enabled: false };
+    }
+  }
+
+  async setStartupEffect8071(enabled) {
+    if (!(await this.hasFeature(FEATURES.RGB_EFFECTS))) {
+      throw new Error("Device does not expose 0x8071 RGB Effects");
+    }
+    if (!this._startupNvColors) {
+      const cur = await this.readStartupEffect8071();
+      if (!cur.supported) throw new Error("Startup animation NvConfig is not supported on this firmware");
+    }
+    const colors = this._startupNvColors ?? new Uint8Array([0xff, 0x00, 0x81, 0x80, 0xaa, 0xff]);
+    const payload = [0x01, 0x00, 0x01, enabled ? 0x01 : 0x02, ...colors];
+    await this.call(FEATURES.RGB_EFFECTS, 3, payload);
+    return { supported: true, enabled: Boolean(enabled) };
+  }
+
+  /**
+   * Read state of a non-RGB 0x1300 LedControl zone (e.g. G502 Proteus Core).
+   */
+  async readLed1300State(ledIndex) {
+    const r = await this.call(FEATURES.LED_CONTROL, 4, [ledIndex & 0xff]);
+    const mode = (r[1] << 8) | r[2];
+    if (mode === LED_1300_MODES.BREATHING) {
+      const rawBright = (r[3] << 8) | r[4];
+      const brightness = rawBright > 100 ? Math.min(100, Math.max(1, Math.round((rawBright / 255) * 100))) : Math.min(100, Math.max(1, rawBright || 100));
+      const periodMs = ((r[5] << 8) | r[6]) || 4000;
+      const timeout = (r[7] << 8) | r[8];
+      return { mode, brightness, periodMs, timeout };
+    }
+    return { mode: mode || LED_1300_MODES.OFF, brightness: 100, periodMs: 4000, timeout: 300 };
+  }
+
+  /**
+   * Write state to a non-RGB 0x1300 LedControl zone (G502 Proteus Core).
+   * Matches libratbag's hidpp20drv_update_led_1300: briefly takes SW control (fn 3 = 1),
+   * sends setLedState (fn 5, long report), and always restores HW control (fn 3 = 0)
+   * so hardware DPI/profile indicators keep working.
+   */
+  async setLed1300State(ledIndex, { mode = LED_1300_MODES.ON, brightness = 100, periodMs = 4000, timeout = 300 } = {}) {
+    return this.withExclusive(async () => {
+      const zones = await this.ledZones();
+      const z = zones.find((item) => item.index === ledIndex && item.feature === FEATURES.LED_CONTROL);
+      if (!z) throw new Error(`Unknown 0x1300 LED index ${ledIndex}`);
+      if (!(z.caps & mode)) {
+        throw new Error(`LED ${ledIndex} does not support mode 0x${mode.toString(16)}`);
+      }
+
+      const payload = new Uint8Array(9);
+      payload[0] = ledIndex & 0xff;
+      payload[1] = (mode >> 8) & 0xff;
+      payload[2] = mode & 0xff;
+      if (mode === LED_1300_MODES.BREATHING) {
+        const bright255 = Math.min(255, Math.max(1, Math.round((Math.min(100, Math.max(1, brightness)) / 100) * 255)));
+        const pMs = Math.min(0xffff, Math.max(500, Math.round(periodMs)));
+        const t = Math.min(0xffff, Math.max(0, Math.round(timeout)));
+        payload[3] = (bright255 >> 8) & 0xff;
+        payload[4] = bright255 & 0xff;
+        payload[5] = (pMs >> 8) & 0xff;
+        payload[6] = pMs & 0xff;
+        payload[7] = (t >> 8) & 0xff;
+        payload[8] = t & 0xff;
+      } else {
+        // HIDPP20_LED_SW_CONTROL_LED_INDEX_ALL = 0x00FF (matches libratbag)
+        payload[3] = 0x00;
+        payload[4] = 0xff;
+      }
+
+      let swActive = false;
+      try {
+        const curSw = await this.call(FEATURES.LED_CONTROL, 2);
+        swActive = Boolean(curSw[0]);
+      } catch {
+        swActive = false;
+      }
+      if (!swActive) {
+        await this.call(FEATURES.LED_CONTROL, 3, [1]);
+      }
+      try {
+        await this.call(FEATURES.LED_CONTROL, 5, payload);
+      } finally {
+        await this.call(FEATURES.LED_CONTROL, 3, [0]).catch(() => {});
+      }
+
+      z.state = {
+        mode,
+        brightness: Math.min(100, Math.max(1, Math.round(brightness))),
+        periodMs: Math.round(periodMs),
+        timeout: Math.round(timeout),
+      };
+      return z.state;
+    });
   }
 
   // ---------------------------------------------------------------- Battery (0x1004 & 0x1001)

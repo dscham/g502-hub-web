@@ -25,8 +25,8 @@ import {
   summarizeBackupDocument,
 } from "../src/backups.js";
 import { G502Device } from "../src/device.js";
-import { Binding, bytesEqual, seal } from "../src/onboard.js";
-import { createVirtualG502X } from "./helpers/virtual-device.js";
+import { Binding, LedEffect, bytesEqual, seal } from "../src/onboard.js";
+import { createVirtualG502X, createVirtualG502XPlus } from "./helpers/virtual-device.js";
 
 function createMockStorage() {
   const map = new Map();
@@ -446,4 +446,46 @@ test("filterRecords, paginateBackups, and URL params work cleanly for both Chang
     pageSize: 20,
     deviceOnly: true,
   });
+});
+
+test("G502 X PLUS format-5 lighting & timer changes diff cleanly and selectively revert atomically", async () => {
+  const dev = await G502Device.connect(createVirtualG502XPlus());
+  const baseDoc = await dev.dumpBackup();
+
+  const p1 = await dev.readProfile(1);
+  p1.setActive8071Led(LedEffect.fixed([0x06, 0xd6, 0xf0], { layout8071: true })); // switches slot 0 -> slot 1 + ledFlags bit0
+  p1.setInactive8071Led(LedEffect.breathing([0x00, 0xff, 0xff], 5000, 50, { layout8071: true })); // switches alt0 -> alt1 + bit1
+  p1.dimAfterSeconds = 300;
+  p1.lightsOffAfterSeconds = null;
+  await dev.writeProfile(1, p1);
+
+  const curDoc = await dev.dumpBackup();
+  const detailed = computeDetailedChanges(baseDoc, curDoc, { deviceId: dev.deviceId });
+  const kinds = detailed.items.map((i) => i.kind).sort();
+  assert.deepEqual(kinds, ["dim_after", "led_8071_active", "led_8071_inactive", "lights_off"]);
+
+  // Selectively revert ONLY active lighting -> restores leds[0], leds[1], and ledFlags bit 0 while keeping inactive + timers
+  const activeItem = detailed.items.find((i) => i.kind === "led_8071_active");
+  const partial = computeSelectiveRevertSectors(baseDoc, curDoc, [activeItem]);
+  assert.equal(partial.sectorsToWrite.length, 1);
+  await dev.writeSector(1, partial.sectorsToWrite[0].data);
+
+  const midDoc = await dev.dumpBackup();
+  const midDetailed = computeDetailedChanges(baseDoc, midDoc, { deviceId: dev.deviceId });
+  assert.deepEqual(
+    midDetailed.items.map((i) => i.kind).sort(),
+    ["dim_after", "led_8071_inactive", "lights_off"]
+  );
+  const pMid = await dev.readProfile(1);
+  assert.equal(pMid.getActive8071Led().effect, 0x0f); // Pulsar Point back
+  assert.equal(pMid.getInactive8071Led().effect, 0x0a); // Breathing kept
+  assert.equal(pMid.ledFlags & 0x03, 0x01); // bit 0 restored, bit 1 kept
+
+  // Revert remaining 3 items -> reproduces baseline byte-for-byte
+  const full = computeSelectiveRevertSectors(baseDoc, midDoc, midDetailed.items);
+  await dev.writeSector(1, full.sectorsToWrite[0].data);
+  const finalDoc = await dev.dumpBackup();
+  assert.equal(backupSectorsEqual(baseDoc, finalDoc), true);
+
+  await dev.close();
 });

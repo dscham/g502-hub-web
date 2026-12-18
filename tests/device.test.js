@@ -2,12 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { DEV_MODE, isDevMode } from "../src/config.js";
-import { FEATURES, HERO_POSITIONS, X_POSITIONS } from "../src/constants.js";
+import { FEATURES, HERO_POSITIONS, LED_1300_MODES, X_POSITIONS } from "../src/constants.js";
 import { G502Device, MODE_ONBOARD, ROM, SafetyBlockedError, decodeDeviceEvent } from "../src/device.js";
 import { Binding, LedEffect, Profile, bytesEqual, crcOk } from "../src/onboard.js";
 import { SIMULATOR_PRESETS, createSimulatedDevice } from "../src/simulator.js";
 import { MOUSE_PHOTOS, renderMouseSvg } from "../src/svg-mouse.js";
-import { createVirtualG502Hero, createVirtualG502X } from "./helpers/virtual-device.js";
+import {
+  createVirtualG502Hero,
+  createVirtualG502X,
+  createVirtualG502XPlus,
+  createVirtualProteusCore,
+} from "./helpers/virtual-device.js";
 
 test("Safety denylist strictly blocks DFU (0x00C2) and internal/engineering features (0x18xx, 0x1Exx)", async () => {
   const virtual = createVirtualG502X();
@@ -386,20 +391,21 @@ test("DEV_MODE defaults to false and all 8 simulator presets connect with accura
   assert.equal(SIMULATOR_PRESETS.length, 8);
 
   const expected = {
-    "g502-x-lightspeed": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: false, rgbZones: 0, hasBattery: true, romOnly: false },
-    "g502-hero": { shape: "hero", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 2, hasBattery: false, romOnly: false },
-    "g502-lightspeed": { shape: "hero", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 2, hasBattery: true, romOnly: false },
-    "g502-proteus-spectrum": { shape: "hero", profiles: 3, sectorSize: 256, maxDpi: 12000, hasLod: false, rgbZones: 2, hasBattery: false, romOnly: false },
-    "g502-proteus-core": { shape: "hero", profiles: 3, sectorSize: 256, maxDpi: 12000, hasLod: false, rgbZones: 0, hasBattery: false, romOnly: false },
-    "g502-x": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 0, hasBattery: false, romOnly: false },
-    "g502-x-plus": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: true, rgbZones: 0, hasBattery: true, romOnly: false },
-    "g502-x-rom": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: false, rgbZones: 0, hasBattery: true, romOnly: true },
+    "g502-x-lightspeed": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: false, rgbZones: 0, ledFeat: null, hasBattery: true, romOnly: false },
+    "g502-hero": { shape: "hero", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 2, ledFeat: FEATURES.COLOR_LED_EFFECTS, hasBattery: false, romOnly: false },
+    "g502-lightspeed": { shape: "hero", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 2, ledFeat: FEATURES.COLOR_LED_EFFECTS, hasBattery: true, romOnly: false },
+    "g502-proteus-spectrum": { shape: "hero", profiles: 3, sectorSize: 256, maxDpi: 12000, hasLod: false, rgbZones: 2, ledFeat: FEATURES.COLOR_LED_EFFECTS, hasBattery: false, romOnly: false },
+    "g502-proteus-core": { shape: "hero", profiles: 3, sectorSize: 256, maxDpi: 12000, hasLod: false, rgbZones: 2, ledFeat: FEATURES.LED_CONTROL, hasBattery: false, romOnly: false },
+    "g502-x": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 0, ledFeat: null, hasBattery: false, romOnly: false },
+    "g502-x-plus": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: true, rgbZones: 1, ledFeat: FEATURES.RGB_EFFECTS, hasBattery: true, romOnly: false },
+    "g502-x-rom": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: false, rgbZones: 0, ledFeat: null, hasBattery: true, romOnly: true },
   };
 
   for (const preset of SIMULATOR_PRESETS) {
     const dev = await G502Device.connect(createSimulatedDevice(preset.id));
     const info = await dev.onboardInfo();
     const dpi = await dev.readDpiInfo();
+    const ledFeat = await dev.ledFeature();
     const zones = await dev.ledZones();
     const bat = await dev.battery();
     const userDir = await dev.userDirectory();
@@ -410,11 +416,92 @@ test("DEV_MODE defaults to false and all 8 simulator presets connect with accura
     assert.equal(info.sectorSize, exp.sectorSize, preset.id);
     assert.equal(dpi.max, exp.maxDpi, preset.id);
     assert.equal(Boolean(dpi.hasLod), exp.hasLod, preset.id);
+    assert.equal(ledFeat, exp.ledFeat, preset.id);
     assert.equal(zones.length, exp.rgbZones, preset.id);
     assert.equal(Boolean(bat), exp.hasBattery, preset.id);
     assert.equal(userDir === null, exp.romOnly, preset.id);
     await dev.close();
   }
+});
+
+test("G502 X PLUS (0x8071 RGB Effects + format 5): onboard lighting, NvConfig startup toggle, safe SW control", async () => {
+  const virtual = createVirtualG502XPlus();
+  const dev = await G502Device.connect(virtual);
+
+  assert.equal(dev.model, "G502 X PLUS");
+  assert.equal(await dev.ledFeature(), FEATURES.RGB_EFFECTS);
+
+  const zones = await dev.ledZones();
+  assert.equal(zones.length, 1);
+  assert.equal(zones[0].feature, FEATURES.RGB_EFFECTS);
+  assert.deepEqual([...zones[0].effects.keys()], [0x00, 0x01, 0x0a, 0x03]);
+
+  // Startup animation NvConfig toggle preserves existing NV colors
+  const nvBefore = await dev.readStartupEffect8071();
+  assert.equal(nvBefore.supported, true);
+  assert.equal(nvBefore.enabled, true);
+  await dev.setStartupEffect8071(false);
+  const nvAfter = await dev.readStartupEffect8071();
+  assert.equal(nvAfter.enabled, false);
+  assert.equal(bytesEqual(nvAfter.rawColors, nvBefore.rawColors), true);
+
+  // Onboard format-5 profile read/write with Color Wave + timers
+  const p1 = await dev.readProfile(1);
+  assert.equal(p1.layout8071, true);
+  assert.equal(p1.getActive8071Led().effect, 0x0f);
+  assert.equal(p1.getInactive8071Led().effect, 0x10);
+  p1.setActive8071Led(LedEffect.wave(7000, 0x06, 70));
+  p1.dimAfterSeconds = 300;
+  p1.lightsOffAfterSeconds = 900;
+  await dev.writeProfile(1, p1);
+  const p1Read = await dev.readProfile(1);
+  assert.equal(p1Read.getActive8071Led().effect, 0x04);
+  assert.equal(p1Read.getActive8071Led().direction, 0x06);
+  assert.equal(p1Read.getActive8071Led().brightness, 70);
+  assert.equal(p1Read.dimAfterSeconds, 300);
+  assert.equal(p1Read.lightsOffAfterSeconds, 900);
+
+  // Live 0x8071 setLed claims SW control without forcing host mode, and profile switch releases it first
+  await dev.setLed(0, LedEffect.breathing([0x11, 0x22, 0x33], 2000, 50, { layout8071: true }));
+  assert.equal(virtual.led8071SwControl, true);
+  assert.equal(virtual.mode, MODE_ONBOARD);
+  assert.equal(virtual.led8071.zones[0].liveEffect.effectId, 0x0a);
+  await dev.setCurrentProfile(2);
+  assert.equal(virtual.led8071SwControl, false);
+  assert.equal(virtual.currentProfile, 2);
+
+  await dev.close();
+});
+
+test("G502 Proteus Core (0x1300 LedControl): monochrome blue LEDs enumerate, update, and release SW control", async () => {
+  const virtual = createVirtualProteusCore();
+  const dev = await G502Device.connect(virtual);
+
+  assert.equal(dev.model, "G502 Proteus Core");
+  assert.equal(await dev.ledFeature(), FEATURES.LED_CONTROL);
+
+  const zones = await dev.ledZones();
+  assert.equal(zones.length, 2);
+  assert.equal(zones[0].ledType, 2); // DPI Indicator
+  assert.equal(zones[1].ledType, 4); // G Logo
+  assert.equal(zones[1].feature, FEATURES.LED_CONTROL);
+  assert.equal(zones[1].monochrome, true);
+
+  // Set G Logo LED to Breathing (50%, 3000ms) -> must release SW control back to firmware after write
+  const updated = await dev.setLed1300State(1, { mode: LED_1300_MODES.BREATHING, brightness: 50, periodMs: 3000 });
+  assert.equal(updated.mode, LED_1300_MODES.BREATHING);
+  assert.equal(virtual.led1300SwControl, false);
+  const reread = await dev.readLed1300State(1);
+  assert.equal(reread.mode, LED_1300_MODES.BREATHING);
+  assert.equal(reread.periodMs, 3000);
+  assert.equal(reread.brightness, 50);
+
+  // Set DPI LED Off -> still restores HW control
+  await dev.setLed1300State(0, { mode: LED_1300_MODES.OFF });
+  assert.equal(virtual.led1300SwControl, false);
+  assert.equal((await dev.readLed1300State(0)).mode, LED_1300_MODES.OFF);
+
+  await dev.close();
 });
 
 test("renderMouseSvg uses Logitech product photos and maps all 11 hotspots cleanly for both HERO and X shapes", () => {
@@ -425,8 +512,22 @@ test("renderMouseSvg uses Logitech product photos and maps all 11 hotspots clean
   const xAssign = renderMouseSvg({ shape: "x", mode: "assign", positions: X_POSITIONS, selectedSlot: 4, hasRgb: false });
   assert.match(xAssign, new RegExp(MOUSE_PHOTOS.x.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.equal([...xAssign.matchAll(/class="mouse-hotspot/g)].length, 11);
+  assert.equal([...xAssign.matchAll(/class="led-glow-group/g)].length, 0);
   // On G502 X, onboard slot 4 maps to HERO spot 5 (Sniper G6)
   assert.match(xAssign, /data-slot="4" data-hero-slot="5"/);
+
+  const xPlusLight = renderMouseSvg({
+    shape: "x",
+    mode: "light",
+    positions: X_POSITIONS,
+    hasRgb: true,
+    leds: [LedEffect.wave(5000, 0x06, 100)],
+    selectedZone: 0,
+  });
+  assert.equal([...xPlusLight.matchAll(/class="mouse-led-zone/g)].length, 1);
+  assert.match(xPlusLight, /8-LED STRIP/);
+  assert.match(xPlusLight, /stripWave-x-light/);
+  assert.match(xPlusLight, /led-cycle-rev/);
 
   const heroLight = renderMouseSvg({
     shape: "hero",

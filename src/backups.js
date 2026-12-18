@@ -139,6 +139,21 @@ function positionsForDevice(deviceId, deviceName) {
   return HERO_POSITIONS;
 }
 
+function isRgb8071Device(deviceId, deviceName) {
+  if (deviceId) {
+    const pid = Number.parseInt(String(deviceId).split(":")[1] ?? "", 16);
+    if (Number.isFinite(pid) && (pid === 0xc095 || pid === 0x4099)) return true;
+  }
+  const lower = String(deviceName ?? "").toLowerCase();
+  return lower.includes("g502 x plus");
+}
+
+function formatTimerSeconds(sec) {
+  if (sec === null || sec === undefined || sec === 0xffff) return "Never";
+  if (sec % 60 === 0 && sec >= 60) return `${sec / 60} min`;
+  return `${sec} s`;
+}
+
 function rgbToHex(rgb) {
   return (
     "#" +
@@ -150,7 +165,7 @@ function rgbToHex(rgb) {
 }
 
 function cloneProfile(p) {
-  return Profile.decode(p.encode());
+  return p.clone();
 }
 
 /**
@@ -256,6 +271,8 @@ function applyKnownProfileFields(target, source) {
   target.name = source.name;
   target.reportIntervalMs = source.reportIntervalMs;
   target.angleSnapping = source.angleSnapping;
+  target.dimAfterSeconds = source.dimAfterSeconds;
+  target.lightsOffAfterSeconds = source.lightsOffAfterSeconds;
   target.defaultDpiIndex = source.defaultDpiIndex;
   target.shiftDpiIndex = source.shiftDpiIndex;
   target.dpi = [...source.dpi];
@@ -264,6 +281,7 @@ function applyKnownProfileFields(target, source) {
   target.gshift = [...source.gshift];
   target.leds = [...source.leds];
   target.altLeds = [...source.altLeds];
+  target.ledFlags = source.ledFlags;
 }
 
 function formatDpiVal(v) {
@@ -465,8 +483,9 @@ export function computeDetailedChanges(baselineDoc, currentDoc, { deviceId = nul
         continue;
       }
 
-      const pa = Profile.decode(rawA);
-      const pb = Profile.decode(rawB);
+      const layout8071 = isRgb8071Device(deviceId, b.name || a.name);
+      const pa = Profile.decode(rawA, { layout8071 });
+      const pb = Profile.decode(rawB, { layout8071 });
       const scopeLabel = pb.label ? `${slotTag} · ${pb.label}` : pa.label ? `${slotTag} · ${pa.label}` : slotTag;
 
       if ((pa.name ?? null) !== (pb.name ?? null)) {
@@ -615,46 +634,147 @@ export function computeDetailedChanges(baselineDoc, currentDoc, { deviceId = nul
         }
       }
 
-      for (let z = 0; z < 2; z++) {
-        const la = pa.leds[z];
-        const lb = pb.leds[z];
-        if (la && lb && !bytesEqual(la.encode(), lb.encode())) {
-          const zoneLabel = z === 0 ? "Primary LED" : "Logo LED";
+      if (layout8071) {
+        const activeChanged =
+          !bytesEqual(pa.leds[0].encode(), pb.leds[0].encode()) ||
+          !bytesEqual(pa.leds[1].encode(), pb.leds[1].encode()) ||
+          (pa.ledFlags & 0x01) !== (pb.ledFlags & 0x01);
+        if (activeChanged) {
+          const la = pa.getActive8071Led();
+          const lb = pb.getActive8071Led();
           items.push({
-            id: `sec:${sector}:led:${z}`,
+            id: `sec:${sector}:led8071:active`,
             sector,
             slot,
             scopeLabel,
             category: "Lighting",
-            fieldLabel: zoneLabel,
+            fieldLabel: "Active Strip Effect",
             beforeText: la.describe(),
             afterText: lb.describe(),
-            description: `${slotTag} · LED ${z === 0 ? "Primary" : "Logo"}: ${la.describe()} → ${lb.describe()}`,
-            kind: "led",
-            index: z,
+            description: `${slotTag} · Active LED: ${la.describe()} → ${lb.describe()}`,
+            kind: "led_8071_active",
+            index: null,
           });
+        }
+
+        const inactiveChanged =
+          !bytesEqual(pa.altLeds[0].encode(), pb.altLeds[0].encode()) ||
+          !bytesEqual(pa.altLeds[1].encode(), pb.altLeds[1].encode()) ||
+          (pa.ledFlags & 0x02) !== (pb.ledFlags & 0x02);
+        if (inactiveChanged) {
+          const la = pa.getInactive8071Led();
+          const lb = pb.getInactive8071Led();
+          items.push({
+            id: `sec:${sector}:led8071:inactive`,
+            sector,
+            slot,
+            scopeLabel,
+            category: "Lighting",
+            fieldLabel: "Inactivity Effect",
+            beforeText: la.describe(),
+            afterText: lb.describe(),
+            description: `${slotTag} · Inactivity LED: ${la.describe()} → ${lb.describe()}`,
+            kind: "led_8071_inactive",
+            index: null,
+          });
+        }
+      } else {
+        for (let z = 0; z < 2; z++) {
+          const la = pa.leds[z];
+          const lb = pb.leds[z];
+          if (la && lb && !bytesEqual(la.encode(), lb.encode())) {
+            const zoneLabel = z === 0 ? "Primary LED" : "Logo LED";
+            items.push({
+              id: `sec:${sector}:led:${z}`,
+              sector,
+              slot,
+              scopeLabel,
+              category: "Lighting",
+              fieldLabel: zoneLabel,
+              beforeText: la.describe(),
+              afterText: lb.describe(),
+              description: `${slotTag} · LED ${z === 0 ? "Primary" : "Logo"}: ${la.describe()} → ${lb.describe()}`,
+              kind: "led",
+              index: z,
+            });
+          }
+        }
+
+        for (let z = 0; z < 2; z++) {
+          const la = pa.altLeds[z];
+          const lb = pb.altLeds[z];
+          if (la && lb && !bytesEqual(la.encode(), lb.encode())) {
+            const zoneLabel = z === 0 ? "Primary Alt LED" : "Logo Alt LED";
+            items.push({
+              id: `sec:${sector}:altled:${z}`,
+              sector,
+              slot,
+              scopeLabel,
+              category: "Lighting",
+              fieldLabel: zoneLabel,
+              beforeText: la.describe(),
+              afterText: lb.describe(),
+              description: `${slotTag} · ${zoneLabel}: ${la.describe()} → ${lb.describe()}`,
+              kind: "alt_led",
+              index: z,
+            });
+          }
         }
       }
 
-      for (let z = 0; z < 2; z++) {
-        const la = pa.altLeds[z];
-        const lb = pb.altLeds[z];
-        if (la && lb && !bytesEqual(la.encode(), lb.encode())) {
-          const zoneLabel = z === 0 ? "Primary Alt LED" : "Logo Alt LED";
-          items.push({
-            id: `sec:${sector}:altled:${z}`,
-            sector,
-            slot,
-            scopeLabel,
-            category: "Lighting",
-            fieldLabel: zoneLabel,
-            beforeText: la.describe(),
-            afterText: lb.describe(),
-            description: `${slotTag} · ${zoneLabel}: ${la.describe()} → ${lb.describe()}`,
-            kind: "alt_led",
-            index: z,
-          });
-        }
+      if (pa.dimAfterSeconds !== pb.dimAfterSeconds) {
+        const beforeT = formatTimerSeconds(pa.dimAfterSeconds);
+        const afterT = formatTimerSeconds(pb.dimAfterSeconds);
+        items.push({
+          id: `sec:${sector}:dim_after`,
+          sector,
+          slot,
+          scopeLabel,
+          category: "Lighting",
+          fieldLabel: "Inactivity Dim Timer",
+          beforeText: beforeT,
+          afterText: afterT,
+          description: `${slotTag} · Dim timer: ${beforeT} → ${afterT}`,
+          kind: "dim_after",
+          index: null,
+        });
+      }
+
+      if (pa.lightsOffAfterSeconds !== pb.lightsOffAfterSeconds) {
+        const beforeT = formatTimerSeconds(pa.lightsOffAfterSeconds);
+        const afterT = formatTimerSeconds(pb.lightsOffAfterSeconds);
+        items.push({
+          id: `sec:${sector}:lights_off`,
+          sector,
+          slot,
+          scopeLabel,
+          category: "Lighting",
+          fieldLabel: "Lights Off Timer",
+          beforeText: beforeT,
+          afterText: afterT,
+          description: `${slotTag} · Lights off timer: ${beforeT} → ${afterT}`,
+          kind: "lights_off",
+          index: null,
+        });
+      }
+
+      const otherLedFlagsChanged = layout8071
+        ? (pa.ledFlags & ~0x03) !== (pb.ledFlags & ~0x03)
+        : pa.ledFlags !== pb.ledFlags;
+      if (otherLedFlagsChanged) {
+        items.push({
+          id: `sec:${sector}:led_flags`,
+          sector,
+          slot,
+          scopeLabel,
+          category: "Lighting",
+          fieldLabel: "Lighting Routing Flags",
+          beforeText: `0x${pa.ledFlags.toString(16).toUpperCase().padStart(2, "0")}`,
+          afterText: `0x${pb.ledFlags.toString(16).toUpperCase().padStart(2, "0")}`,
+          description: `${slotTag} · Lighting flags: 0x${pa.ledFlags.toString(16).toUpperCase().padStart(2, "0")} → 0x${pb.ledFlags.toString(16).toUpperCase().padStart(2, "0")}`,
+          kind: "led_flags",
+          index: null,
+        });
       }
 
       if (pa.color[0] !== pb.color[0] || pa.color[1] !== pb.color[1] || pa.color[2] !== pb.color[2]) {
@@ -887,6 +1007,25 @@ export function computeSelectiveRevertSectors(baselineDoc, currentDoc, selectedI
           if (Number.isInteger(it.index) && it.index >= 0 && it.index < 2) {
             target.altLeds[it.index] = baseProfile.altLeds[it.index];
           }
+          break;
+        case "led_8071_active":
+          target.leds[0] = baseProfile.leds[0];
+          target.leds[1] = baseProfile.leds[1];
+          target.ledFlags = (target.ledFlags & ~0x01) | (baseProfile.ledFlags & 0x01);
+          break;
+        case "led_8071_inactive":
+          target.altLeds[0] = baseProfile.altLeds[0];
+          target.altLeds[1] = baseProfile.altLeds[1];
+          target.ledFlags = (target.ledFlags & ~0x02) | (baseProfile.ledFlags & 0x02);
+          break;
+        case "dim_after":
+          target.dimAfterSeconds = baseProfile.dimAfterSeconds;
+          break;
+        case "lights_off":
+          target.lightsOffAfterSeconds = baseProfile.lightsOffAfterSeconds;
+          break;
+        case "led_flags":
+          target.ledFlags = baseProfile.ledFlags;
           break;
         case "color":
           target.color = [...baseProfile.color];

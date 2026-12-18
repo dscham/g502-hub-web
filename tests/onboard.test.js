@@ -407,3 +407,75 @@ test("Model resolution and udev rule generation cover all 7 G502 models & receiv
     assert.ok(udev.includes(`KERNELS=="0003:046D:${node}.*"`), `udev missing wireless node ${node}`);
   }
 });
+
+test("G502 X PLUS format-5 lighting codecs match real G HUB captures byte-for-byte", () => {
+  // Real G HUB format-5 captures from LibreHub (ghub-E1..E4) and g502-hub onboard-c095-probe-21.json
+  const waveHoriz = LedEffect.wave(5000, 0x01, 100);
+  assert.equal(bytesToHex(waveHoriz.encode()), "0400000000000088016413");
+  const waveRev = LedEffect.wave(5000, 0x06, 80);
+  assert.equal(bytesToHex(waveRev.encode()), "0400000000000088065013");
+  const waveSlow = LedEffect.wave(18500, 0x01, 50);
+  assert.equal(bytesToHex(waveSlow.encode()), "0400000000000044013248");
+
+  const fixed5 = LedEffect.fixed([0x06, 0xd6, 0xf0], { layout8071: true });
+  assert.equal(bytesToHex(fixed5.encode()), "0106d6f002000000000000");
+
+  const cycle5 = LedEffect.cycle(11000, 50, { layout8071: true });
+  assert.equal(bytesToHex(cycle5.encode()), "0300000000002af8320000");
+  const cycle5Full = LedEffect.cycle(8000, 100, { layout8071: true });
+  assert.equal(bytesToHex(cycle5Full.encode()), "0300000000001f40640000"); // literal 0x64 = 100%
+
+  const breath5 = LedEffect.breathing([0x00, 0xff, 0xff], 5000, 100, { layout8071: true });
+  assert.equal(bytesToHex(breath5.encode()), "0a00ffff13880064000000");
+
+  const pulsar = LedEffect.pulsarPoint(32, 100);
+  assert.equal(bytesToHex(pulsar.encode()), "0f00000000000020640000");
+  const neutron = LedEffect.neutronNull(32, 100);
+  assert.equal(bytesToHex(neutron.encode()), "1000000000000020640000");
+
+  // Decode & verify Profile slot routing (byte 252 bit 0 = active all-slot, bit 1 = inactive all-slot)
+  const baseRaw = hexToBytes(REAL_X_LIGHTSPEED_PROFILE1_HEX);
+  const p = Profile.decode(baseRaw, { layout8071: true });
+  assert.equal(p.dimAfterSeconds, 60);
+  assert.equal(p.lightsOffAfterSeconds, 300);
+
+  // Active Wave (all slot) + Inactive Dimmed Wave (all slot) -> ledFlags = 0x03 (ghub-E1)
+  p.setActive8071Led(LedEffect.wave(5000, 0x01, 100));
+  p.setInactive8071Led(LedEffect.wave(5000, 0x01, 50));
+  p.dimAfterSeconds = 120;
+  p.lightsOffAfterSeconds = null;
+  let enc = p.encode();
+  assert.equal(crcOk(enc), true);
+  assert.equal(bytesToHex(enc.subarray(28, 32)), "7800ffff");
+  assert.equal(bytesToHex(enc.subarray(208, 219)), "0400000000000088016413");
+  assert.equal(bytesToHex(enc.subarray(219, 230)), "0000000000000000000000");
+  assert.equal(bytesToHex(enc.subarray(230, 241)), "0400000000000088013213");
+  assert.equal(bytesToHex(enc.subarray(241, 252)), "0000000000000000000000");
+  assert.equal(enc[252], 0x03);
+
+  // Active Cycle (primary) + Inactive Breathing (primary) -> ledFlags = 0x00 (ghub-E3)
+  p.setActive8071Led(LedEffect.cycle(11000, 50, { layout8071: true }));
+  p.setInactive8071Led(LedEffect.breathing([0x00, 0xff, 0xff], 5000, 100, { layout8071: true }));
+  enc = p.encode();
+  assert.equal(enc[252], 0x00);
+  assert.equal(bytesToHex(enc.subarray(208, 219)), "0000000000000000000000");
+  assert.equal(bytesToHex(enc.subarray(219, 230)), "0300000000002af8320000");
+  assert.equal(bytesToHex(enc.subarray(241, 252)), "0a00ffff13880064000000");
+
+  // Active Wave (all) + Inactive Breathing (primary) -> ledFlags = 0x01 (ghub-E4)
+  p.setActive8071Led(LedEffect.wave(18500, 0x01, 50));
+  enc = p.encode();
+  assert.equal(enc[252], 0x01);
+  const decoded = Profile.decode(enc, { layout8071: true });
+  assert.equal(decoded.getActive8071Led().effect, 0x04);
+  assert.equal(decoded.getActive8071Led().periodMs, 18500);
+  assert.equal(decoded.getInactive8071Led().effect, 0x0a);
+  assert.equal(decoded.getInactive8071Led().hexColor, "#00ffff");
+
+  // Preserve custom stored animation (0x0C) byte-exact when untouched
+  const customBytes = hexToBytes("0c02000000010020640000");
+  const customEff = LedEffect.decode(customBytes, { layout8071: true });
+  assert.equal(customEff.effect, 0x0c);
+  assert.equal(customEff.slot, 2);
+  assert.equal(bytesToHex(customEff.encode()), "0c02000000010020640000");
+});

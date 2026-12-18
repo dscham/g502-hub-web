@@ -7,7 +7,7 @@
  * CRC-16 read-back verification, and reduced/extended model configurability.
  */
 
-import { FEATURES, USAGE_PAGE, VID } from "./constants.js";
+import { FEATURES, LED_1300_MODES, USAGE_PAGE, VID } from "./constants.js";
 import {
   CORDED,
   ERR_BUSY,
@@ -21,6 +21,7 @@ import {
 import {
   DirEntry,
   Directory,
+  LedEffect,
   Profile,
   ROM_BASE,
   crcOk,
@@ -222,7 +223,11 @@ export class VirtualHidppDevice {
     this.rate8060 = config.rate8060 ?? null;
     this.rate8061 = config.rate8061 ?? null;
     this.led8070 = config.led8070 ?? null;
+    this.led8071 = config.led8071 ?? null;
+    this.led1300 = config.led1300 ?? null;
     this.ledSwControl = false;
+    this.led8071SwControl = false;
+    this.led1300SwControl = false;
     this.battery1004 = config.battery1004 ?? null;
     this.battery1001 = config.battery1001 ?? null;
 
@@ -388,6 +393,10 @@ export class VirtualHidppDevice {
         return this._handleRate8061(devIdx, featIdx, funcSw, fn, params);
       case FEATURES.COLOR_LED_EFFECTS:
         return this._handleLed8070(devIdx, featIdx, funcSw, fn, params);
+      case FEATURES.RGB_EFFECTS:
+        return this._handleLed8071(devIdx, featIdx, funcSw, fn, params);
+      case FEATURES.LED_CONTROL:
+        return this._handleLed1300(devIdx, featIdx, funcSw, fn, params);
       case FEATURES.UNIFIED_BATTERY:
         return this._handleBattery1004(devIdx, featIdx, funcSw, fn);
       case FEATURES.BATTERY_VOLTAGE:
@@ -847,6 +856,201 @@ export class VirtualHidppDevice {
     this._error(devIdx, featIdx, funcSw, 0x07);
   }
 
+  _handleLed8071(devIdx, featIdx, funcSw, fn, params) {
+    if (!this.led8071) {
+      this._error(devIdx, featIdx, funcSw, 0x09);
+      return;
+    }
+    if (fn === 0) {
+      const cluster = params[0];
+      const effect = params[1];
+      if (cluster === 0xff && effect === 0xff) {
+        // Real G502 X PLUS reply: ff 00 <zoneCount> 00 33 00 04 05
+        this._reply(devIdx, featIdx, funcSw, [0xff, 0x00, this.led8071.zones.length, 0x00, 0x33, 0x00, 0x04, 0x05]);
+        return;
+      }
+      const z = this.led8071.zones[cluster];
+      if (!z) {
+        this._error(devIdx, featIdx, funcSw, ERR_OUT_OF_RANGE);
+        return;
+      }
+      if (effect === 0xff) {
+        this._reply(devIdx, featIdx, funcSw, [
+          cluster,
+          0x00,
+          (z.location >> 8) & 0xff,
+          z.location & 0xff,
+          z.effects.length,
+          0x01,
+          0x00,
+          0x00,
+        ]);
+        return;
+      }
+      const effId = z.effects[effect];
+      if (effId === undefined) {
+        this._error(devIdx, featIdx, funcSw, ERR_OUT_OF_RANGE);
+        return;
+      }
+      this._reply(devIdx, featIdx, funcSw, [
+        cluster,
+        effect,
+        (effId >> 8) & 0xff,
+        effId & 0xff,
+        0xc0,
+        0x01,
+        0x03,
+        0xe0,
+      ]);
+      return;
+    }
+    if (fn === 1) {
+      if (!this.led8071SwControl) {
+        this._error(devIdx, featIdx, funcSw, 0x05); // not allowed while firmware owns LEDs
+        return;
+      }
+      const z = this.led8071.zones[params[0]];
+      if (!z || params[1] >= z.effects.length) {
+        this._error(devIdx, featIdx, funcSw, ERR_INVALID_ARGUMENT);
+        return;
+      }
+      z.liveEffect = {
+        effectId: z.effects[params[1]],
+        params: new Uint8Array(params.subarray(2, 12)),
+        marker: params[12],
+      };
+      this._reply(devIdx, featIdx, funcSw, []);
+      return;
+    }
+    if (fn === 3) {
+      // manageNvConfig: [0=get / 1=set, capHi, capLo, enabled(1/2), color1(3), color2(3)]
+      const subFn = params[0];
+      const cap = (params[1] << 8) | params[2];
+      if (cap !== 0x0001 || !this.led8071.startupEffect) {
+        this._error(devIdx, featIdx, funcSw, ERR_INVALID_ARGUMENT);
+        return;
+      }
+      const nv = this.led8071.startupEffect;
+      if (subFn === 0) {
+        this._reply(devIdx, featIdx, funcSw, [
+          0x00,
+          0x00,
+          0x01,
+          nv.enabled ? 0x01 : 0x02,
+          ...nv.colors,
+        ]);
+        return;
+      }
+      if (subFn === 1) {
+        nv.enabled = params[3] === 0x01;
+        nv.colors = Array.from(params.subarray(4, 10));
+        this._reply(devIdx, featIdx, funcSw, [0x01, 0x00, 0x01, params[3], ...nv.colors]);
+        return;
+      }
+      this._error(devIdx, featIdx, funcSw, ERR_INVALID_ARGUMENT);
+      return;
+    }
+    if (fn === 5) {
+      // manageSwControl: [0=get / 1=set, mode, flags]
+      if (params[0] === 0) {
+        this._reply(devIdx, featIdx, funcSw, [0x00, this.led8071SwControl ? 0x03 : 0x00, this.led8071SwControl ? 0x04 : 0x00]);
+        return;
+      }
+      if (params[0] === 1) {
+        this.led8071SwControl = params[1] !== 0;
+        this._reply(devIdx, featIdx, funcSw, [0x01, params[1], params[2]]);
+        return;
+      }
+      this._error(devIdx, featIdx, funcSw, ERR_INVALID_ARGUMENT);
+      return;
+    }
+    this._error(devIdx, featIdx, funcSw, 0x07);
+  }
+
+  _handleLed1300(devIdx, featIdx, funcSw, fn, params) {
+    if (!this.led1300) {
+      this._error(devIdx, featIdx, funcSw, 0x09);
+      return;
+    }
+    if (fn === 0) {
+      this._reply(devIdx, featIdx, funcSw, [this.led1300.leds.length]);
+      return;
+    }
+    if (fn === 1) {
+      const led = this.led1300.leds[params[0]];
+      if (!led) {
+        this._error(devIdx, featIdx, funcSw, ERR_OUT_OF_RANGE);
+        return;
+      }
+      this._reply(devIdx, featIdx, funcSw, [
+        params[0],
+        led.type,
+        led.physicalCount ?? 1,
+        (led.caps >> 8) & 0xff,
+        led.caps & 0xff,
+        led.nvCaps ?? 0,
+      ]);
+      return;
+    }
+    if (fn === 2) {
+      this._reply(devIdx, featIdx, funcSw, [this.led1300SwControl ? 1 : 0]);
+      return;
+    }
+    if (fn === 3) {
+      this.led1300SwControl = Boolean(params[0]);
+      this._reply(devIdx, featIdx, funcSw, []);
+      return;
+    }
+    if (fn === 4) {
+      const led = this.led1300.leds[params[0]];
+      if (!led) {
+        this._error(devIdx, featIdx, funcSw, ERR_OUT_OF_RANGE);
+        return;
+      }
+      const mode = led.mode ?? LED_1300_MODES.ON;
+      if (mode === LED_1300_MODES.BREATHING) {
+        const b = led.brightness255 ?? 255;
+        const p = led.periodMs ?? 4000;
+        const t = led.timeout ?? 300;
+        this._reply(devIdx, featIdx, funcSw, [
+          params[0],
+          (mode >> 8) & 0xff,
+          mode & 0xff,
+          (b >> 8) & 0xff,
+          b & 0xff,
+          (p >> 8) & 0xff,
+          p & 0xff,
+          (t >> 8) & 0xff,
+          t & 0xff,
+        ]);
+      } else {
+        this._reply(devIdx, featIdx, funcSw, [params[0], (mode >> 8) & 0xff, mode & 0xff, 0x00, 0xff]);
+      }
+      return;
+    }
+    if (fn === 5) {
+      const led = this.led1300.leds[params[0]];
+      if (!led) {
+        this._error(devIdx, featIdx, funcSw, ERR_OUT_OF_RANGE);
+        return;
+      }
+      const mode = (params[1] << 8) | params[2];
+      if (!(led.caps & mode)) {
+        this._error(devIdx, featIdx, funcSw, ERR_INVALID_ARGUMENT);
+        return;
+      }
+      led.mode = mode;
+      if (mode === LED_1300_MODES.BREATHING) {
+        led.brightness255 = (params[3] << 8) | params[4];
+        led.periodMs = (params[5] << 8) | params[6];
+        led.timeout = (params[7] << 8) | params[8];
+      }
+      this._reply(devIdx, featIdx, funcSw, []);
+      return;
+    }
+    this._error(devIdx, featIdx, funcSw, 0x07);
+  }
+
   _handleBattery1004(devIdx, featIdx, funcSw, fn) {
     if (fn === 0) {
       this._reply(devIdx, featIdx, funcSw, [0x0f, 0x01]);
@@ -1142,7 +1346,34 @@ function createVirtualProteus({ hasRgb }) {
           ],
         }
       : null,
+    led1300: hasRgb
+      ? null
+      : {
+          leds: [
+            {
+              type: 2, // DPI indicator LEDs
+              physicalCount: 3,
+              caps: LED_1300_MODES.OFF | LED_1300_MODES.ON,
+              nvCaps: 0,
+              mode: LED_1300_MODES.ON,
+            },
+            {
+              type: 4, // G Logo blue LED
+              physicalCount: 1,
+              caps: LED_1300_MODES.OFF | LED_1300_MODES.ON | LED_1300_MODES.BREATHING,
+              nvCaps: 0,
+              mode: LED_1300_MODES.BREATHING,
+              brightness255: 255,
+              periodMs: 4000,
+              timeout: 300,
+            },
+          ],
+        },
   });
+}
+
+export function createVirtualProteusCore() {
+  return createVirtualProteus({ hasRgb: false });
 }
 
 function createVirtualG502XWired() {
@@ -1177,17 +1408,55 @@ function createVirtualG502XWired() {
   return base;
 }
 
-function createVirtualG502XPlus() {
-  const base = createVirtualG502X({ productId: 0xc547, deviceIndex: 1 });
+export function createVirtualG502XPlus({
+  productId = 0xc547,
+  deviceIndex = 1,
+  blankUserFlash = false,
+} = {}) {
+  const base = createVirtualG502X({ productId, deviceIndex, blankUserFlash });
   base.deviceName = "G502 X PLUS";
   base.onboardDesc[1] = 0x05; // profile format 5
   base.firmwareEntities = [
-    { typeCode: 0, prefix: "MPM", major: 0x32, minor: 0x00, build: 0x0021, active: true },
+    { typeCode: 0, prefix: "MPM", major: 0x27, minor: 0x00, build: 0x0016, active: true },
+    { typeCode: 1, prefix: "BL1", major: 0x42, minor: 0x00, build: 0x0016, active: false },
   ];
-  // Expose LOD capability (0x02) + 0x8071 RGB Effects (unsupported -> Lighting tab hidden)
+  // Seed authentic format-5 lighting on user & ROM profiles (Pulsar Point + Neutron Null in slot 1,
+  // Color Wave Horizontal in slot 2)
+  if (!blankUserFlash) {
+    const p1 = Profile.decode(base.sectors.get(0x0001), { layout8071: true });
+    p1.dimAfterSeconds = 60;
+    p1.lightsOffAfterSeconds = 300;
+    p1.setActive8071Led(LedEffect.pulsarPoint(32, 100));
+    p1.setInactive8071Led(LedEffect.neutronNull(32, 100));
+    base.sectors.set(0x0001, p1.encode());
+
+    const p2 = Profile.decode(base.sectors.get(0x0002), { layout8071: true });
+    p2.dimAfterSeconds = 120;
+    p2.lightsOffAfterSeconds = 600;
+    p2.setActive8071Led(LedEffect.wave(5000, 0x01, 100));
+    p2.setInactive8071Led(LedEffect.wave(5000, 0x01, 40));
+    base.sectors.set(0x0002, p2.encode());
+  }
+  // Expose LOD capability (0x02) + 0x8071 RGB Effects + 0x8081 PerKeyLightingV2
   base.dpi2202.capabilitiesByte = 0x0f;
   base.dpi2202.lod = 2; // Medium
-  base.featureList.push({ id: FEATURES.RGB_EFFECTS, flags: 0, version: 0 });
+  base.featureList.push(
+    { id: FEATURES.RGB_EFFECTS, flags: 0, version: 2 },
+    { id: FEATURES.PER_KEY_LIGHTING_V2, flags: 0, version: 2 }
+  );
+  base.led8071 = {
+    zones: [
+      {
+        location: 1,
+        effects: [0x0000, 0x0001, 0x000a, 0x0003],
+        liveEffect: null,
+      },
+    ],
+    startupEffect: {
+      enabled: true,
+      colors: [0xff, 0x00, 0x81, 0x80, 0xaa, 0xff],
+    },
+  };
   base.battery1004 = { percent: 86, levelMask: 0x08, chargingCode: 1, externalPower: true };
   return base;
 }
@@ -1202,25 +1471,25 @@ export const SIMULATOR_PRESETS = Object.freeze([
   {
     id: "g502-hero",
     name: "G502 HERO",
-    summary: "HERO photo · Wired · 0x2201 25.6K · 5 profiles · Dual RGB",
+    summary: "HERO photo · Wired · 0x2201 25.6K · 5 profiles · 0x8070 Dual RGB",
     create: () => createVirtualG502Hero(),
   },
   {
     id: "g502-lightspeed",
     name: "G502 LIGHTSPEED",
-    summary: "HERO photo · Wireless 68% (0x1001) · 25.6K · 5 profiles · Dual RGB",
+    summary: "HERO photo · Wireless 68% (0x1001) · 25.6K · 5 profiles · 0x8070 Dual RGB",
     create: () => createVirtualHeroLightspeed(),
   },
   {
     id: "g502-proteus-spectrum",
     name: "G502 Proteus Spectrum",
-    summary: "HERO photo · Wired · 12K DPI · 3 profiles (256B) · Dual RGB",
+    summary: "HERO photo · Wired · 12K DPI · 3 profiles (256B) · 0x8070 Dual RGB",
     create: () => createVirtualProteus({ hasRgb: true }),
   },
   {
     id: "g502-proteus-core",
     name: "G502 Proteus Core",
-    summary: "HERO photo · Wired · 12K DPI · 3 profiles (256B) · No RGB",
+    summary: "HERO photo · Wired · 12K DPI · 3 profiles (256B) · 0x1300 Blue LEDs",
     create: () => createVirtualProteus({ hasRgb: false }),
   },
   {
@@ -1232,7 +1501,7 @@ export const SIMULATOR_PRESETS = Object.freeze([
   {
     id: "g502-x-plus",
     name: "G502 X PLUS",
-    summary: "X photo · Wireless 86% ⚡ · 0x2202 44K + LOD · 5 profiles · 0x8071",
+    summary: "X photo · Wireless 86% ⚡ · 0x2202 44K + LOD · 5 profiles · 0x8071 RGB Strip",
     create: () => createVirtualG502XPlus(),
   },
   {

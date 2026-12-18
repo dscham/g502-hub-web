@@ -928,6 +928,41 @@ button, input, select {
   100% { filter: hue-rotate(360deg); opacity: var(--led-max-opacity, 1); }
 }
 
+@keyframes led-cycle-rev {
+  0% { filter: hue-rotate(360deg); opacity: var(--led-max-opacity, 1); }
+  100% { filter: hue-rotate(0deg); opacity: var(--led-max-opacity, 1); }
+}
+
+.lighting-section-box {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lighting-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.lighting-section-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-0);
+}
+
+.timer-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+
 /* ---------------------------------------------------------------- Sensitivity Tab (Log-Scale DPI Track) */
 
 .dpi-track-wrap {
