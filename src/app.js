@@ -93,6 +93,14 @@ import {
   saveMacroLibrary,
   stepsFromRecording,
 } from "./macros.js";
+import {
+  MAX_RECORDED_APP_EVENTS,
+  MAX_RECORDED_TRACE_FRAMES,
+  buildDiagnosticFilename,
+  buildDiagnosticReport,
+  buildHardwareSnapshot,
+  formatElapsedDuration,
+} from "./diagnostics.js";
 
 const initialUrlView = parseUrlViewParams(typeof location !== "undefined" ? location.search : "");
 const initialUserSettings = loadUserSettings();
@@ -348,9 +356,12 @@ const state = {
   _virtualHidDevice: null,
   _simStorage: createMemoryStorage(),
 
-  // Live HID++ traffic trace & always-on hardware event listener
+  // Live HID++ traffic trace, activity log & diagnostic session recorder
   traceEnabled: true,
   traceLog: [],
+  appActivityLog: [],
+  diagRecording: null,
+  _diagRecTimer: null,
   _unsubTrace: null,
   _unsubDeviceEvents: null,
   _liveSyncSeq: 0,
@@ -602,9 +613,11 @@ function syncUrlParams({ push = false } = {}) {
 
 function setActiveTab(tab, { pushHistory = true } = {}) {
   stopMacroRecording({ discard: true, rerender: false });
+  const prevTab = state.activeTab;
   state.activeTab = tab;
   if (tab && tab !== "about") state.lastConnectedTab = tab;
   state.recordingKey = false;
+  if (prevTab !== tab) logAppActivity("tabChange", { from: prevTab, to: tab });
   syncUrlParams({ push: pushHistory });
   renderAll();
 }
@@ -758,6 +771,7 @@ function updateDirtyHeader({ edited = true, reason = null } = {}) {
   }
   if (edited && reason) {
     state.lastEditReason = reason;
+    logAppActivity("edit", { slot: state.editingSlot, reason });
   }
   if (edited && dirty && (state.saveStatus === "saved" || state.saveStatus === "error")) {
     state.saveStatus = "idle";
@@ -812,9 +826,276 @@ function updateDirtyHeader({ edited = true, reason = null } = {}) {
 
 // ---------------------------------------------------------------- Connection Lifecycle
 
+function logAppActivity(type, detail = null) {
+  const now = Date.now();
+  const entry = {
+    ts: new Date(now).toISOString(),
+    type,
+    ...(detail ? { detail } : {}),
+  };
+  state.appActivityLog.push(entry);
+  if (state.appActivityLog.length > 200) state.appActivityLog.shift();
+
+  const rec = state.diagRecording;
+  if (rec) {
+    if (rec.appEvents.length < MAX_RECORDED_APP_EVENTS) {
+      rec.appEvents.push({
+        tMs: now - rec.startedAtMs,
+        type,
+        ...(detail ? { detail } : {}),
+      });
+    } else {
+      rec.truncatedAppEvents += 1;
+    }
+    syncDiagRecordingUi();
+  }
+}
+
+function stopDiagRecTimer() {
+  if (state._diagRecTimer !== null) {
+    clearInterval(state._diagRecTimer);
+    state._diagRecTimer = null;
+  }
+}
+
+function syncDiagRecordingUi() {
+  const rec = state.diagRecording;
+  const pill = $("#diag-rec-pill");
+  const pillLabel = $("#diag-rec-pill-label");
+  if (pill) {
+    const active = Boolean(rec && state.connected);
+    pill.hidden = !active;
+    if (active && pillLabel) {
+      pillLabel.textContent = `REC ${formatElapsedDuration(Date.now() - rec.startedAtMs)} · Stop & Save`;
+    }
+  }
+  const stats = $("#diag-rec-stats");
+  if (stats && rec) {
+    stats.textContent = `Recording ${formatElapsedDuration(Date.now() - rec.startedAtMs)} · ${rec.appEvents.length} app events · ${rec.hidppTrace.length} HID++ frames`;
+  }
+}
+
+function currentDiagnosticDeviceMeta() {
+  const dev = state.dev;
+  return {
+    model: dev?.model ?? null,
+    reportedName: state.name || dev?.reportedName || null,
+    deviceId: dev?.deviceId ?? null,
+    vendorId: dev?.transport?.hidDevice?.vendorId ?? 0x046d,
+    productId: dev?.productId ?? null,
+    wireless: Boolean(dev?.wireless),
+    deviceIndex: dev?.index ?? null,
+    protocol: dev?.protocol ?? null,
+    simulated: Boolean(state.simulatedPresetId),
+  };
+}
+
+function currentEnvironmentMeta() {
+  return {
+    userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,
+    platform: typeof navigator !== "undefined" ? navigator.platform : null,
+    language: typeof navigator !== "undefined" ? navigator.language : null,
+  };
+}
+
+async function captureLiveHardwareSnapshot({ fresh = true } = {}) {
+  let dpiInfo = state.dpiInfo;
+  let rateInfo = state.rateInfo;
+  let mode = state.mode;
+  let currentProfileSector = state.directory?.entries?.[state.activeSlot - 1]?.sector ?? state.activeSlot;
+  let activeDpiIndex = state.activeDpiIndex;
+  let battery = state.battery;
+  let sectors = buildCurrentLiveBackupDoc()?.sectors ?? {};
+  let warning = null;
+
+  if (fresh && state.dev && !state.linkLost) {
+    try {
+      const [liveDpi, liveRate, liveMode, liveProf, liveDpiIdx, liveBat, dumpDoc] = await Promise.all([
+        state.dev.readDpiInfo().catch(() => null),
+        state.dev.readReportRateInfo().catch(() => null),
+        state.dev.getMode().catch(() => null),
+        state.dev.getCurrentProfile().catch(() => null),
+        state.dev.getCurrentDpiIndex().catch(() => null),
+        state.dev.battery().catch(() => null),
+        state.dev.dumpBackup().catch(() => null),
+      ]);
+      if (liveDpi) {
+        dpiInfo = liveDpi;
+        state.dpiInfo = liveDpi;
+      }
+      if (liveRate) rateInfo = liveRate;
+      if (liveMode !== null) mode = liveMode;
+      if (liveProf !== null) currentProfileSector = liveProf;
+      if (Number.isInteger(liveDpiIdx)) activeDpiIndex = liveDpiIdx;
+      if (liveBat) battery = liveBat;
+      if (dumpDoc?.sectors) {
+        sectors = dumpDoc.sectors;
+      } else {
+        warning = "Could not dump all live flash sectors; included cached sector map.";
+      }
+    } catch (err) {
+      warning = `Live read failed (${err.message}); included cached state.`;
+    }
+  } else if (state.linkLost) {
+    warning = "Mouse was offline during capture; included cached device state and sectors.";
+  }
+
+  return buildHardwareSnapshot({
+    firmware: state.firmware,
+    features: state.features,
+    onboardInfo: state.info,
+    directory: state.directory,
+    layout8071: isFormat5LightingDevice(),
+    sectors,
+    warning,
+    live: {
+      mode,
+      usingRom: state.usingRom,
+      linkLost: state.linkLost,
+      currentProfile: currentProfileSector,
+      activeSlot: state.activeSlot,
+      editingSlot: state.editingSlot,
+      activeDpiIndex,
+      dpiInfo,
+      rateInfo,
+      battery,
+      ledFeature: state.ledFeature,
+      ledZones: state.ledZones,
+      startupEffect8071: state.startupEffect8071,
+    },
+  });
+}
+
+async function startDiagnosticRecording() {
+  if (!state.connected || !state.dev || state.busy || state.diagRecording) return;
+  setBusy(true, "Preparing trace…");
+  try {
+    const beforeSnapshot = await captureLiveHardwareSnapshot({ fresh: true });
+    const startedAtMs = Date.now();
+    state.diagRecording = {
+      startedAtMs,
+      startedAtIso: new Date(startedAtMs).toISOString(),
+      beforeSnapshot,
+      appEvents: [{ tMs: 0, type: "traceStarted", detail: { tab: state.activeTab } }],
+      hidppTrace: [],
+      truncatedAppEvents: 0,
+      truncatedTraceFrames: 0,
+    };
+    stopDiagRecTimer();
+    state._diagRecTimer = setInterval(syncDiagRecordingUi, 1000);
+    syncDiagRecordingUi();
+    toast("Diagnostic trace recording started — reproduce the issue, then click Stop & Save.", "info", 5000);
+  } finally {
+    setBusy(false);
+    renderAll();
+  }
+}
+
+async function stopDiagnosticRecording({ download = true } = {}) {
+  const rec = state.diagRecording;
+  if (!rec) return;
+  if (!download) {
+    stopDiagRecTimer();
+    state.diagRecording = null;
+    syncDiagRecordingUi();
+    toast("Diagnostic trace discarded.", "info", 2400);
+    if (state.activeTab === "diagnostics") renderDiagnosticsTab($("#tab-panel"));
+    return;
+  }
+  if (state.busy) {
+    toast("Wait for the current mouse operation to finish before stopping the trace.", "info", 3000);
+    return;
+  }
+
+  stopDiagRecTimer();
+  const endedAtMs = Date.now();
+  const endedAtIso = new Date(endedAtMs).toISOString();
+  rec.appEvents.push({ tMs: endedAtMs - rec.startedAtMs, type: "traceStopped", detail: { tab: state.activeTab } });
+  // Detach active recorder before final snapshot read so snapshot reads don't flood the trace
+  state.diagRecording = null;
+  syncDiagRecordingUi();
+
+  setBusy(true, "Capturing trace…");
+  try {
+    const afterSnapshot = await captureLiveHardwareSnapshot({ fresh: true });
+    const report = buildDiagnosticReport({
+      kind: "trace",
+      appVersion: APP_VERSION,
+      startedAt: rec.startedAtIso,
+      endedAt: endedAtIso,
+      durationMs: endedAtMs - rec.startedAtMs,
+      environment: currentEnvironmentMeta(),
+      device: currentDiagnosticDeviceMeta(),
+      beforeSnapshot: rec.beforeSnapshot,
+      afterSnapshot,
+      appEvents: rec.appEvents,
+      hidppTrace: rec.hidppTrace,
+      truncatedAppEvents: rec.truncatedAppEvents,
+      truncatedTraceFrames: rec.truncatedTraceFrames,
+    });
+    const filename = buildDiagnosticFilename(state.dev?.model, "trace", new Date(endedAtMs));
+    downloadJson(filename, report);
+    toast(
+      `Downloaded ${filename} (${rec.appEvents.length} app events, ${rec.hidppTrace.length} HID++ frames).`,
+      "success",
+      5000
+    );
+  } finally {
+    setBusy(false);
+    renderAll();
+  }
+}
+
+async function downloadDiagnosticSnapshotNow() {
+  if (!state.connected || !state.dev || state.busy) return;
+  setBusy(true, "Capturing report…");
+  try {
+    const now = new Date();
+    const snapshot = await captureLiveHardwareSnapshot({ fresh: true });
+    const recentEvents = state.appActivityLog.map((ev) => ({ ...ev }));
+    const recentTrace = state.traceLog.map((e) => ({
+      ts: new Date(e.ts).toISOString(),
+      dir: e.dir,
+      reportId: e.reportId ?? null,
+      hex: e.hex,
+    }));
+    const report = buildDiagnosticReport({
+      kind: "snapshot",
+      appVersion: APP_VERSION,
+      startedAt: now.toISOString(),
+      endedAt: now.toISOString(),
+      durationMs: 0,
+      environment: currentEnvironmentMeta(),
+      device: currentDiagnosticDeviceMeta(),
+      afterSnapshot: snapshot,
+      appEvents: recentEvents,
+      hidppTrace: recentTrace,
+    });
+    const filename = buildDiagnosticFilename(state.dev?.model, "snapshot", now);
+    downloadJson(filename, report);
+    toast(`Downloaded diagnostic snapshot ${filename}.`, "success", 4500);
+  } finally {
+    setBusy(false);
+    renderAll();
+  }
+}
+
 function attachTraceListener(dev) {
   if (state._unsubTrace) state._unsubTrace();
   state._unsubTrace = dev.transport.onTrace((entry) => {
+    const rec = state.diagRecording;
+    if (rec) {
+      if (rec.hidppTrace.length < MAX_RECORDED_TRACE_FRAMES) {
+        rec.hidppTrace.push({
+          tMs: Date.now() - rec.startedAtMs,
+          dir: entry.dir,
+          reportId: entry.reportId ?? null,
+          hex: entry.hex,
+        });
+      } else {
+        rec.truncatedTraceFrames += 1;
+      }
+    }
     if (!state.traceEnabled) return;
     state.traceLog.push(entry);
     if (state.traceLog.length > 500) state.traceLog.shift();
@@ -1189,6 +1470,7 @@ function setLinkLost(lost, reason = "", { silentToast = false } = {}) {
   if (shell) shell.classList.toggle("is-offline", next);
 
   if (!changed) return;
+  logAppActivity("linkState", { linkLost: next, reason: reason || null });
 
   if (next) {
     clearAutoSaveTimers();
@@ -1280,6 +1562,13 @@ function scheduleLinkWatchdog(delayMs = null) {
 
 function handleDeviceEvent(ev) {
   if (!state.connected || !state.dev) return;
+  logAppActivity("deviceEvent", {
+    type: ev.type,
+    ...(ev.sector !== undefined ? { sector: ev.sector } : {}),
+    ...(ev.dpiIndex !== undefined ? { dpiIndex: ev.dpiIndex } : {}),
+    ...(ev.connected !== undefined ? { connected: ev.connected, reason: ev.reason } : {}),
+    ...(ev.battery ? { batteryPercent: ev.battery.percent, voltageMv: ev.battery.voltageMv ?? null } : {}),
+  });
 
   if (ev.type === "linkChanged") {
     if (!ev.connected) {
@@ -1361,6 +1650,20 @@ function handleDeviceEvent(ev) {
     }
     renderLiveDpiPill({ pulse: true });
     syncSensitivityLiveIndicators();
+    if (state.diagRecording && !state.busy) {
+      state.dev
+        .readDpiInfo()
+        .then((hwDpi) => {
+          state.dpiInfo = hwDpi;
+          logAppActivity("hwDpiAfterStageChange", {
+            dpiIndex: ev.dpiIndex,
+            dpiX: hwDpi.dpiX,
+            dpiY: hwDpi.dpiY,
+            lod: hwDpi.lod,
+          });
+        })
+        .catch(() => {});
+    }
     return;
   }
 
@@ -1394,6 +1697,8 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   if (shell) shell.classList.remove("is-offline");
   state.offlineBackupsOpen = false;
   if (isPageLoad) {
+    stopDiagRecTimer();
+    state.diagRecording = null;
     state.latestBackupDoc = null;
     state.undoStack = [];
     state.interruptedOps = [];
@@ -1543,6 +1848,19 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   }
 
   renderAll();
+  syncDiagRecordingUi();
+  logAppActivity("deviceLoaded", {
+    model: dev.model,
+    profileFormat: info.profileFormat,
+    sectorSize: info.sectorSize,
+    usingRom: state.usingRom,
+    dpiFeature: dpiInfo?.featureName ?? null,
+    dpiX: dpiInfo?.dpiX ?? null,
+    dpiY: dpiInfo?.dpiY ?? null,
+    separateY: Boolean(dpiInfo?.separateY),
+    activeSlot: state.activeSlot,
+    activeDpiIndex: state.activeDpiIndex,
+  });
   scheduleLinkWatchdog(5000);
 }
 
@@ -1865,6 +2183,9 @@ async function disconnectDevice(silent = false) {
   clearAutoSaveTimers();
   clearOfflineBannerTimer();
   stopLinkWatchdog();
+  stopDiagRecTimer();
+  state.diagRecording = null;
+  syncDiagRecordingUi();
   state.linkLost = false;
   state.linkLostReason = "";
   state.offlineBannerVisible = false;
@@ -2205,6 +2526,7 @@ async function saveChangesToMouse({ auto = false, resuming = false } = {}) {
 
   state.saveStatus = "saving";
   state.savedLabel = "";
+  logAppActivity("saveStart", { auto, resuming, slots: slotsToWrite, dirChanged, label: changeLabel });
   setBusy(true, "Saving to mouse…");
   const saveBtn = $("#btn-save");
   if (saveBtn) {
@@ -2252,6 +2574,22 @@ async function saveChangesToMouse({ auto = false, resuming = false } = {}) {
         state.dpiInfo.dpiX = liveVal;
         state.dpiInfo.dpiY = liveVal;
       }
+      if (state.diagRecording) {
+        try {
+          const hwDpi = await state.dev.readDpiInfo();
+          state.dpiInfo = hwDpi;
+          logAppActivity("postSaveLiveDpi", {
+            dpiX: hwDpi.dpiX,
+            dpiY: hwDpi.dpiY,
+            defaultX: hwDpi.defaultX,
+            defaultY: hwDpi.defaultY,
+            lod: hwDpi.lod,
+            separateY: hwDpi.separateY,
+          });
+        } catch {
+          // ignore
+        }
+      }
     }
 
     updateLiveBackupDocWithSectors(updatedSectors);
@@ -2259,6 +2597,7 @@ async function saveChangesToMouse({ auto = false, resuming = false } = {}) {
 
     succeeded = true;
     result = "ok";
+    logAppActivity("saveSuccess", { auto, resuming, slots: slotsToWrite, dirChanged });
     state.saveStatus = "saved";
     state.savedLabel = resuming ? "✓ Resumed" : "✓ Saved to mouse";
     if (state.savedBadgeTimer) clearTimeout(state.savedBadgeTimer);
@@ -2281,6 +2620,7 @@ async function saveChangesToMouse({ auto = false, resuming = false } = {}) {
     }
   } catch (err) {
     state.undoStack.pop();
+    logAppActivity("saveError", { message: err.message, offline: isLinkOfflineError(err) });
     if (isLinkOfflineError(err)) {
       result = "offline";
       state.lastEditReason = editReason;
@@ -2400,6 +2740,7 @@ async function applySelectiveRevertItems(baselineEntry, items, { label = null, r
     return "ok";
   } catch (err) {
     state.undoStack.pop();
+    logAppActivity("revertError", { message: err.message, offline: isLinkOfflineError(err) });
     if (isLinkOfflineError(err)) {
       if (resuming) {
         setLinkLost(true, "interrupted", { silentToast: true });
@@ -2482,6 +2823,7 @@ async function applyBackupToMouse(backupDoc, { title = "Apply Backup to Mouse", 
     return "ok";
   } catch (err) {
     state.undoStack.pop();
+    logAppActivity("backupApplyError", { message: err.message, offline: isLinkOfflineError(err) });
     if (isLinkOfflineError(err)) {
       if (resuming) {
         setLinkLost(true, "interrupted", { silentToast: true });
@@ -4695,6 +5037,7 @@ async function flashMacroToMouse(macroId, { silent = false, resuming = false, de
     return sector;
   } catch (err) {
     state.undoStack.pop();
+    logAppActivity("macroFlashError", { message: err.message, offline: isLinkOfflineError(err) });
     if (isLinkOfflineError(err)) {
       if (deferInterrupted || resuming) {
         setLinkLost(true, "interrupted", { silentToast: true });
@@ -4817,6 +5160,7 @@ async function eraseMacroFromMouse(macroId, { deleteFromLibrary = false, resumin
     return "ok";
   } catch (err) {
     state.undoStack.pop();
+    logAppActivity("macroEraseError", { message: err.message, offline: isLinkOfflineError(err) });
     // Restore in-memory profiles for any slot whose flash write did not complete so retry stays safe
     for (const slot of touchedSlots) {
       if (writtenSlots.has(slot)) continue;
@@ -8002,9 +8346,63 @@ function renderDiagnosticsTab(panel) {
   const info = state.info;
   const proto = state.dev.protocol ? `${state.dev.protocol.major}.${state.dev.protocol.minor}` : "?";
   const udevRule = generateUdevRules();
+  const rec = state.diagRecording;
+  const dpiMismatch =
+    state.dpiInfo?.separateY &&
+    Number.isFinite(state.dpiInfo.dpiX) &&
+    Number.isFinite(state.dpiInfo.dpiY) &&
+    state.dpiInfo.dpiX !== state.dpiInfo.dpiY;
+  const dpiFeatureDisplay = state.dpiInfo?.separateY
+    ? `${state.dpiInfo.featureName} (X: ${state.dpiInfo.dpiX} · Y: ${state.dpiInfo.dpiY})`
+    : state.dpiInfo.featureName;
 
   panel.innerHTML = `
     <div class="stack-lg">
+      <div class="card diag-recorder-card ${rec ? "is-recording" : ""}">
+        <div class="card-head">
+          <div>
+            <h3>Diagnostic Trace &amp; Bug Report</h3>
+            <p class="card-sub">
+              Record app actions, mouse hardware events, live X/Y sensor readings, raw HID++ traffic, and onboard/ROM flash sectors into a single JSON file for debugging.${helpIcon("Records a before/after snapshot of all flash & ROM sectors, live 0x2201/0x2202 sensor DPI (X & Y), firmware/feature tables, app actions, and raw HID++ TX/RX frames. Useful for reporting bugs on models not available for direct hardware testing.", "About Diagnostic Trace Recorder")}
+            </p>
+          </div>
+          <div class="btn-row">
+            ${
+              rec
+                ? `
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-diag-stop" ${state.busy ? "disabled" : ""}>
+                    ■ Stop &amp; Download Trace
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-diag-discard" ${state.busy ? "disabled" : ""}>
+                    Discard
+                  </button>
+                `
+                : `
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-diag-start" ${state.busy ? "disabled" : ""}>
+                    ● Start Recording Trace
+                  </button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-diag-snapshot" ${state.busy ? "disabled" : ""}>
+                    ⤓ Download Snapshot Now
+                  </button>
+                `
+            }
+          </div>
+        </div>
+        <div class="diag-rec-status-bar">
+          <span id="diag-rec-stats">
+            ${
+              rec
+                ? `Recording ${formatElapsedDuration(Date.now() - rec.startedAtMs)} · ${rec.appEvents.length} app events · ${rec.hidppTrace.length} HID++ frames`
+                : "Ready — click Start Recording Trace, reproduce the issue on any tab, then click Stop & Save."
+            }
+          </span>
+          <span>Schema: <code>v1</code></span>
+        </div>
+        <p class="diag-rec-privacy">
+          Runs 100% locally in your browser — exported JSON only contains mouse descriptors, onboard/ROM sector bytes, and HID++ packets (no personal files or OS keystrokes).
+        </p>
+      </div>
+
       <div class="card">
         <div class="card-head">
           <div>
@@ -8023,7 +8421,7 @@ function renderDiagnosticsTab(panel) {
           <div class="kv-box"><div class="k">Flash Geometry${helpIcon("Total onboard flash sectors × bytes per sector (plus how many writable user profile slots and factory read-only ROM profiles exist).", "About Flash Geometry")}</div><div class="v">${info.sectorCount} × ${info.sectorSize} B (${info.profileCount} user / ${info.romProfileCount} ROM)</div></div>
           <div class="kv-box"><div class="k">Mechanical Layout${helpIcon("Bitmask reported by 0x8100 indicating hardware support for G-Shift secondary layers and DPI-Shift (sniper) buttons.", "About Mechanical Layout")}</div><div class="v">0x${info.mechanicalLayout.toString(16).toUpperCase().padStart(2, "0")} (${info.hasGshift ? "G-Shift" : "No G-Shift"}, ${info.hasDpiShift ? "DPI-Shift" : "No DPI-Shift"})</div></div>
           <div class="kv-box"><div class="k">Battery</div><div class="v">${state.battery ? `${state.battery.percent}% (${esc(state.battery.status)}${state.battery.voltageMv ? ` · ${state.battery.voltageMv.toLocaleString()} mV` : ""})` : "None (wired)"}</div></div>
-          <div class="kv-box"><div class="k">DPI Feature${helpIcon("HID++ feature controlling sensor DPI stages and capabilities (0x2201 = legacy up to 25.6K; 0x2202 = HERO 2 up to 44K + LOD).", "About DPI Feature")}</div><div class="v">${esc(state.dpiInfo.featureName)}</div></div>
+          <div class="kv-box"><div class="k">DPI Feature${helpIcon("HID++ feature controlling sensor DPI stages and capabilities (0x2201 = legacy up to 25.6K; 0x2202 = HERO 2 up to 44K + X/Y + LOD).", "About DPI Feature")}</div><div class="v ${dpiMismatch ? "kv-warn" : ""}">${esc(dpiFeatureDisplay)}</div></div>
           <div class="kv-box"><div class="k">Report Rate Feature${helpIcon("HID++ feature controlling USB/wireless polling rate (0x8060 = legacy; 0x8061 = HERO 2 extended report rates).", "About Report Rate Feature")}</div><div class="v">${esc(state.rateInfo.featureName)}</div></div>
           <div class="kv-box"><div class="k">Macro Format${helpIcon("Onboard macro bytecode format reported by 0x8100 (format 1 = Logitech single-shot onboard macro bytecode stored in spare flash sectors).", "About Macro Format")}</div><div class="v">Format ${info.macroFormat} ${info.macroFormat === 1 ? "✓" : ""}</div></div>
           <div class="kv-box"><div class="k">G502 Hub Web</div><div class="v">v${esc(APP_VERSION)}</div></div>
@@ -8177,6 +8575,15 @@ function renderDiagnosticsTab(panel) {
   const box = $("#trace-log-box", panel);
   if (box) box.scrollTop = box.scrollHeight;
 
+  const btnStart = $("#btn-diag-start", panel);
+  if (btnStart) btnStart.onclick = () => startDiagnosticRecording();
+  const btnStop = $("#btn-diag-stop", panel);
+  if (btnStop) btnStop.onclick = () => stopDiagnosticRecording({ download: true });
+  const btnDiscard = $("#btn-diag-discard", panel);
+  if (btnDiscard) btnDiscard.onclick = () => stopDiagnosticRecording({ download: false });
+  const btnSnap = $("#btn-diag-snapshot", panel);
+  if (btnSnap) btnSnap.onclick = () => downloadDiagnosticSnapshotNow();
+
   $("#chk-trace-on", panel).onchange = (e) => {
     state.traceEnabled = e.target.checked;
   };
@@ -8201,6 +8608,8 @@ function initApp() {
     versionLink.href = `https://github.com/dscham/g502-hub-web/releases/tag/v${APP_VERSION}`;
   }
   // Header controls
+  const diagRecPill = $("#diag-rec-pill");
+  if (diagRecPill) diagRecPill.onclick = () => stopDiagnosticRecording({ download: true });
   $("#btn-connect").onclick = () => connectWebHid();
   $("#welcome-connect").onclick = () => {
     if (state.connected) {

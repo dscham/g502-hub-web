@@ -4488,3 +4488,79 @@ a {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==========================================================================
+   Diagnostic Trace Recorder
+   ========================================================================== */
+
+.diag-rec-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 29px;
+  padding: 0 10px;
+  border: 1px solid rgba(244, 63, 94, 0.58);
+  background: rgba(244, 63, 94, 0.13);
+  color: #fda4af;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.diag-rec-pill:hover {
+  background: rgba(244, 63, 94, 0.22);
+  border-color: rgba(244, 63, 94, 0.8);
+  color: #fff1f2;
+}
+
+.diag-rec-pill[hidden] {
+  display: none;
+}
+
+.diag-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f43f5e;
+  box-shadow: 0 0 8px rgba(244, 63, 94, 0.9);
+  animation: dot-pulse 1s ease-in-out infinite;
+  flex: none;
+}
+
+.diag-recorder-card.is-recording {
+  border-color: rgba(244, 63, 94, 0.55);
+  box-shadow: inset 3px 0 0 #f43f5e;
+}
+
+.diag-rec-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-1);
+}
+
+.diag-recorder-card.is-recording .diag-rec-status-bar {
+  border-color: rgba(244, 63, 94, 0.4);
+  background: rgba(244, 63, 94, 0.06);
+  color: #fecdd3;
+}
+
+.diag-rec-privacy {
+  margin: 10px 0 0;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.kv-warn {
+  color: #fcd34d;
+}

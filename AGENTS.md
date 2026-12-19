@@ -25,6 +25,7 @@ Read this file before modifying protocol, flash, UI, or release code.
 | `src/onboard.js` | Binary profile codecs (formats `1–5`, `10`/`0x0A`), directory codec (`0x0000`), bindings (`MouseButton`, `Key`, `Consumer`, `Special`, `Macro`, `Disabled`, `Unassigned`), `LedEffect` codecs, CRC-16/CCITT-FALSE (`crc16`, `crcOk`, `seal`), piecewise DPI snapping, backup/`.g502profile` serialization |
 | `src/macros.js` | Logitech `macroFormat 1` bytecode compiler/decompiler, ASCII US-QWERTY expander, live keystroke recorder normalizer, CRC-16 sector packer, blank-only flash pool allocator, and `localStorage` macro library |
 | `src/backups.js` | `localStorage` Saved Backups store, user settings persistence, URL query-param state, granular `computeDetailedChanges()` (keeping macro sectors separate from profiles), and `computeSelectiveRevertSectors()` |
+| `src/diagnostics.js` | Local diagnostic trace recorder & bug report serializer (`g502-hub-web-diagnostic-v1`: before/after flash & ROM snapshots, live X/Y DPI telemetry, app events, and HID++ TX/RX frames) |
 | `src/svg-mouse.js` | Top-down Logitech product photo overlays (`resource.logitechg.com`) with calibrated button hotspots and LED glow regions for HERO and G502 X shapes |
 | `src/sound.js` | Web Audio API synthesized tactile click & stepped DPI rail SFX with passive autoplay safety, rate limiting, and mute state |
 | `src/simulator.js` | Virtual HID++ 2.0 devices for all 7 G502 models + fresh factory-ROM mouse (used by unit tests and `DEV_MODE`) |
@@ -137,6 +138,7 @@ Read this file before modifying protocol, flash, UI, or release code.
   - `0x8070` (HERO / LIGHTSPEED / Proteus Spectrum): 2 zones (DPI + Logo), volatile RAM preview (`persistence = 0`), model-specific effect index maps.
   - `0x8071` + format-5 onboard profile (G502 X PLUS): 8-LED strip effects (`Off`, `Fixed`, `Breathing`, `Cycle`, `Color Wave`, `Pulsar Point`), inactivity lighting + dim/sleep timers (`bytes 28–31`), and `NvConfig` startup animation toggle. Always release `setLedSoftwareControl(false)` before switching profiles or returning to onboard mode.
   - `0x1300` (Proteus Core): monochrome blue DPI & Logo LEDs (`Off`, `On`, `Breathing`); release software indicator ownership immediately after writes.
+  - Wired **G502 X (`046d:c099`)**: exposes **no** public HID++ LED feature (`0x8070`/`0x8071`/`0x1300`/`0x8081` are all absent; only engineering `0x18A1` exists and must never be touched) and no onboard flag for "DPI indicator always on" — the single status LED above the wheel is firmware-timed only.
 - **Onboard Macros (`macroFormat 1`)**:
   - All 7 G502 models report `macroFormat = 1` (single-shot playback per press; repeat/toggle macros require Host Mode software outside WebHID).
   - Stored in spare flash sectors `N+1 .. sectorCount-1` (e.g., `S6–S15` on 5-profile 16-sector mice), CRC-16 sealed (`sectorSize - 2` max payload: `253 B` on 255 B sectors, `254 B` on 256 B sectors), terminated by `0xFF`.
