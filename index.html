@@ -53,12 +53,12 @@
 
       <!-- Vertical Page Navigation -->
       <nav class="sidebar-nav" role="tablist" aria-label="Configuration sections">
-        <div class="sidebar-nav-group" id="sidebar-group-offline">
-          <div class="sidebar-section-label">// ENTRY</div>
-          <button type="button" class="nav-item is-active" id="nav-btn-overview" data-offline-nav="welcome">
+        <div class="sidebar-nav-group" id="sidebar-group-about">
+          <div class="sidebar-section-label">// INFO</div>
+          <button type="button" class="nav-item is-active" id="nav-btn-about" data-about-nav="about">
             <span class="nav-index">00</span>
             <span class="nav-icon" aria-hidden="true">◈</span>
-            <span class="nav-label">Overview</span>
+            <span class="nav-label">About</span>
           </button>
         </div>
 
@@ -138,7 +138,7 @@
           </button>
           <div class="topbar-crumb" id="topbar-crumb">
             <span class="topbar-crumb-index" id="topbar-crumb-index">// 00</span>
-            <span class="topbar-crumb-title" id="topbar-crumb-title">Overview</span>
+            <span class="topbar-crumb-title" id="topbar-crumb-title">About</span>
           </div>
         </div>
 
@@ -233,9 +233,14 @@
                   Saved Backups
                 </button>
               </div>
-              <div class="welcome-sub-action">
-                <span>Paired to an unlisted LIGHTSPEED receiver?</span>
-                <button id="welcome-connect-all" class="link-btn" type="button">Browse all Logitech HID++ devices →</button>
+              <div id="welcome-connect-hints" class="welcome-connect-hints">
+                <div class="welcome-wake-tip">
+                  Wireless G502 asleep? Give the mouse a quick wiggle or click so it wakes up and responds over WebHID.
+                </div>
+                <div class="welcome-sub-action">
+                  <span>Paired to an unlisted LIGHTSPEED receiver?</span>
+                  <button id="welcome-connect-all" class="link-btn" type="button">Browse all Logitech HID++ devices →</button>
+                </div>
               </div>
 
               <div class="supported-strip">

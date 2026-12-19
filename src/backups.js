@@ -32,6 +32,7 @@ export const SETTINGS_STORAGE_KEY = "g502-hub-web:settings:v1";
 export const BACKUP_PAGE_SIZES = Object.freeze([5, 10, 20, 50]);
 export const DEFAULT_BACKUP_PAGE_SIZE = 10;
 export const VALID_TABS = Object.freeze([
+  "about",
   "sensitivity",
   "assignments",
   "lighting",

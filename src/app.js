@@ -85,6 +85,7 @@ const AUTO_CONNECT_TIMEOUT_MS = 5000;
 const STAGE_COLORS = ["#38bdf8", "#06d6f0", "#10b981", "#f59e0b", "#f43f5e"];
 const COLOR_SWATCHES = ["#06d6f0", "#0088ff", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#ffffff", "#ff6b00"];
 const TAB_META = Object.freeze({
+  about: { index: "00", title: "About", eyebrow: "// 00 · OVERVIEW & PROTOCOL", glyph: "◈", watermark: "ABOUT" },
   sensitivity: { index: "01", title: "Sensitivity", eyebrow: "// 01 · SENSOR & DPI CURVE", glyph: "◎", watermark: "SENSITIVITY" },
   assignments: { index: "02", title: "Assignments", eyebrow: "// 02 · BUTTON MATRIX & G-SHIFT", glyph: "⊞", watermark: "ASSIGNMENTS" },
   lighting: { index: "03", title: "Lighting", eyebrow: "// 03 · OPTICAL & RGB TELEMETRY", glyph: "✦", watermark: "LIGHTING" },
@@ -284,6 +285,7 @@ const state = {
 
   // UI view state
   activeTab: initialUrlView.tab,
+  lastConnectedTab: initialUrlView.tab === "about" ? "sensitivity" : initialUrlView.tab,
   selectedSlot: 5,               // default selected button slot on Assignments
   hoveredSlot: null,
   gshiftLayer: false,
@@ -298,8 +300,11 @@ const state = {
   connecting: null,              // null | "auto" | "manual"
   connectingPhase: "",
   autoConnectNote: null,
+  wakeListening: false,
   _connectSeq: 0,
   _connectAbort: null,
+  _wakeCleanups: [],
+  _wakeStopPromise: Promise.resolve(),
   simulatedPresetId: null,
   selectedSimPresetId: SIMULATOR_PRESETS[0].id,
   _virtualHidDevice: null,
@@ -548,6 +553,7 @@ function syncUrlParams({ push = false } = {}) {
 
 function setActiveTab(tab, { pushHistory = true } = {}) {
   state.activeTab = tab;
+  if (tab && tab !== "about") state.lastConnectedTab = tab;
   state.recordingKey = false;
   syncUrlParams({ push: pushHistory });
   renderAll();
@@ -1093,8 +1099,75 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   renderAll();
 }
 
+function stopWakeReconnectListener() {
+  state.wakeListening = false;
+  const cleanups = state._wakeCleanups.splice(0, state._wakeCleanups.length);
+  if (cleanups.length === 0) return state._wakeStopPromise;
+  const p = Promise.all(
+    cleanups.map(async (fn) => {
+      try {
+        await fn();
+      } catch {
+        // ignore cleanup errors
+      }
+    })
+  );
+  state._wakeStopPromise = state._wakeStopPromise.then(() => p, () => p);
+  return state._wakeStopPromise;
+}
+
+async function startWakeReconnectListener(hidDevices, expectedSeq) {
+  await stopWakeReconnectListener();
+  if (!Array.isArray(hidDevices) || hidDevices.length === 0) return;
+  if (state.connected || state.connecting || expectedSeq !== state._connectSeq) return;
+
+  let attached = 0;
+  for (const hidDevice of hidDevices) {
+    if (state.connected || state.connecting || expectedSeq !== state._connectSeq) break;
+    try {
+      const wasOpened = Boolean(hidDevice.opened);
+      if (!wasOpened) {
+        await hidDevice.open();
+      }
+      if (state.connected || state.connecting || expectedSeq !== state._connectSeq) {
+        if (!wasOpened && hidDevice.opened && state.dev?.transport?.hidDevice !== hidDevice) {
+          await hidDevice.close().catch(() => {});
+        }
+        break;
+      }
+
+      let triggered = false;
+      const onWakeReport = async (ev) => {
+        if (triggered) return;
+        if (ev.reportId !== 0x10 && ev.reportId !== 0x11) return;
+        if (state.connected || state.connecting) return;
+        triggered = true;
+        await stopWakeReconnectListener();
+        tryAutoConnectWebHid();
+      };
+
+      hidDevice.addEventListener("inputreport", onWakeReport);
+      attached += 1;
+      state._wakeCleanups.push(async () => {
+        hidDevice.removeEventListener("inputreport", onWakeReport);
+        if (hidDevice.opened && state.dev?.transport?.hidDevice !== hidDevice) {
+          await hidDevice.close().catch(() => {});
+        }
+      });
+    } catch {
+      // ignore devices that cannot be opened passively right now
+    }
+  }
+
+  if (attached > 0 && !state.connected && !state.connecting && expectedSeq === state._connectSeq) {
+    state.wakeListening = true;
+    syncConnectingUi();
+  }
+}
+
 function cancelPendingConnection() {
   state._connectSeq += 1;
+  stopWakeReconnectListener();
   if (state._connectAbort) {
     try {
       state._connectAbort.abort();
@@ -1131,7 +1204,9 @@ function syncConnectingUi() {
       strip.className = "connect-status-strip";
       const label =
         state.connectingPhase ||
-        (state.connecting === "auto" ? "Auto-connecting to remembered mouse…" : "Connecting to mouse over WebHID…");
+        (state.connecting === "auto"
+          ? "Auto-connecting to remembered mouse… (wiggle wireless mouse if asleep)"
+          : "Connecting to mouse over WebHID…");
       strip.innerHTML = `
         <span class="connect-status-main">${ACTIVITY_BARS_HTML}<span>${esc(label)}</span></span>
         ${state.connecting === "auto" ? `<button type="button" class="connect-status-cancel" id="btn-cancel-autoconnect">Cancel</button>` : ""}
@@ -1143,10 +1218,24 @@ function syncConnectingUi() {
           cancelPendingConnection();
         };
       }
-    } else if (state.autoConnectNote) {
+    } else if (state.wakeListening || state.autoConnectNote) {
       strip.hidden = false;
       strip.className = "connect-status-strip is-muted";
-      strip.innerHTML = `<span class="connect-status-main"><span>${esc(state.autoConnectNote)}</span></span>`;
+      const msg = state.wakeListening
+        ? "Waiting for remembered mouse — wiggle or click it to wake and auto-connect."
+        : state.autoConnectNote;
+      strip.innerHTML = `
+        <span class="connect-status-main">${state.wakeListening ? `<span class="wake-listen-dot" aria-hidden="true"></span>` : ""}<span>${esc(msg)}</span></span>
+        <button type="button" class="connect-status-cancel" id="btn-retry-autoconnect">Try again</button>
+      `;
+      const retryBtn = $("#btn-retry-autoconnect", strip);
+      if (retryBtn) {
+        retryBtn.onclick = async () => {
+          await stopWakeReconnectListener();
+          state.autoConnectNote = null;
+          tryAutoConnectWebHid();
+        };
+      }
     } else {
       strip.hidden = true;
       strip.innerHTML = "";
@@ -1155,13 +1244,21 @@ function syncConnectingUi() {
 
   const welcomeBtn = $("#welcome-connect");
   if (welcomeBtn) {
-    if (state.connecting === "manual") {
+    if (state.connected) {
+      welcomeBtn.disabled = false;
+      welcomeBtn.textContent = "Return to Configuration →";
+    } else if (state.connecting === "manual") {
       welcomeBtn.disabled = true;
       welcomeBtn.innerHTML = `${ACTIVITY_BARS_HTML} Connecting…`;
     } else {
       welcomeBtn.disabled = false;
       welcomeBtn.textContent = "Connect G502 via WebHID";
     }
+  }
+
+  const welcomeHints = $("#welcome-connect-hints");
+  if (welcomeHints) {
+    welcomeHints.hidden = state.connected;
   }
 
   renderHeader();
@@ -1206,13 +1303,18 @@ async function connectFirstResponding(
 
 async function connectWebHid({ includeAllLogitech = false } = {}) {
   try {
+    // Keep requestWebHidDevices() synchronously inside the user gesture (no await before it)
     cancelPendingConnection();
     const hidDevices = await requestWebHidDevices({ includeAllLogitech });
     if (!hidDevices.length) return; // user cancelled chooser
+    await stopWakeReconnectListener();
     const seq = ++state._connectSeq;
     const ac = new AbortController();
     state._connectAbort = ac;
     if (state.dev) await disconnectDevice(true);
+    if (state.activeTab === "about") {
+      state.activeTab = state.lastConnectedTab || "sensitivity";
+    }
     setConnectingState("manual", "Connecting to mouse over WebHID…");
     const dev = await connectFirstResponding(hidDevices, {
       signal: ac.signal,
@@ -1226,6 +1328,7 @@ async function connectWebHid({ includeAllLogitech = false } = {}) {
       setConnectingState(null);
     }
     if (dev) {
+      syncUrlParams({ push: false });
       toast(`Connected to ${dev.model} (HID++ ${dev.protocol.major}.${dev.protocol.minor})`, "success");
     }
   } catch (err) {
@@ -1237,6 +1340,7 @@ async function connectWebHid({ includeAllLogitech = false } = {}) {
 
 async function tryAutoConnectWebHid() {
   if (!isWebHidSupported() || state.connected || state.connecting) return;
+  await stopWakeReconnectListener();
   let permitted = [];
   try {
     permitted = await getPermittedWebHidDevices();
@@ -1249,6 +1353,7 @@ async function tryAutoConnectWebHid() {
   const ac = new AbortController();
   state._connectAbort = ac;
   let timedOut = false;
+  let shouldListenForWake = false;
   const deadlineMs = Date.now() + AUTO_CONNECT_TIMEOUT_MS;
   const timer = setTimeout(() => {
     if (seq === state._connectSeq && state.connecting === "auto") {
@@ -1257,7 +1362,7 @@ async function tryAutoConnectWebHid() {
     }
   }, AUTO_CONNECT_TIMEOUT_MS);
 
-  setConnectingState("auto", "Auto-connecting to remembered mouse…");
+  setConnectingState("auto", "Auto-connecting to remembered mouse… (wiggle wireless mouse if asleep)");
 
   try {
     const dev = await connectFirstResponding(permitted, {
@@ -1274,13 +1379,20 @@ async function tryAutoConnectWebHid() {
     if (seq !== state._connectSeq) return;
     if (dev) {
       state.autoConnectNote = null;
+      if (state.activeTab === "about") {
+        state.activeTab = state.lastConnectedTab || "sensitivity";
+        syncUrlParams({ push: false });
+        renderAll();
+      }
       toast(`Auto-connected to ${dev.model} (HID++ ${dev.protocol.major}.${dev.protocol.minor})`, "success");
     } else if (timedOut || !ac.signal.aborted) {
-      state.autoConnectNote = "Remembered mouse didn't answer — move it to wake up or connect manually.";
+      state.autoConnectNote = "Remembered mouse didn't answer — wiggle or click it to wake, or click Connect.";
+      shouldListenForWake = true;
     }
   } catch {
     if (seq === state._connectSeq && !ac.signal.aborted) {
-      state.autoConnectNote = "Remembered mouse didn't answer — move it to wake up or connect manually.";
+      state.autoConnectNote = "Remembered mouse didn't answer — wiggle or click it to wake, or click Connect.";
+      shouldListenForWake = true;
     }
   } finally {
     clearTimeout(timer);
@@ -1289,6 +1401,9 @@ async function tryAutoConnectWebHid() {
       state.connecting = null;
       state.connectingPhase = "";
       syncConnectingUi();
+      if (shouldListenForWake && !state.connected) {
+        startWakeReconnectListener(permitted, seq);
+      }
     }
   }
 }
@@ -1296,6 +1411,7 @@ async function tryAutoConnectWebHid() {
 async function disconnectDevice(silent = false) {
   clearAutoSaveTimers();
   state.autoConnectNote = null;
+  await stopWakeReconnectListener();
   if (state._unsubTrace) {
     state._unsubTrace();
     state._unsubTrace = null;
@@ -1916,13 +2032,19 @@ function setSidebarOpen(open) {
   backdrop.hidden = !open;
 }
 
-function updateTopbarAndMasthead({ showOfflineBackups }) {
+function updateTopbarAndMasthead({ showOfflineBackups, showAbout }) {
   const crumbIndex = $("#topbar-crumb-index");
   const crumbTitle = $("#topbar-crumb-title");
 
   if (!state.connected) {
     if (crumbIndex) crumbIndex.textContent = showOfflineBackups ? "// 06" : "// 00";
-    if (crumbTitle) crumbTitle.textContent = showOfflineBackups ? "Backups · Offline" : "Overview";
+    if (crumbTitle) crumbTitle.textContent = showOfflineBackups ? "Backups · Offline" : "About";
+    return;
+  }
+
+  if (showAbout) {
+    if (crumbIndex) crumbIndex.textContent = "// 00";
+    if (crumbTitle) crumbTitle.textContent = "About";
     return;
   }
 
@@ -1959,22 +2081,40 @@ function renderAll() {
   updateTabBadges();
 
   const showOfflineBackups = !state.connected && state.offlineBackupsOpen;
-  $("#welcome-view").hidden = state.connected || showOfflineBackups;
+  const showAbout = state.connected ? state.activeTab === "about" : !showOfflineBackups;
+  $("#welcome-view").hidden = !showAbout;
   $("#offline-backups-view").hidden = !showOfflineBackups;
-  $("#workspace-view").hidden = !state.connected;
+  $("#workspace-view").hidden = !state.connected || showAbout;
 
-  const offlineGroup = $("#sidebar-group-offline");
-  const overviewBtn = $("#nav-btn-overview");
+  const aboutBtn = $("#nav-btn-about");
   const configLabel = $("#sidebar-config-label");
-  if (offlineGroup) offlineGroup.hidden = state.connected;
-  if (overviewBtn) {
-    overviewBtn.classList.toggle("is-active", !state.connected && !showOfflineBackups);
+  if (aboutBtn) {
+    aboutBtn.classList.toggle("is-active", showAbout);
+    aboutBtn.setAttribute("aria-current", showAbout ? "page" : "false");
   }
   if (configLabel) {
     configLabel.textContent = state.connected ? "// CONFIGURATION" : "// DEVICE MODULES (OFFLINE)";
   }
 
-  updateTopbarAndMasthead({ showOfflineBackups });
+  const welcomeBtn = $("#welcome-connect");
+  if (welcomeBtn) {
+    if (state.connected) {
+      welcomeBtn.disabled = false;
+      welcomeBtn.textContent = "Return to Configuration →";
+    } else if (state.connecting === "manual") {
+      welcomeBtn.disabled = true;
+      welcomeBtn.innerHTML = `${ACTIVITY_BARS_HTML} Connecting…`;
+    } else {
+      welcomeBtn.disabled = false;
+      welcomeBtn.textContent = "Connect G502 via WebHID";
+    }
+  }
+  const welcomeHints = $("#welcome-connect-hints");
+  if (welcomeHints) {
+    welcomeHints.hidden = state.connected;
+  }
+
+  updateTopbarAndMasthead({ showOfflineBackups, showAbout });
 
   if (!state.connected) {
     $("#tab-btn-lighting").hidden = false;
@@ -2003,9 +2143,14 @@ function renderAll() {
     btn.disabled = false;
     btn.classList.remove("is-locked");
     btn.removeAttribute("title");
-    const active = btn.dataset.tab === state.activeTab;
+    const active = !showAbout && btn.dataset.tab === state.activeTab;
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+
+  if (showAbout) {
+    renderWelcomePreview();
+    return;
   }
 
   renderActiveTab();
@@ -5951,7 +6096,13 @@ function renderDiagnosticsTab(panel) {
 function initApp() {
   // Header controls
   $("#btn-connect").onclick = () => connectWebHid();
-  $("#welcome-connect").onclick = () => connectWebHid();
+  $("#welcome-connect").onclick = () => {
+    if (state.connected) {
+      setActiveTab(state.lastConnectedTab || "sensitivity", { pushHistory: true });
+    } else {
+      connectWebHid();
+    }
+  };
   $("#welcome-connect-all").onclick = () => connectWebHid({ includeAllLogitech: true });
   $("#btn-offline-connect").onclick = () => connectWebHid();
   $("#btn-disconnect").onclick = () => disconnectDevice(false);
@@ -5959,8 +6110,12 @@ function initApp() {
   $("#btn-revert").onclick = revertChanges;
   $("#btn-undo").onclick = performUndo;
 
-  // Offline Backups entry from Welcome screen
+  // Backups entry from About / Welcome screen (works both offline and connected)
   $("#welcome-offline-backups").onclick = () => {
+    if (state.connected) {
+      setActiveTab("backups", { pushHistory: true });
+      return;
+    }
     state.offlineBackupsOpen = true;
     state.activeTab = "backups";
     syncUrlParams({ push: true });
@@ -5968,7 +6123,7 @@ function initApp() {
   };
   $("#btn-offline-back").onclick = () => {
     state.offlineBackupsOpen = false;
-    state.activeTab = "sensitivity";
+    state.activeTab = "about";
     syncUrlParams({ push: true });
     renderAll();
   };
@@ -6039,14 +6194,17 @@ function initApp() {
     if (e.key === "Escape") setSidebarOpen(false);
   });
 
-  // Offline Overview nav button
-  const overviewBtn = $("#nav-btn-overview");
-  if (overviewBtn) {
-    overviewBtn.onclick = () => {
-      if (state.connected) return;
-      state.offlineBackupsOpen = false;
-      state.activeTab = "sensitivity";
+  // Always-accessible 00 About nav button
+  const aboutBtn = $("#nav-btn-about");
+  if (aboutBtn) {
+    aboutBtn.onclick = () => {
       setSidebarOpen(false);
+      if (state.connected) {
+        setActiveTab("about", { pushHistory: true });
+        return;
+      }
+      state.offlineBackupsOpen = false;
+      state.activeTab = "about";
       syncUrlParams({ push: true });
       renderAll();
     };
@@ -6110,6 +6268,9 @@ function initApp() {
       }
     });
   }
+  window.addEventListener("beforeunload", () => {
+    stopWakeReconnectListener();
+  });
 
   // Expose Dev Mode toggle & simulator helper on window (G502_DEV_MODE defaults to false)
   window.setG502DevMode = (enabled) => {
