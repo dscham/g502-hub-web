@@ -225,6 +225,7 @@ export class VirtualHidppDevice {
     this.led8070 = config.led8070 ?? null;
     this.led8071 = config.led8071 ?? null;
     this.led1300 = config.led1300 ?? null;
+    this.modeStatus8090 = config.modeStatus8090 ?? null;
     this.ledSwControl = false;
     this.led8071SwControl = false;
     this.led1300SwControl = false;
@@ -397,6 +398,8 @@ export class VirtualHidppDevice {
         return this._handleLed8071(devIdx, featIdx, funcSw, fn, params);
       case FEATURES.LED_CONTROL:
         return this._handleLed1300(devIdx, featIdx, funcSw, fn, params);
+      case FEATURES.MODE_STATUS:
+        return this._handleModeStatus8090(devIdx, featIdx, funcSw, fn, params);
       case FEATURES.UNIFIED_BATTERY:
         return this._handleBattery1004(devIdx, featIdx, funcSw, fn);
       case FEATURES.BATTERY_VOLTAGE:
@@ -495,16 +498,26 @@ export class VirtualHidppDevice {
     const bytes = this.sectors.get(sector);
     if (!bytes) return;
     if (sector < ROM_BASE && !crcOk(bytes)) return;
-    const p = Profile.decode(bytes);
+    const profileFormat = this.onboardDesc?.[1] ?? null;
+    const p = Profile.decode(bytes, { profileFormat });
     const levels = p.dpiLevels();
-    const target = levels.find((l) => l.slot === this.currentDpiIndex) ?? levels[0];
+    const target = levels.find((l) => l.slot === this.currentDpiIndex);
     if (target) {
       if (this.dpi2202) {
         this.dpi2202.dpiX = target.dpi;
-        this.dpi2202.dpiY = target.dpi;
+        this.dpi2202.dpiY = target.dpiY;
       }
       if (this.dpi2201) {
         this.dpi2201.current = target.dpi;
+      }
+    } else {
+      // Real hardware fallback: firmware pointing at a deleted/disabled DPI stage drops to 800 DPI
+      if (this.dpi2202) {
+        this.dpi2202.dpiX = 800;
+        this.dpi2202.dpiY = 800;
+      }
+      if (this.dpi2201) {
+        this.dpi2201.current = 800;
       }
     }
     if (this.rate8060 && p.reportIntervalMs) {
@@ -554,7 +567,7 @@ export class VirtualHidppDevice {
           return;
         }
         this.currentProfile = sector;
-        const p = Profile.decode(targetBytes);
+        const p = Profile.decode(targetBytes, { profileFormat: this.onboardDesc?.[1] ?? null });
         this.currentDpiIndex = p.defaultDpiIndex;
         this._syncLiveFromProfile(sector);
         this._reply(devIdx, featIdx, funcSw, []);
@@ -1051,6 +1064,43 @@ export class VirtualHidppDevice {
     this._error(devIdx, featIdx, funcSw, 0x07);
   }
 
+  _handleModeStatus8090(devIdx, featIdx, funcSw, fn, params) {
+    if (!this.modeStatus8090) {
+      this._error(devIdx, featIdx, funcSw, 0x09);
+      return;
+    }
+    if (fn === 0) {
+      this._reply(devIdx, featIdx, funcSw, [
+        this.modeStatus8090.status0 & 0xff,
+        this.modeStatus8090.status1 & 0xff,
+      ]);
+      return;
+    }
+    if (fn === 1) {
+      const val0 = params[0] ?? 0;
+      const val1 = params[1] ?? 0;
+      const mask0 = params[2] ?? 0;
+      const mask1 = params[3] ?? 0;
+      if ((mask0 === 0 && mask1 === 0) || (mask1 & ~0x07) !== 0) {
+        this._error(devIdx, featIdx, funcSw, ERR_INVALID_ARGUMENT);
+        return;
+      }
+      // Reject invalid Gaming Surface value 3 (valid: 0=Auto, 1=On, 2=Off)
+      if ((mask1 & 0x06) && ((val1 & 0x06) >> 1) > 2) {
+        this._error(devIdx, featIdx, funcSw, ERR_INVALID_ARGUMENT);
+        return;
+      }
+      this.modeStatus8090.status0 = (this.modeStatus8090.status0 & ~mask0) | (val0 & mask0);
+      this.modeStatus8090.status1 = (this.modeStatus8090.status1 & ~mask1) | (val1 & mask1);
+      this._reply(devIdx, featIdx, funcSw, [
+        this.modeStatus8090.status0 & 0xff,
+        this.modeStatus8090.status1 & 0xff,
+      ]);
+      return;
+    }
+    this._error(devIdx, featIdx, funcSw, 0x07);
+  }
+
   _handleBattery1004(devIdx, featIdx, funcSw, fn) {
     if (fn === 0) {
       this._reply(devIdx, featIdx, funcSw, [0x0f, 0x01]);
@@ -1087,6 +1137,7 @@ export function createVirtualG502X({
   productId = 0xc547,
   deviceIndex = 1,
   blankUserFlash = false,
+  profileFormat = 10,
   damagedWrites = 0,
   busyReplies = 0,
   latencyMs = 0,
@@ -1103,13 +1154,16 @@ export function createVirtualG502X({
   if (blankUserFlash) {
     for (let s = 0; s < 16; s++) sectors.set(s, empty());
   } else {
-    const p1 = Profile.decode(rom1);
+    const p1 = Profile.decode(rom1, { profileFormat });
     p1.name = "Desktop";
     p1.dpi = [800, 1200, 1600, 2400, 3200];
+    if (profileFormat === 10) {
+      p1.dpiY = [800, 1200, 1600, 2400, 3200];
+    }
     p1.defaultDpiIndex = 2;
     p1.shiftDpiIndex = 0;
 
-    const p2 = Profile.decode(rom2);
+    const p2 = Profile.decode(rom2, { profileFormat });
     p2.name = "Productivity G-Shift";
 
     sectors.set(0x0000, hexToBytes(REAL_X_LIGHTSPEED_DIR_HEX));
@@ -1119,7 +1173,7 @@ export function createVirtualG502X({
   }
 
   const onboardDesc = new Uint8Array([
-    0x01, 0x0a, 0x01, 0x05, 0x02, 0x0b, 0x10, 0x00, 0xff, 0x0a, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, profileFormat & 0xff, 0x01, 0x05, 0x02, 0x0b, 0x10, 0x00, 0xff, 0x0a, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
   ]);
 
   const pagesX = encodeDpiWordsToPages2202(X_LIGHTSPEED_44K_DPI_WORDS, 0, 0);
@@ -1172,6 +1226,10 @@ export function createVirtualG502X({
       maskHi: 0x00,
       maskLo: 0x0f,
       currentIdx: 3,
+    },
+    modeStatus8090: {
+      status0: 0x00,
+      status1: 0x00, // Optical (bit 0 = 0), Gaming Surface Auto (bits 1-2 = 0)
     },
     battery1004: {
       percent: 78,
@@ -1377,18 +1435,18 @@ export function createVirtualProteusCore() {
 }
 
 function createVirtualG502XWired() {
-  const base = createVirtualG502X({ productId: 0xc099, deviceIndex: CORDED });
+  const base = createVirtualG502X({ productId: 0xc099, deviceIndex: CORDED, profileFormat: 4 });
   base.productName = "G502 X";
   base.deviceName = "G502 X";
-  base.onboardDesc[1] = 0x04; // profile format 4
   base.firmwareEntities = [
     { typeCode: 0, prefix: "MPM", major: 0x24, minor: 0x00, build: 0x0011, active: true },
   ];
-  // Wired G502 X: no battery, legacy 0x2201 (100-25600) + 0x8060
+  // Wired G502 X: no battery, legacy 0x2201 (100-25600) + 0x8060, no wireless 0x8090 mode status
   base.featureList = base.featureList.filter(
     (f) =>
       f.id !== FEATURES.UNIFIED_BATTERY &&
       f.id !== 0x1d4b &&
+      f.id !== FEATURES.MODE_STATUS &&
       f.id !== FEATURES.EXTENDED_ADJUSTABLE_DPI &&
       f.id !== FEATURES.EXTENDED_ADJUSTABLE_REPORT_RATE
   );
@@ -1397,6 +1455,7 @@ function createVirtualG502XWired() {
     { id: FEATURES.ADJUSTABLE_REPORT_RATE, flags: 0, version: 0 }
   );
   base.battery1004 = null;
+  base.modeStatus8090 = null;
   base.dpi2202 = null;
   base.rate8061 = null;
   base.dpi2201 = {
@@ -1412,25 +1471,25 @@ export function createVirtualG502XPlus({
   productId = 0xc547,
   deviceIndex = 1,
   blankUserFlash = false,
+  profileFormat = 5,
 } = {}) {
-  const base = createVirtualG502X({ productId, deviceIndex, blankUserFlash });
+  const base = createVirtualG502X({ productId, deviceIndex, blankUserFlash, profileFormat });
   base.deviceName = "G502 X PLUS";
-  base.onboardDesc[1] = 0x05; // profile format 5
   base.firmwareEntities = [
     { typeCode: 0, prefix: "MPM", major: 0x27, minor: 0x00, build: 0x0016, active: true },
     { typeCode: 1, prefix: "BL1", major: 0x42, minor: 0x00, build: 0x0016, active: false },
   ];
-  // Seed authentic format-5 lighting on user & ROM profiles (Pulsar Point + Neutron Null in slot 1,
+  // Seed authentic 0x8071 lighting on user profiles (Pulsar Point + Neutron Null in slot 1,
   // Color Wave Horizontal in slot 2)
   if (!blankUserFlash) {
-    const p1 = Profile.decode(base.sectors.get(0x0001), { layout8071: true });
+    const p1 = Profile.decode(base.sectors.get(0x0001), { layout8071: true, profileFormat });
     p1.dimAfterSeconds = 60;
     p1.lightsOffAfterSeconds = 300;
     p1.setActive8071Led(LedEffect.pulsarPoint(32, 100));
     p1.setInactive8071Led(LedEffect.neutronNull(32, 100));
     base.sectors.set(0x0001, p1.encode());
 
-    const p2 = Profile.decode(base.sectors.get(0x0002), { layout8071: true });
+    const p2 = Profile.decode(base.sectors.get(0x0002), { layout8071: true, profileFormat });
     p2.dimAfterSeconds = 120;
     p2.lightsOffAfterSeconds = 600;
     p2.setActive8071Led(LedEffect.wave(5000, 0x01, 100));

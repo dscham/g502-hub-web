@@ -46,15 +46,39 @@ function createMockStorage() {
   };
 }
 
-test("User settings default autoSave=true, soundEnabled=true and persist toggles", () => {
+test("User settings default autoSave=true, sound channels enabled and persist toggles", () => {
   const storage = createMockStorage();
-  assert.deepEqual(loadUserSettings(storage), { autoSave: true, soundEnabled: true });
+  assert.deepEqual(loadUserSettings(storage), {
+    autoSave: true,
+    soundEnabled: true,
+    soundHaptics: true,
+    soundConnection: true,
+    hideOfflineNav: true,
+  });
   saveUserSettings({ autoSave: false }, storage);
-  assert.deepEqual(loadUserSettings(storage), { autoSave: false, soundEnabled: true });
-  saveUserSettings({ soundEnabled: false }, storage);
-  assert.deepEqual(loadUserSettings(storage), { autoSave: false, soundEnabled: false });
-  saveUserSettings({ autoSave: true, soundEnabled: true }, storage);
-  assert.deepEqual(loadUserSettings(storage), { autoSave: true, soundEnabled: true });
+  assert.deepEqual(loadUserSettings(storage), {
+    autoSave: false,
+    soundEnabled: true,
+    soundHaptics: true,
+    soundConnection: true,
+    hideOfflineNav: true,
+  });
+  saveUserSettings({ soundEnabled: false, soundHaptics: false, hideOfflineNav: false }, storage);
+  assert.deepEqual(loadUserSettings(storage), {
+    autoSave: false,
+    soundEnabled: false,
+    soundHaptics: false,
+    soundConnection: true,
+    hideOfflineNav: false,
+  });
+  saveUserSettings({ autoSave: true, soundEnabled: true, soundHaptics: true, soundConnection: false }, storage);
+  assert.deepEqual(loadUserSettings(storage), {
+    autoSave: true,
+    soundEnabled: true,
+    soundHaptics: true,
+    soundConnection: false,
+    hideOfflineNav: false,
+  });
 });
 
 test("computeDetailedChanges detects granular fields across profiles, directory, and raw unknown bytes", async () => {
@@ -448,6 +472,10 @@ test("filterRecords, paginateBackups, and URL params work cleanly for both Chang
     pageSize: 20,
     deviceOnly: true,
   });
+
+  // Global tab URL param round-trip
+  assert.equal(buildUrlViewParams({ tab: "global" }), "?tab=global");
+  assert.equal(parseUrlViewParams("?tab=global").tab, "global");
 });
 
 test("G502 X PLUS format-5 lighting & timer changes diff cleanly and selectively revert atomically", async () => {
@@ -485,6 +513,64 @@ test("G502 X PLUS format-5 lighting & timer changes diff cleanly and selectively
 
   // Revert remaining 3 items -> reproduces baseline byte-for-byte
   const full = computeSelectiveRevertSectors(baseDoc, midDoc, midDetailed.items);
+  await dev.writeSector(1, full.sectorsToWrite[0].data);
+  const finalDoc = await dev.dumpBackup();
+  assert.equal(backupSectorsEqual(baseDoc, finalDoc), true);
+
+  await dev.close();
+});
+
+test("Format 10 independent X/Y DPI edits diff cleanly and selectively revert both X and Y bytes without raw diffs", async () => {
+  const dev = await G502Device.connect(createVirtualG502XPlus({ profileFormat: 10 }));
+  const baseDoc = await dev.dumpBackup();
+
+  // Edit stage 2 (index 1) split X=1500 / Y=1200, and stage 3 (index 2) linked to 2000
+  const p1 = await dev.readProfile(1);
+  assert.equal(p1.hasSeparateDpiY, true);
+  assert.equal(p1.layout8071, true);
+  p1.setStageDpi(1, 1500, 1200);
+  p1.setStageDpi(2, 2000);
+  await dev.writeProfile(1, p1);
+
+  const curDoc = await dev.dumpBackup();
+  // Verify diff both WITH explicit profileFormat=10 and WITHOUT (offline auto-detect via 0x56..0x5F)
+  for (const opts of [{ deviceId: dev.deviceId, profileFormat: 10 }, { deviceId: dev.deviceId }]) {
+    const detailed = computeDetailedChanges(baseDoc, curDoc, opts);
+    assert.deepEqual(
+      detailed.items.map((i) => [i.kind, i.index, i.beforeText, i.afterText]),
+      [
+        ["dpi_stage", 1, "1200 DPI", "1500×1200 DPI"],
+        ["dpi_stage", 2, "1600 DPI", "2000 DPI"],
+      ]
+    );
+    // Zero false raw_sector_other items!
+    assert.equal(detailed.items.some((i) => i.kind === "raw_sector_other"), false);
+  }
+
+  // Selectively revert ONLY stage 2 (index 1) -> restores both X and Y on stage 2 while keeping stage 3 at 2000
+  const detailed = computeDetailedChanges(baseDoc, curDoc, { deviceId: dev.deviceId, profileFormat: 10 });
+  const stage2Item = detailed.items.find((i) => i.index === 1);
+  const partial = computeSelectiveRevertSectors(baseDoc, curDoc, [stage2Item], {
+    deviceId: dev.deviceId,
+    profileFormat: 10,
+  });
+  assert.equal(partial.sectorsToWrite.length, 1);
+  await dev.writeSector(1, partial.sectorsToWrite[0].data);
+
+  const pMid = await dev.readProfile(1);
+  assert.equal(pMid.dpi[1], 1200);
+  assert.equal(pMid.effectiveDpiY(1), 1200);
+  assert.equal(pMid.dpi[2], 2000);
+  assert.equal(pMid.effectiveDpiY(2), 2000);
+
+  // Revert remaining stage 3 -> byte-exact match with baseline
+  const midDoc = await dev.dumpBackup();
+  const midDetailed = computeDetailedChanges(baseDoc, midDoc, { deviceId: dev.deviceId, profileFormat: 10 });
+  assert.equal(midDetailed.items.length, 1);
+  const full = computeSelectiveRevertSectors(baseDoc, midDoc, midDetailed.items, {
+    deviceId: dev.deviceId,
+    profileFormat: 10,
+  });
   await dev.writeSector(1, full.sectorsToWrite[0].data);
   const finalDoc = await dev.dumpBackup();
   assert.equal(backupSectorsEqual(baseDoc, finalDoc), true);

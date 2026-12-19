@@ -242,7 +242,10 @@ export function wrapDeviceForCallTrace(dev, onCall) {
   });
 }
 
-function summarizeProfilesFromSectors(sectors, { profileCount = 5, directory = null, layout8071 = false } = {}) {
+function summarizeProfilesFromSectors(
+  sectors,
+  { profileCount = 5, directory = null, layout8071 = false, profileFormat = null } = {}
+) {
   const summaries = [];
   if (!sectors || typeof sectors !== "object") return summaries;
   for (let slot = 1; slot <= profileCount; slot++) {
@@ -256,7 +259,7 @@ function summarizeProfilesFromSectors(sectors, { profileCount = 5, directory = n
     try {
       const raw = hexToBytes(hex);
       const validCrc = crcOk(raw);
-      const p = Profile.decode(raw, { layout8071 });
+      const p = Profile.decode(raw, { layout8071, profileFormat });
       summaries.push({
         slot,
         sector: key,
@@ -268,6 +271,7 @@ function summarizeProfilesFromSectors(sectors, { profileCount = 5, directory = n
         defaultDpiIndex: p.defaultDpiIndex,
         shiftDpiIndex: p.shiftDpiIndex,
         dpi: [...p.dpi],
+        ...(p.hasSeparateDpiY && Array.isArray(p.dpiY) ? { dpiY: [...p.dpiY] } : {}),
         angleSnapping: p.angleSnapping,
         dimAfterSeconds: p.dimAfterSeconds,
         lightsOffAfterSeconds: p.lightsOffAfterSeconds,
@@ -386,11 +390,13 @@ export function buildHardwareSnapshot({
           }))
         : [],
       startupEffect8071: live.startupEffect8071 ? { ...live.startupEffect8071 } : null,
+      modeStatus: live.modeStatus ? { ...live.modeStatus } : null,
     },
     profileSummaries: summarizeProfilesFromSectors(sectors, {
       profileCount: onboardInfo?.profileCount ?? 5,
       directory,
       layout8071,
+      profileFormat: onboardInfo?.profileFormat ?? null,
     }),
     sectors: { ...(sectors || {}) },
   };

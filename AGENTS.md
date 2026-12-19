@@ -21,13 +21,13 @@ Read this file before modifying protocol, flash, UI, or release code.
 | `src/config.js` | `APP_VERSION` (must match `package.json`), `DEV_MODE` (default `false`) |
 | `src/constants.js` | USB VID/PIDs (7 G502 models, 3 wireless child nodes, 8 LIGHTSPEED/POWERPLAY receivers), HID++ feature IDs, strict safety denylist, HERO vs G502 X button slot maps, HID key/consumer tables, Linux udev rule generator |
 | `src/hidpp.js` | WebHID HID++ 2.0 framing, `FREE_SW_IDS` rotation, receiver (`0x8F`) vs device (`0xFF`) error decoding, HID++ 1.0 (`0x41`/`0x40`/`0x4B`) & DJ (`0x20 0x42`) link-event decoding, `isLinkOfflineError()`, WebHID filtering/ranking, and `probeDeviceIndex()` |
-| `src/device.js` | High-level `G502Device` driver: `0x2201`/`0x2202` DPI, `0x8060`/`0x8061` report rate, `0x8100` onboard flash read/write/verify/rollback/ROM init, `0x8070`/`0x8071`/`0x1300` lighting, `0x1004`/`0x1001` battery, `ping()`, and live event subscriptions |
+| `src/device.js` | High-level `G502Device` driver: `0x2201`/`0x2202` DPI + LOD, `0x8060`/`0x8061` report rate, `0x8090` ModeStatus (LIGHTFORCE & Gaming Surface), `0x8100` onboard flash read/write/verify/rollback/ROM init, `0x8070`/`0x8071`/`0x1300` lighting, `0x1004`/`0x1001` battery, `ping()`, and live event subscriptions |
 | `src/onboard.js` | Binary profile codecs (formats `1–5`, `10`/`0x0A`), directory codec (`0x0000`), bindings (`MouseButton`, `Key`, `Consumer`, `Special`, `Macro`, `Disabled`, `Unassigned`), `LedEffect` codecs, CRC-16/CCITT-FALSE (`crc16`, `crcOk`, `seal`), piecewise DPI snapping, backup/`.g502profile` serialization |
 | `src/macros.js` | Logitech `macroFormat 1` bytecode compiler/decompiler, ASCII US-QWERTY expander, live keystroke recorder normalizer, CRC-16 sector packer, blank-only flash pool allocator, and `localStorage` macro library |
 | `src/backups.js` | `localStorage` Saved Backups store, user settings persistence, URL query-param state, granular `computeDetailedChanges()` (keeping macro sectors separate from profiles), and `computeSelectiveRevertSectors()` |
 | `src/diagnostics.js` | Local diagnostic trace recorder, transparent `G502Device` call-trace proxy (`wrapDeviceForCallTrace`), cycle-safe value summarizer, and bug report serializer (`g502-hub-web-diagnostic-v2`: before/after flash & ROM snapshots, live X/Y DPI telemetry, driver/UI call traces, JS errors/warnings, app events, and HID++ TX/RX frames) |
 | `src/svg-mouse.js` | Top-down Logitech product photo overlays (`resource.logitechg.com`) with calibrated button hotspots and LED glow regions for HERO and G502 X shapes |
-| `src/sound.js` | Web Audio API synthesized tactile click & stepped DPI rail SFX with passive autoplay safety, rate limiting, and mute state |
+| `src/sound.js` | Web Audio API synthesized tactile clicks, stepped DPI rail ticks, and connect/disconnect chimes with passive autoplay safety, rate limiting, and independent `Haptics` / `Connection` channel mutes |
 | `src/simulator.js` | Virtual HID++ 2.0 devices for all 7 G502 models + fresh factory-ROM mouse (used by unit tests and `DEV_MODE`) |
 | `src/app.js` | Browser controller, state management, sidebar console UI, Auto-Save, Undo stack, Connection Lost / Operation Interrupted / Auto-Resume pipeline, and live event syncing |
 
@@ -124,13 +124,16 @@ Read this file before modifying protocol, flash, UI, or release code.
   - Delay the large yellow offline banner by `3.5 s` (`OFFLINE_BANNER_DELAY_MS`); always show lightweight toasts and status pills immediately on every disconnect/reconnect so brief RF drops never shift layout.
 
 ### Model-Specific Firmware Quirks
-- **G502 X LIGHTSPEED (`MPM 30.01.B0019`, real-hardware verified)**:
-  - Uses `0x2202 ExtendedAdjustableDpi` with 4-page split-BE16 9-segment piecewise DPI ranges (`100–44,000 DPI`), `caps=0x0D` (separate X/Y, no LOD; `defaultY` returns `0xFFFF` sentinel which must fall back cleanly instead of `65535`). On LOD-capable `0x2202` models (`caps=0x03`), preserve valid LOD on `setLiveDpi`.
-  - Uses `0x8061 ExtendedAdjustableReportRate`, `0x1004 UnifiedBattery`, profile format `10` (`0x0A`, 255 B sectors), and `X_POSITIONS` (swapped hardware button slot indices relative to HERO).
+- **G502 X LIGHTSPEED / G502 X PLUS Format 10 (`0x0A`) & `0x8090 ModeStatus` (real-hardware & OpenMouse verified)**:
+  - Uses `0x2202 ExtendedAdjustableDpi` with 4-page split-BE16 9-segment piecewise DPI ranges (`100–44,000 DPI`), `caps=0x0D` (separate X/Y, no LOD; `defaultY` returns `0xFFFF` sentinel which must fall back cleanly instead of `65535`). On LOD-capable `0x2202` models (`caps=0x03` / `0x0F`), preserve valid LOD on `setLiveDpi`, and always guard `hasLod = Boolean(capsByte & 0x02) && lod > 0` (LOD is count-from-one: `0` = unsupported, `1` = Low, `2` = Medium, `3` = High).
+  - Format 10 (`0x0A`) stores independent Y-axis DPI stages at bytes `0x56–0x5F` (`5 × uint16 LE`, right inside the old `buttons[13..15]` padding area!). Always cap Format 10 button serialization to `FORMAT_10_BUTTON_SLOTS = 13` so button writes never clobber `0x56–0x5F`, keep X and Y in sync on linked edits (`Profile.setStageDpi()`), and pass `layout8071` whenever `profileFormat === 5 || hasFeature(0x8071)` so Format 10 G502 X PLUS profiles keep full `0x8071` lighting support.
+  - **`0x8090 ModeStatus`** (G502 X wireless family): `fn 0` reads `[status0, status1]`; `fn 1` requires a 4-byte masked write `[0x00, nextStatus1, 0x00, changeMask1]` (2-byte form fails with `INVALID_ARGUMENT`) to preserve unrelated firmware bits. Bit 0 (`0x01`) = LIGHTFORCE Switch Mode (`0 = Optical`, `1 = Hybrid`); bits 1–2 (`0x06`, shift 1) = Gaming Surface Mode (`0 = Auto`, `1 = On`, `2 = Off`; `3` invalid). Persists across power cycles in device NVM, shared across all profiles.
+  - Uses `0x8061 ExtendedAdjustableReportRate`, `0x1004 UnifiedBattery`, 255 B sectors, and `X_POSITIONS` (swapped hardware button slot indices relative to HERO).
   - Firmware entity table (`0x0003`) contains trailing empty `00.00.B0000` (`type8`) entries — filter them out of primary firmware badges/tables and note omitted empty count in tooltips.
-- **Onboard Mode reload & directory quirks**:
-  - In Onboard Mode (`MODE_ONBOARD = 1`), writing to the active profile sector requires `reloadCurrentProfile()` (hop to another enabled slot and back, or toggle Host/Onboard mode if only 1 slot is enabled) for changes to take effect immediately.
-  - Writing directory `0x0000` can shift the active profile pointer on firmware — always follow a directory write with `setCurrentProfile(activeSector)`.
+- **Onboard Mode reload, live profile events & directory quirks**:
+  - In Onboard Mode (`MODE_ONBOARD = 1`), writing to the active profile sector **or** changing directory `0x0000` requires `reloadCurrentProfile()` (hop to another enabled slot and back, or toggle Host/Onboard mode if only 1 slot is enabled) so firmware re-parses the new profile or directory immediately. Always match `enabledSlots.has(targetDpiIndex)` (not `targetDpiIndex < dpiLevels().length`) and fall back to `profile.defaultDpiIndex` so disabling the currently active DPI stage never leaves firmware parked on an 800 DPI fallback.
+  - Always look up directory entries by sector (`findDirectoryEntry` / `ensureDirectoryEntry`), never assume `entries[slot - 1]` exists (a directory with 2 entries must display slots 3–5 as disabled, never enabled), and always switch away from `activeSlot` before `setCurrentProfile()` if `activeSlot` itself was disabled.
+  - Hardware profile switching: never drop `0x8100` Event 0 when `sector === 0` (query `syncLiveDeviceStatus()`), and inside `0x8100` Event 1 (`dpiIndexChanged`), always confirm `getCurrentProfile()` (matching Solaar `notifications.py:408`) because many G-series mice emit Event 1 on profile cycles without a non-zero Event 0. Also keep `isEditingTextInput()` returning `false` for checkboxes/radios/ranges so toggled switches never block live profile updates.
   - Volatile live DPI writes do not persist in Onboard Mode without flashing the profile sector; avoid redundant "live preview" toggles.
 - **Battery Voltage (`0x1001`)**:
   - Must use the 13-point non-linear Li-Po discharge curve (`voltageMvToPercent()`) rather than linear `3500–4200 mV` interpolation (fixes real-world discrepancy such as `3922 mV` reading `61%` instead of G HUB's `~70%`), mask `0x1001` status flags properly per spec, and expose raw `mV` in tooltips & Diagnostics.
@@ -148,15 +151,18 @@ Read this file before modifying protocol, flash, UI, or release code.
 
 ## 5. UI / UX & Visual Conventions
 
-- **Aesthetic**: Editorial dark sci-fi console — architectural left sidebar (`00 About` through `08 Diagnostics`), hairline borders, sharp geometry, tabular monospace telemetry (`JetBrains Mono`), editorial condensed headings (`Oswald`), clean body (`Inter`). Keep the existing color palette.
+- **Aesthetic & Sidebar Hierarchy**: Editorial dark sci-fi console — architectural left sidebar (`00 About` through `09 Diagnostics`), hairline borders, sharp geometry, tabular monospace telemetry (`JetBrains Mono`), editorial condensed headings (`Oswald`), clean body (`Inter`). Keep the existing color palette.
+  - Per-profile tabs (`01 Sensitivity`, `02 Assignments`, `03 Macros`, and `04 Lighting` on RGB models) sit nested inside a framed **`Profile Scope`** tree module directly below the slot dropdown, while device-wide pages (`05 Profiles`, `06 Global`, `07 Changes`, `08 Backups`, `09 Diagnostics`) sit on the main sidebar spine.
+  - When offline, a subtle `Hide disabled` toggle at the bottom of the sidebar (`hideOfflineNav`, default `true`) switches between hiding or showing disabled device tabs; connecting from offline defaults to `01 Sensitivity` with a horizontal page swipe and staggered sidebar wake-up animation (`prefers-reduced-motion` respected).
 - **Tooltips**: Use small explicit `[?]` trigger buttons (`helpIcon(text, ariaLabel)` with `data-help`) rather than turning whole labels/cards into tooltip triggers.
-- **Stepped DPI Rail**:
+- **Stepped DPI Rail (Single & Dual Linked X/Y)**:
   - Default range `100–6,400 DPI` with a `Ludicrous DPI` toggle above the rail for high-DPI ranges up to `44,000 DPI` (auto-enabled if a profile already has a stage `> 6,400`).
+  - Format 10 mice render dual linked X (cyan) and Y (amber) rails with clickable unbroken/broken SVG couplers, two-tier hover states, and per-stage `Split X/Y` + `✕ DISABLE` / `+ ENABLE STAGE` controls.
   - Handle dragging snaps cleanly to piecewise hardware sensor steps; non-drag hover cursor & tooltip move smoothly and hide when hovering near/over a stage handle.
   - DPI stage cards sit horizontally in slider order.
 - **Busy & Save Feedback**:
   - Show animated activity bars and lock mutating controls while flash writes are in flight (`syncBusyUi()`), keeping read-only/help/pagination/download controls interactive.
 - **Tactile Audio (`src/sound.js`)**:
-  - Synthesized Web Audio click & DPI rail pitch-scaled SFX with persisted `SFX` / `MUTE` toggle; never trigger AudioContext before a user gesture.
+  - Synthesized Web Audio clicks, pitch-scaled DPI rail ticks, and connect/disconnect chimes with a persisted split topbar `SFX` toggle & channel dropdown (`Haptics` / `Connection`); never trigger AudioContext before a user gesture.
 - **URL State**:
   - Keep active tab, search query, source filter, page number, and page size synced in URL query parameters (`parseUrlViewParams` / `buildUrlViewParams`) so reloads preserve view state.

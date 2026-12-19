@@ -58,6 +58,66 @@ export const MODE_ONBOARD = 1;
 export const MODE_HOST = 2;
 export const ROM = ROM_BASE;
 
+// 0x8090 ModeStatus persistent device-wide hardware settings (G502 X wireless family)
+export const MODE_STATUS_LIGHTFORCE = Object.freeze({
+  OPTICAL: 0,
+  HYBRID: 1,
+});
+
+export const MODE_STATUS_GAMING_SURFACE = Object.freeze({
+  AUTO: 0,
+  ON: 1,
+  OFF: 2,
+});
+
+export function decodeModeStatusBytes(status0 = 0, status1 = 0) {
+  const b0 = status0 & 0xff;
+  const b1 = status1 & 0xff;
+  const lightforce = b1 & 0x01; // bit 0: 0 = Optical, 1 = Hybrid
+  const rawSurface = (b1 & 0x06) >> 1; // bits 1-2: 0 = Auto, 1 = On, 2 = Off (3 invalid)
+  const gamingSurface = rawSurface <= 2 ? rawSurface : null;
+  return {
+    supported: true,
+    status0: b0,
+    status1: b1,
+    lightforce,
+    gamingSurface,
+    hasLightforce: true,
+    hasGamingSurface: gamingSurface !== null,
+  };
+}
+
+export function buildModeStatusPayload({ lightforce, gamingSurface } = {}) {
+  let val1 = 0;
+  let mask1 = 0;
+  if (lightforce !== undefined && lightforce !== null) {
+    const lf = Number(lightforce);
+    if (lf !== MODE_STATUS_LIGHTFORCE.OPTICAL && lf !== MODE_STATUS_LIGHTFORCE.HYBRID) {
+      throw new Error(`Invalid LIGHTFORCE switch mode: ${lightforce} (expected 0=Optical or 1=Hybrid)`);
+    }
+    val1 |= lf & 0x01;
+    mask1 |= 0x01;
+  }
+  if (gamingSurface !== undefined && gamingSurface !== null) {
+    const gs = Number(gamingSurface);
+    if (
+      gs !== MODE_STATUS_GAMING_SURFACE.AUTO &&
+      gs !== MODE_STATUS_GAMING_SURFACE.ON &&
+      gs !== MODE_STATUS_GAMING_SURFACE.OFF
+    ) {
+      throw new Error(`Invalid Gaming Surface mode: ${gamingSurface} (expected 0=Auto, 1=On, or 2=Off)`);
+    }
+    val1 |= (gs & 0x03) << 1;
+    mask1 |= 0x06;
+  }
+  if (mask1 === 0) {
+    throw new Error("setModeStatus requires at least one setting (lightforce or gamingSurface)");
+  }
+  // 4-byte masked write: [modeStatus0, modeStatus1, changeMask0, changeMask1]
+  // Only masked bits are updated in firmware NVM; unknown status bits stay untouched.
+  return new Uint8Array([0x00, val1 & 0xff, 0x00, mask1 & 0xff]);
+}
+
 // 0x8071 manageSwControl payloads (Solaar / LibreHub verified):
 // [0x01 = set, 0x03 = full SW mode, 0x04 = keep firmware NV config] / [0x01, 0x00, 0x00] to release.
 const RGB8071_SW_ACTIVE = [0x01, 0x03, 0x04];
@@ -262,14 +322,13 @@ export function decodeDeviceEvent(featureId, eventId, params) {
 
   if (featureId === FEATURES.ONBOARD_PROFILES) {
     if (eventId === 0) {
-      const sector = ((params[0] ?? 0) << 8) | (params[1] ?? 0);
-      if (!sector) return null;
+      const rawSector = ((params[0] ?? 0) << 8) | (params[1] ?? 0);
       return {
         type: "profileChanged",
         featureId,
         eventId,
-        sector,
-        isRom: sector >= ROM,
+        sector: rawSector || null,
+        isRom: rawSector >= ROM,
       };
     }
     if (eventId === 1) {
@@ -804,7 +863,11 @@ export class G502Device {
 
   async readProfile(sector) {
     const info = await this.onboardInfo();
-    return Profile.decode(await this.readSector(sector), { layout8071: info.profileFormat === 5 });
+    const layout8071 = info.profileFormat === 5 || (await this.hasFeature(FEATURES.RGB_EFFECTS));
+    return Profile.decode(await this.readSector(sector), {
+      layout8071,
+      profileFormat: info.profileFormat,
+    });
   }
 
   async writeProfile(sector, profile) {
@@ -837,8 +900,14 @@ export class G502Device {
         await this.setMode(MODE_ONBOARD);
       }
       const profile = await this.readProfile(current);
-      if (targetDpiIndex >= 0 && targetDpiIndex < profile.dpiLevels().length) {
+      const enabledLevels = profile.dpiLevels();
+      const enabledSlots = new Set(enabledLevels.map((l) => l.slot));
+      if (enabledSlots.has(targetDpiIndex)) {
         await this.setCurrentDpiIndex(targetDpiIndex);
+      } else if (enabledSlots.has(profile.defaultDpiIndex)) {
+        await this.setCurrentDpiIndex(profile.defaultDpiIndex);
+      } else if (enabledLevels.length > 0) {
+        await this.setCurrentDpiIndex(enabledLevels[0].slot);
       }
     });
   }
@@ -857,7 +926,7 @@ export class G502Device {
         // tolerate firmware without capabilities bitfield
       }
       const separateY = Boolean(capsByte & 0x01);
-      const hasLod = Boolean(capsByte & 0x02);
+      const capsHasLod = Boolean(capsByte & 0x02);
 
       const readAxisPages = async (direction) => {
         const chunks = [];
@@ -909,6 +978,8 @@ export class G502Device {
       } catch {
         // ignore if live readout fails
       }
+
+      const hasLod = capsHasLod && lod > 0;
 
       return {
         feature: FEATURES.EXTENDED_ADJUSTABLE_DPI,
@@ -1394,6 +1465,44 @@ export class G502Device {
         timeout: Math.round(timeout),
       };
       return z.state;
+    });
+  }
+
+  // ---------------------------------------------------------------- Mode Status (0x8090)
+
+  /**
+   * Read persistent device-wide hardware settings exposed via 0x8090 ModeStatus
+   * (LIGHTFORCE optical/hybrid switch mode + Gaming Surface Mode on G502 X wireless mice).
+   */
+  async readModeStatus() {
+    if (!(await this.hasFeature(FEATURES.MODE_STATUS))) {
+      return {
+        supported: false,
+        status0: 0,
+        status1: 0,
+        lightforce: null,
+        gamingSurface: null,
+        hasLightforce: false,
+        hasGamingSurface: false,
+      };
+    }
+    const r = await this.call(FEATURES.MODE_STATUS, 0);
+    return decodeModeStatusBytes(r[0] ?? 0, r[1] ?? 0);
+  }
+
+  /**
+   * Update persistent device-wide 0x8090 ModeStatus bits using the mandatory 4-byte masked write
+   * [status0, status1, mask0, mask1], then read back from firmware NVM to confirm.
+   */
+  async setModeStatus(changes) {
+    return this.withExclusive(async () => {
+      if (!(await this.hasFeature(FEATURES.MODE_STATUS))) {
+        throw new Error("Device does not expose ModeStatus (0x8090)");
+      }
+      const payload = buildModeStatusPayload(changes);
+      await this.call(FEATURES.MODE_STATUS, 1, payload);
+      const r = await this.call(FEATURES.MODE_STATUS, 0);
+      return decodeModeStatusBytes(r[0] ?? 0, r[1] ?? 0);
     });
   }
 

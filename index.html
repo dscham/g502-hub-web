@@ -29,7 +29,7 @@
         </button>
       </div>
 
-      <!-- Device Telemetry & Active Slot Block -->
+      <!-- Device Telemetry Block -->
       <div class="sidebar-device">
         <div class="sidebar-section-label">// DEVICE LINK</div>
         <div id="device-status-pill" class="device-pill is-disconnected">
@@ -39,10 +39,6 @@
         </div>
 
         <div class="sidebar-device-meta" id="topbar-profile-bar" hidden>
-          <div class="quick-profile-select">
-            <label for="header-profile-select">Editing Slot</label>
-            <select id="header-profile-select"></select>
-          </div>
           <div class="sidebar-telemetry-grid">
             <div id="dpi-pill" class="meta-pill meta-pill-live" hidden></div>
             <div id="battery-pill" class="meta-pill" hidden></div>
@@ -62,55 +58,88 @@
           </button>
         </div>
 
-        <div class="sidebar-nav-group">
+        <div class="sidebar-nav-group" id="sidebar-group-config">
           <div class="sidebar-section-label" id="sidebar-config-label">// CONFIGURATION</div>
-          <button type="button" class="tab-btn nav-item is-active" role="tab" data-tab="sensitivity" aria-selected="true">
-            <span class="nav-index">01</span>
-            <span class="nav-icon" aria-hidden="true">◎</span>
-            <span class="nav-label">Sensitivity</span>
-          </button>
-          <button type="button" class="tab-btn nav-item" role="tab" data-tab="assignments" aria-selected="false">
-            <span class="nav-index">02</span>
-            <span class="nav-icon" aria-hidden="true">⊞</span>
-            <span class="nav-label">Assignments</span>
-          </button>
-          <button type="button" class="tab-btn nav-item" role="tab" data-tab="macros" id="tab-btn-macros" aria-selected="false">
-            <span class="nav-index">03</span>
-            <span class="nav-icon" aria-hidden="true">⟐</span>
-            <span class="nav-label">Macros</span>
-            <span class="tab-count" id="macros-tab-count" hidden>0</span>
-          </button>
-          <button type="button" class="tab-btn nav-item" role="tab" data-tab="lighting" id="tab-btn-lighting" aria-selected="false">
-            <span class="nav-index">04</span>
-            <span class="nav-icon" aria-hidden="true">✦</span>
-            <span class="nav-label">Lighting</span>
-          </button>
+
+          <!-- Nested Per-Profile Scope Module -->
+          <div class="profile-scope-box is-offline" id="sidebar-profile-scope">
+            <div class="profile-scope-head quick-profile-select" id="sidebar-profile-select-wrap">
+              <div class="profile-scope-head-row">
+                <label for="header-profile-select">Profile Scope</label>
+                <span class="profile-scope-badge" id="profile-scope-badge">OFFLINE</span>
+              </div>
+              <div class="profile-select-shell">
+                <select id="header-profile-select" disabled>
+                  <option>No mouse connected</option>
+                </select>
+              </div>
+            </div>
+            <div class="profile-scope-children">
+              <button type="button" class="tab-btn nav-item is-nested is-active" role="tab" data-tab="sensitivity" aria-selected="true">
+                <span class="nav-index">01</span>
+                <span class="nav-icon" aria-hidden="true">◎</span>
+                <span class="nav-label">Sensitivity</span>
+              </button>
+              <button type="button" class="tab-btn nav-item is-nested" role="tab" data-tab="assignments" aria-selected="false">
+                <span class="nav-index">02</span>
+                <span class="nav-icon" aria-hidden="true">⊞</span>
+                <span class="nav-label">Assignments</span>
+              </button>
+              <button type="button" class="tab-btn nav-item is-nested" role="tab" data-tab="macros" id="tab-btn-macros" aria-selected="false">
+                <span class="nav-index">03</span>
+                <span class="nav-icon" aria-hidden="true">⟐</span>
+                <span class="nav-label">Macros</span>
+                <span class="tab-count" id="macros-tab-count" hidden>0</span>
+              </button>
+              <button type="button" class="tab-btn nav-item is-nested" role="tab" data-tab="lighting" id="tab-btn-lighting" aria-selected="false">
+                <span class="nav-index">04</span>
+                <span class="nav-icon" aria-hidden="true">✦</span>
+                <span class="nav-label">Lighting</span>
+              </button>
+            </div>
+          </div>
+
           <button type="button" class="tab-btn nav-item" role="tab" data-tab="profiles" aria-selected="false">
             <span class="nav-index">05</span>
             <span class="nav-icon" aria-hidden="true">▤</span>
             <span class="nav-label">Profiles</span>
+          </button>
+          <button type="button" class="tab-btn nav-item" role="tab" data-tab="global" id="tab-btn-global" aria-selected="false">
+            <span class="nav-index">06</span>
+            <span class="nav-icon" aria-hidden="true">⚙</span>
+            <span class="nav-label">Global</span>
           </button>
         </div>
 
         <div class="sidebar-nav-group sidebar-nav-group-dashed">
           <div class="sidebar-section-label">// STATE &amp; SYSTEM</div>
           <button type="button" class="tab-btn nav-item" role="tab" data-tab="changes" id="tab-btn-changes" aria-selected="false">
-            <span class="nav-index">06</span>
+            <span class="nav-index">07</span>
             <span class="nav-icon" aria-hidden="true">±</span>
             <span class="nav-label">Changes</span>
             <span class="tab-count is-changes" id="changes-tab-count" hidden>0</span>
           </button>
           <button type="button" class="tab-btn nav-item" role="tab" data-tab="backups" id="tab-btn-backups" aria-selected="false">
-            <span class="nav-index">07</span>
+            <span class="nav-index">08</span>
             <span class="nav-icon" aria-hidden="true">⛁</span>
             <span class="nav-label">Backups</span>
             <span class="tab-count" id="backups-tab-count" hidden>0</span>
           </button>
           <button type="button" class="tab-btn nav-item" role="tab" data-tab="diagnostics" aria-selected="false">
-            <span class="nav-index">08</span>
+            <span class="nav-index">09</span>
             <span class="nav-icon" aria-hidden="true">⌘</span>
             <span class="nav-label">Diagnostics</span>
           </button>
+        </div>
+
+        <div class="sidebar-offline-toggle" id="sidebar-offline-toggle-row">
+          <label class="sidebar-offline-toggle-label" for="chk-hide-offline-nav" title="Hide menu items that require a connected mouse">
+            <span>Hide disabled</span>
+            <span class="switch switch-xs">
+              <input type="checkbox" id="chk-hide-offline-nav" checked />
+              <span class="switch-slider"></span>
+            </span>
+          </label>
         </div>
       </nav>
 
@@ -125,7 +154,7 @@
           </button>
         </div>
         <div class="sidebar-colophon">
-          <span>HID++ 2.0 · <a id="app-version-link" href="https://github.com/dscham/g502-hub-web/releases" target="_blank" rel="noopener noreferrer">v1.2.0</a></span>
+          <span>HID++ 2.0 · <a id="app-version-link" href="https://github.com/dscham/g502-hub-web/releases" target="_blank" rel="noopener noreferrer">v1.3.0</a></span>
           <a href="https://github.com/Ahmedxsaad/g502-hub" target="_blank" rel="noopener noreferrer">G502-HUB ↗</a>
         </div>
       </div>
@@ -188,25 +217,67 @@
             </button>
           </div>
 
-          <button
-            id="btn-sound-toggle"
-            class="sound-toggle-btn is-on"
-            type="button"
-            aria-pressed="true"
-            aria-label="Mute interface sound effects"
-            title="Tactile UI clicks & rail sounds (click to mute)"
-          >
-            <svg class="sound-icon sound-icon-on" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
-              <path d="M2 6h2.8L8.5 3v10L4.8 10H2V6Z" />
-              <path d="M11 5.6a3.4 3.4 0 0 1 0 4.8" />
-              <path d="M13 3.8a6 6 0 0 1 0 8.4" />
-            </svg>
-            <svg class="sound-icon sound-icon-off" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
-              <path d="M2 6h2.8L8.5 3v10L4.8 10H2V6Z" />
-              <path d="M11 6l3.5 4M14.5 6L11 10" />
-            </svg>
-            <span class="sound-toggle-label">SFX</span>
-          </button>
+          <div id="sound-control-group" class="sound-control-group is-on">
+            <button
+              id="btn-sound-toggle"
+              class="sound-toggle-btn is-on"
+              type="button"
+              aria-pressed="true"
+              aria-label="Mute all sound effects"
+              title="Sound effects active (click to mute all)"
+            >
+              <svg class="sound-icon sound-icon-on" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="M2 6h2.8L8.5 3v10L4.8 10H2V6Z" />
+                <path d="M11 5.6a3.4 3.4 0 0 1 0 4.8" />
+                <path d="M13 3.8a6 6 0 0 1 0 8.4" />
+              </svg>
+              <svg class="sound-icon sound-icon-off" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
+                <path d="M2 6h2.8L8.5 3v10L4.8 10H2V6Z" />
+                <path d="M11 6l3.5 4M14.5 6L11 10" />
+              </svg>
+              <span class="sound-toggle-label">SFX</span>
+            </button>
+            <button
+              id="btn-sound-menu"
+              class="sound-menu-btn"
+              type="button"
+              aria-haspopup="true"
+              aria-expanded="false"
+              aria-controls="sound-menu"
+              aria-label="Audio channel options"
+              title="Selectively mute Haptics or Connection chimes"
+            >
+              <svg class="sound-caret-icon" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" aria-hidden="true">
+                <path d="M2.5 4.25 6 7.75 9.5 4.25" />
+              </svg>
+            </button>
+            <div id="sound-menu" class="sound-menu" role="menu" aria-label="Audio channels" hidden>
+              <div class="sound-menu-head">
+                <span>// AUDIO CHANNELS</span>
+                <span class="sound-menu-state" id="sound-menu-state">ALL ON</span>
+              </div>
+              <label class="sound-menu-row" for="chk-sound-haptics">
+                <span class="sound-menu-copy">
+                  <strong>Haptics</strong>
+                  <small>Clicks, switches &amp; DPI rail ticks</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" id="chk-sound-haptics" checked />
+                  <span class="switch-slider"></span>
+                </span>
+              </label>
+              <label class="sound-menu-row" for="chk-sound-connection">
+                <span class="sound-menu-copy">
+                  <strong>Connection</strong>
+                  <small>Connect &amp; offline warning chimes</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" id="chk-sound-connection" checked />
+                  <span class="switch-slider"></span>
+                </span>
+              </label>
+            </div>
+          </div>
         </div>
         <div id="topbar-activity-bar" class="topbar-activity-bar" aria-hidden="true"></div>
       </header>
@@ -339,7 +410,7 @@
           <div class="page-masthead hud-frame">
             <div class="page-masthead-watermark" aria-hidden="true">BACKUPS</div>
             <div class="page-masthead-copy">
-              <div class="eyebrow">// 07 · OFFLINE ARCHIVE</div>
+              <div class="eyebrow">// 08 · OFFLINE ARCHIVE</div>
               <h2 class="page-masthead-title">Backups <span class="page-masthead-glyph" aria-hidden="true">⛁</span></h2>
             </div>
             <div class="page-masthead-meta">

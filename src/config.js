@@ -8,7 +8,7 @@
  *      from the browser DevTools console.
  */
 
-export const APP_VERSION = "1.2.0";
+export const APP_VERSION = "1.3.0";
 export const DEV_MODE = false;
 
 if (typeof globalThis !== "undefined" && typeof globalThis.G502_DEV_MODE !== "boolean") {

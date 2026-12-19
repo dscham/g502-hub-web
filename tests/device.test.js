@@ -7,9 +7,13 @@ import { FEATURES, HERO_POSITIONS, LED_1300_MODES, X_POSITIONS } from "../src/co
 import {
   G502Device,
   MODE_ONBOARD,
+  MODE_STATUS_GAMING_SURFACE,
+  MODE_STATUS_LIGHTFORCE,
   ROM,
   SafetyBlockedError,
+  buildModeStatusPayload,
   decodeDeviceEvent,
+  decodeModeStatusBytes,
   parseBatteryVoltageReply,
   voltageMvToPercent,
 } from "../src/device.js";
@@ -318,8 +322,14 @@ test("decodeDeviceEvent decodes 0x8100 profile/DPI, 0x1004/0x1001 battery, and 0
     sector: 0x0101,
     isRom: true,
   });
-  // Transient 0x0000 sector ignored
-  assert.equal(decodeDeviceEvent(FEATURES.ONBOARD_PROFILES, 0, [0x00, 0x00]), null);
+  // Transient 0x0000 sector still yields profileChanged (sector: null) so UI queries getCurrentProfile()
+  assert.deepEqual(decodeDeviceEvent(FEATURES.ONBOARD_PROFILES, 0, [0x00, 0x00]), {
+    type: "profileChanged",
+    featureId: FEATURES.ONBOARD_PROFILES,
+    eventId: 0,
+    sector: null,
+    isRom: false,
+  });
 
   // 0x8100 event 1: active DPI stage changed
   assert.deepEqual(decodeDeviceEvent(FEATURES.ONBOARD_PROFILES, 1, [3]), {
@@ -416,26 +426,30 @@ test("G502Device.onDeviceEvent delivers live unsolicited HID++ 2.0 events and un
   await dev.close();
 });
 
-test("DEV_MODE defaults to false and all 8 simulator presets connect with accurate reduced/extended capabilities", async () => {
+test("DEV_MODE defaults to false for production builds", () => {
   assert.equal(DEV_MODE, false);
   assert.equal(isDevMode(), false);
+});
+
+test("All 8 simulator presets connect with accurate reduced/extended capabilities", async () => {
   assert.equal(SIMULATOR_PRESETS.length, 8);
 
   const expected = {
-    "g502-x-lightspeed": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: false, rgbZones: 0, ledFeat: null, hasBattery: true, romOnly: false },
-    "g502-hero": { shape: "hero", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 2, ledFeat: FEATURES.COLOR_LED_EFFECTS, hasBattery: false, romOnly: false },
-    "g502-lightspeed": { shape: "hero", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 2, ledFeat: FEATURES.COLOR_LED_EFFECTS, hasBattery: true, romOnly: false },
-    "g502-proteus-spectrum": { shape: "hero", profiles: 3, sectorSize: 256, maxDpi: 12000, hasLod: false, rgbZones: 2, ledFeat: FEATURES.COLOR_LED_EFFECTS, hasBattery: false, romOnly: false },
-    "g502-proteus-core": { shape: "hero", profiles: 3, sectorSize: 256, maxDpi: 12000, hasLod: false, rgbZones: 2, ledFeat: FEATURES.LED_CONTROL, hasBattery: false, romOnly: false },
-    "g502-x": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, rgbZones: 0, ledFeat: null, hasBattery: false, romOnly: false },
-    "g502-x-plus": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: true, rgbZones: 1, ledFeat: FEATURES.RGB_EFFECTS, hasBattery: true, romOnly: false },
-    "g502-x-rom": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: false, rgbZones: 0, ledFeat: null, hasBattery: true, romOnly: true },
+    "g502-x-lightspeed": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: false, hasModeStatus: true, rgbZones: 0, ledFeat: null, hasBattery: true, romOnly: false },
+    "g502-hero": { shape: "hero", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, hasModeStatus: false, rgbZones: 2, ledFeat: FEATURES.COLOR_LED_EFFECTS, hasBattery: false, romOnly: false },
+    "g502-lightspeed": { shape: "hero", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, hasModeStatus: false, rgbZones: 2, ledFeat: FEATURES.COLOR_LED_EFFECTS, hasBattery: true, romOnly: false },
+    "g502-proteus-spectrum": { shape: "hero", profiles: 3, sectorSize: 256, maxDpi: 12000, hasLod: false, hasModeStatus: false, rgbZones: 2, ledFeat: FEATURES.COLOR_LED_EFFECTS, hasBattery: false, romOnly: false },
+    "g502-proteus-core": { shape: "hero", profiles: 3, sectorSize: 256, maxDpi: 12000, hasLod: false, hasModeStatus: false, rgbZones: 2, ledFeat: FEATURES.LED_CONTROL, hasBattery: false, romOnly: false },
+    "g502-x": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 25600, hasLod: false, hasModeStatus: false, rgbZones: 0, ledFeat: null, hasBattery: false, romOnly: false },
+    "g502-x-plus": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: true, hasModeStatus: true, rgbZones: 1, ledFeat: FEATURES.RGB_EFFECTS, hasBattery: true, romOnly: false },
+    "g502-x-rom": { shape: "x", profiles: 5, sectorSize: 255, maxDpi: 44000, hasLod: false, hasModeStatus: true, rgbZones: 0, ledFeat: null, hasBattery: true, romOnly: true },
   };
 
   for (const preset of SIMULATOR_PRESETS) {
     const dev = await G502Device.connect(createSimulatedDevice(preset.id));
     const info = await dev.onboardInfo();
     const dpi = await dev.readDpiInfo();
+    const ms = await dev.readModeStatus();
     const ledFeat = await dev.ledFeature();
     const zones = await dev.ledZones();
     const bat = await dev.battery();
@@ -447,6 +461,7 @@ test("DEV_MODE defaults to false and all 8 simulator presets connect with accura
     assert.equal(info.sectorSize, exp.sectorSize, preset.id);
     assert.equal(dpi.max, exp.maxDpi, preset.id);
     assert.equal(Boolean(dpi.hasLod), exp.hasLod, preset.id);
+    assert.equal(Boolean(ms.supported), exp.hasModeStatus, preset.id);
     assert.equal(ledFeat, exp.ledFeat, preset.id);
     assert.equal(zones.length, exp.rgbZones, preset.id);
     assert.equal(Boolean(bat), exp.hasBattery, preset.id);
@@ -659,4 +674,127 @@ test("APP_VERSION in src/config.js matches package.json and index.html fallback"
   assert.match(APP_VERSION, /^\d+\.\d+\.\d+$/);
   assert.equal(APP_VERSION, pkg.version);
   assert.ok(html.includes(`>v${APP_VERSION}</a>`), `index.html version fallback must match v${APP_VERSION}`);
+});
+
+test("Format 10 G502 X PLUS: 0x8071 lighting + split X/Y DPI + removed-active-stage safeguard all work end-to-end", async () => {
+  const virtual = createVirtualG502XPlus({ profileFormat: 10 });
+  const dev = await G502Device.connect(virtual);
+
+  const info = await dev.onboardInfo();
+  assert.equal(info.profileFormat, 10);
+  assert.equal(await dev.ledFeature(), FEATURES.RGB_EFFECTS);
+
+  // readProfile enables BOTH layout8071 AND profileFormat=10 on Format 10 G502 X PLUS
+  const p1 = await dev.readProfile(1);
+  assert.equal(p1.layout8071, true);
+  assert.equal(p1.hasSeparateDpiY, true);
+  assert.equal(p1.getActive8071Led().effect, 0x0f);
+
+  // Set stage 3 (currently active index 2) to split X=1500 / Y=1200 and reload -> live sensor reports X=1500, Y=1200!
+  p1.setStageDpi(2, 1500, 1200);
+  await dev.writeProfile(1, p1);
+  await dev.reloadCurrentProfile();
+  let liveDpi = await dev.readDpiInfo();
+  assert.equal(await dev.getCurrentDpiIndex(), 2);
+  assert.equal(liveDpi.dpiX, 1500);
+  assert.equal(liveDpi.dpiY, 1200);
+
+  // Now disable the currently active stage (index 2) and leave only stage 4 (index 3, X=2400, Y=1800) enabled!
+  // reloadCurrentProfile MUST move firmware off the removed slot onto defaultDpiIndex (index 3), avoiding the 800 DPI fallback!
+  const pSingle = await dev.readProfile(1);
+  pSingle.setStageDpi(0, 0);
+  pSingle.setStageDpi(1, 0);
+  pSingle.setStageDpi(2, 0);
+  pSingle.setStageDpi(3, 2400, 1800);
+  pSingle.setStageDpi(4, 0);
+  pSingle.defaultDpiIndex = 3;
+  pSingle.shiftDpiIndex = 3;
+  await dev.writeProfile(1, pSingle);
+  await dev.reloadCurrentProfile();
+
+  assert.equal(await dev.getCurrentDpiIndex(), 3);
+  liveDpi = await dev.readDpiInfo();
+  assert.equal(liveDpi.dpiX, 2400);
+  assert.equal(liveDpi.dpiY, 1800);
+
+  // Re-editing that lone stage (index 3, where dpiLevels().length === 1 < slot index 3!) keeps stage 3 active on reload!
+  const pEdit = await dev.readProfile(1);
+  pEdit.setStageDpi(3, 3000);
+  await dev.writeProfile(1, pEdit);
+  await dev.reloadCurrentProfile();
+  assert.equal(await dev.getCurrentDpiIndex(), 3);
+  liveDpi = await dev.readDpiInfo();
+  assert.equal(liveDpi.dpiX, 3000);
+  assert.equal(liveDpi.dpiY, 3000);
+
+  await dev.close();
+});
+
+test("0x8090 ModeStatus: LIGHTFORCE & Gaming Surface masked writes preserve unrelated bits and reject invalid values", async () => {
+  // Pure decoder/builder checks
+  assert.deepEqual(decodeModeStatusBytes(0xa5, 0x58), {
+    supported: true,
+    status0: 0xa5,
+    status1: 0x58,
+    lightforce: 0,
+    gamingSurface: 0,
+    hasLightforce: true,
+    hasGamingSurface: true,
+  });
+  assert.equal(decodeModeStatusBytes(0x00, 0x06).hasGamingSurface, false); // value 3 invalid
+  assert.deepEqual([...buildModeStatusPayload({ lightforce: MODE_STATUS_LIGHTFORCE.HYBRID })], [0x00, 0x01, 0x00, 0x01]);
+  assert.deepEqual([...buildModeStatusPayload({ gamingSurface: MODE_STATUS_GAMING_SURFACE.OFF })], [0x00, 0x04, 0x00, 0x06]);
+  assert.throws(() => buildModeStatusPayload({}), /requires at least one setting/);
+  assert.throws(() => buildModeStatusPayload({ lightforce: 2 }), /Invalid LIGHTFORCE/);
+  assert.throws(() => buildModeStatusPayload({ gamingSurface: 3 }), /Invalid Gaming Surface/);
+
+  // Live HID++ round-trip on virtual G502 X LIGHTSPEED with non-zero reserved bits
+  const virtual = createVirtualG502X();
+  virtual.modeStatus8090 = { status0: 0xa5, status1: 0x58 };
+  const dev = await G502Device.connect(virtual);
+
+  const initial = await dev.readModeStatus();
+  assert.equal(initial.supported, true);
+  assert.equal(initial.lightforce, MODE_STATUS_LIGHTFORCE.OPTICAL);
+  assert.equal(initial.gamingSurface, MODE_STATUS_GAMING_SURFACE.AUTO);
+  assert.equal(initial.status0, 0xa5);
+  assert.equal(initial.status1, 0x58);
+
+  const afterHybrid = await dev.setModeStatus({ lightforce: MODE_STATUS_LIGHTFORCE.HYBRID });
+  assert.equal(afterHybrid.lightforce, MODE_STATUS_LIGHTFORCE.HYBRID);
+  assert.equal(afterHybrid.gamingSurface, MODE_STATUS_GAMING_SURFACE.AUTO);
+  assert.equal(afterHybrid.status0, 0xa5);
+  assert.equal(afterHybrid.status1, 0x59);
+
+  const afterOn = await dev.setModeStatus({ gamingSurface: MODE_STATUS_GAMING_SURFACE.ON });
+  assert.equal(afterOn.lightforce, MODE_STATUS_LIGHTFORCE.HYBRID);
+  assert.equal(afterOn.gamingSurface, MODE_STATUS_GAMING_SURFACE.ON);
+  assert.equal(afterOn.status1, 0x5b);
+
+  const afterOff = await dev.setModeStatus({ gamingSurface: MODE_STATUS_GAMING_SURFACE.OFF });
+  assert.equal(afterOff.lightforce, MODE_STATUS_LIGHTFORCE.HYBRID);
+  assert.equal(afterOff.gamingSurface, MODE_STATUS_GAMING_SURFACE.OFF);
+  assert.equal(afterOff.status1, 0x5d);
+
+  const afterReset = await dev.setModeStatus({
+    lightforce: MODE_STATUS_LIGHTFORCE.OPTICAL,
+    gamingSurface: MODE_STATUS_GAMING_SURFACE.AUTO,
+  });
+  assert.equal(afterReset.status0, 0xa5);
+  assert.equal(afterReset.status1, 0x58);
+
+  // Guard: capsByte bit 0x02 with count-from-one lod=0 reports hasLod=false
+  virtual.dpi2202.capabilitiesByte = 0x0f;
+  virtual.dpi2202.lod = 0;
+  const dpiZeroLod = await dev.readDpiInfo();
+  assert.equal(dpiZeroLod.hasLod, false);
+
+  await dev.close();
+
+  // Wired G502 X without 0x8090 cleanly reports supported=false and rejects writes
+  const wired = await G502Device.connect(createSimulatedDevice("g502-x"));
+  const wiredMs = await wired.readModeStatus();
+  assert.equal(wiredMs.supported, false);
+  await assert.rejects(() => wired.setModeStatus({ lightforce: 1 }), /does not expose ModeStatus/);
+  await wired.close();
 });

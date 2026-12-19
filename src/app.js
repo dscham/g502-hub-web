@@ -19,7 +19,13 @@ import {
   buttonMetaForSlot,
   generateUdevRules,
 } from "./constants.js";
-import { G502Device, MODE_ONBOARD, ROM } from "./device.js";
+import {
+  G502Device,
+  MODE_ONBOARD,
+  MODE_STATUS_GAMING_SURFACE,
+  MODE_STATUS_LIGHTFORCE,
+  ROM,
+} from "./device.js";
 import { DJ, getPermittedWebHidDevices, isLinkOfflineError, isWebHidSupported, requestWebHidDevices } from "./hidpp.js";
 import {
   Consumer,
@@ -107,8 +113,16 @@ import {
 } from "./diagnostics.js";
 
 const initialUrlView = parseUrlViewParams(typeof location !== "undefined" ? location.search : "");
+const initialUrlHasExplicitTab =
+  typeof location !== "undefined" &&
+  new URLSearchParams(location.search).has("tab") &&
+  initialUrlView.tab !== "about";
 const initialUserSettings = loadUserSettings();
-const sound = createSoundEngine({ enabled: initialUserSettings.soundEnabled });
+const sound = createSoundEngine({
+  enabled: initialUserSettings.soundEnabled,
+  hapticsEnabled: initialUserSettings.soundHaptics,
+  connectionEnabled: initialUserSettings.soundConnection,
+});
 const AUTO_SAVE_DEBOUNCE_MS = 700;
 const AUTO_CONNECT_TIMEOUT_MS = 5000;
 const OFFLINE_BANNER_DELAY_MS = 3500;
@@ -121,10 +135,25 @@ const TAB_META = Object.freeze({
   macros: { index: "03", title: "Macros", eyebrow: "// 03 · ONBOARD MACRO BYTECODE", glyph: "⟐", watermark: "MACROS" },
   lighting: { index: "04", title: "Lighting", eyebrow: "// 04 · OPTICAL & RGB TELEMETRY", glyph: "✦", watermark: "LIGHTING" },
   profiles: { index: "05", title: "Profiles", eyebrow: "// 05 · ONBOARD MEMORY SLOTS", glyph: "▤", watermark: "PROFILES" },
-  changes: { index: "06", title: "Changes", eyebrow: "// 06 · LIVE DIFF & SELECTIVE REVERT", glyph: "±", watermark: "CHANGES" },
-  backups: { index: "07", title: "Backups", eyebrow: "// 07 · FLASH SNAPSHOT ARCHIVE", glyph: "⛁", watermark: "BACKUPS" },
-  diagnostics: { index: "08", title: "Diagnostics", eyebrow: "// 08 · HID++ PROTOCOL & MATRIX", glyph: "⌘", watermark: "DIAGNOSTICS" },
+  global: { index: "06", title: "Global", eyebrow: "// 06 · DEVICE-WIDE HARDWARE & NVM", glyph: "⚙", watermark: "GLOBAL" },
+  changes: { index: "07", title: "Changes", eyebrow: "// 07 · LIVE DIFF & SELECTIVE REVERT", glyph: "±", watermark: "CHANGES" },
+  backups: { index: "08", title: "Backups", eyebrow: "// 08 · FLASH SNAPSHOT ARCHIVE", glyph: "⛁", watermark: "BACKUPS" },
+  diagnostics: { index: "09", title: "Diagnostics", eyebrow: "// 09 · HID++ PROTOCOL & MATRIX", glyph: "⌘", watermark: "DIAGNOSTICS" },
 });
+
+const PROFILE_SCOPED_TABS = new Set(["sensitivity", "assignments", "macros", "lighting"]);
+
+function defaultModeStatus() {
+  return {
+    supported: false,
+    status0: 0,
+    status1: 0,
+    lightforce: null,
+    gamingSurface: null,
+    hasLightforce: false,
+    hasGamingSurface: false,
+  };
+}
 
 const FW_PREFIX_HELP = Object.freeze({
   MPM: "Mouse Main Firmware (active application firmware running on wireless/HERO 2 mice)",
@@ -271,6 +300,7 @@ const state = {
   ledFeature: null,
   ledZones: [],
   startupEffect8071: { supported: false, enabled: false },
+  modeStatus: defaultModeStatus(),
   busyLabel: "",
 
   // Onboard memory state
@@ -313,9 +343,12 @@ const state = {
   selectedChangeIds: new Set(),
   lastCheckedChangeId: null,
 
-  // Auto-save & tactile audio state (enabled by default, persisted in localStorage)
+  // Auto-save, tactile audio & offline nav state (persisted in localStorage)
   autoSave: initialUserSettings.autoSave,
   soundEnabled: initialUserSettings.soundEnabled,
+  soundHaptics: initialUserSettings.soundHaptics,
+  soundConnection: initialUserSettings.soundConnection,
+  hideOfflineNav: initialUserSettings.hideOfflineNav,
   autoSaveTimer: null,
   savedBadgeTimer: null,
   saveStatus: "idle",            // "idle" | "pending" | "saving" | "saved" | "error"
@@ -324,7 +357,11 @@ const state = {
 
   // UI view state
   activeTab: initialUrlView.tab,
-  lastConnectedTab: initialUrlView.tab === "about" ? "sensitivity" : initialUrlView.tab,
+  lastConnectedTab: "sensitivity",
+  _wasPagesEnabled: false,
+  _hasExplicitInitialTab: initialUrlHasExplicitTab,
+  _pendingEnableSwipe: false,
+  _cancelPageSwipe: null,
   selectedSlot: 5,               // default selected button slot on Assignments
   hoveredSlot: null,
   gshiftLayer: false,
@@ -334,6 +371,7 @@ const state = {
   syncLedZones: false,
   isDraggingDpi: false,
   ludicrousDpi: false,
+  splitDpiStages: new Set(),     // `${slot}:${stageIdx}` expanded in Split X/Y UI
 
   // Connection & simulator state
   connecting: null,              // null | "auto" | "manual"
@@ -476,8 +514,19 @@ function hasUnsavedChanges() {
   return isDirectoryDirty() || dirtySlots().length > 0;
 }
 
+function is8071LightingDevice() {
+  return state.ledFeature === FEATURES.RGB_EFFECTS || state.info?.profileFormat === 5;
+}
+
+function supportsSeparateDpiY() {
+  return state.info?.profileFormat === 10;
+}
+
 function decodeProfile(raw) {
-  return Profile.decode(raw, { layout8071: state.info?.profileFormat === 5 });
+  return Profile.decode(raw, {
+    layout8071: is8071LightingDevice(),
+    profileFormat: state.info?.profileFormat ?? null,
+  });
 }
 
 function previewLedsForSvg(profile) {
@@ -511,6 +560,46 @@ function ensureSlotSeeded(slot) {
   state.emptySlots.delete(slot);
 }
 
+function findDirectoryEntry(slot) {
+  const entries = state.directory?.entries;
+  if (!entries) return null;
+  const targetSector = state.usingRom ? ROM + slot : slot;
+  return entries.find((e) => e.sector === targetSector) ?? null;
+}
+
+function ensureDirectoryEntry(slot, { defaultEnabled = false } = {}) {
+  if (!state.directory || !state.info) return null;
+  const existing = findDirectoryEntry(slot);
+  if (existing) return existing;
+  const flag = state.directory.entries[0]?.flag ?? 0x00;
+  const bySector = new Map(state.directory.entries.map((e) => [e.sector, e]));
+  const normalized = [];
+  for (let s = 1; s <= state.info.profileCount; s++) {
+    const found = bySector.get(s);
+    if (found) {
+      normalized.push(found);
+      bySector.delete(s);
+    } else {
+      normalized.push(new DirEntry(s, s === slot ? defaultEnabled : false, flag));
+    }
+  }
+  for (const extra of bySector.values()) {
+    normalized.push(extra);
+  }
+  state.directory.entries = normalized;
+  return findDirectoryEntry(slot);
+}
+
+function hasGlobalSettings() {
+  if (!state.connected) return false;
+  return Boolean(
+    state.modeStatus?.hasLightforce ||
+      state.modeStatus?.hasGamingSurface ||
+      state.dpiInfo?.hasLod ||
+      state.startupEffect8071?.supported
+  );
+}
+
 function clearAutoSaveTimers() {
   if (state.autoSaveTimer) {
     clearTimeout(state.autoSaveTimer);
@@ -541,6 +630,7 @@ function getLiveChangesState() {
   const diff = computeDetailedChanges(baselineEntry.backup, liveDoc, {
     deviceId: state.dev?.deviceId ?? null,
     positions: state.dev?.modelInfo?.positions ?? null,
+    profileFormat: state.info?.profileFormat ?? null,
   });
   return { baselineEntry, liveDoc, diff };
 }
@@ -619,7 +709,63 @@ function syncUrlParams({ push = false } = {}) {
   }
 }
 
+function cancelPageSwipe() {
+  if (typeof state._cancelPageSwipe === "function") {
+    const fn = state._cancelPageSwipe;
+    state._cancelPageSwipe = null;
+    fn();
+  }
+}
+
+function playPagesEnabledTransition(outgoingEl, outgoingTop = 0) {
+  cancelPageSwipe();
+  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+    return;
+  }
+  const workspaceEl = $("#workspace-view");
+  const sidebarNav = $(".sidebar-nav");
+  if (!workspaceEl) return;
+
+  if (outgoingEl && outgoingEl !== workspaceEl) {
+    outgoingEl.hidden = false;
+    outgoingEl.style.top = `${outgoingTop}px`;
+    outgoingEl.classList.add("is-swipe-exiting");
+  }
+  workspaceEl.classList.remove("is-swipe-entering");
+  void workspaceEl.offsetWidth;
+  workspaceEl.classList.add("is-swipe-entering");
+
+  if (sidebarNav) {
+    sidebarNav.classList.remove("is-pages-enabling");
+    void sidebarNav.offsetWidth;
+    sidebarNav.classList.add("is-pages-enabling");
+  }
+
+  let done = false;
+  let timer = null;
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    if (timer !== null) clearTimeout(timer);
+    if (state._cancelPageSwipe === cleanup) state._cancelPageSwipe = null;
+    if (outgoingEl && outgoingEl !== workspaceEl) {
+      outgoingEl.classList.remove("is-swipe-exiting");
+      outgoingEl.style.top = "";
+      // Re-hide only if we are still showing the workspace
+      if (state.connected && state.activeTab !== "about") {
+        outgoingEl.hidden = true;
+      }
+    }
+    workspaceEl.classList.remove("is-swipe-entering");
+    if (sidebarNav) sidebarNav.classList.remove("is-pages-enabling");
+  };
+
+  state._cancelPageSwipe = cleanup;
+  timer = setTimeout(cleanup, 540);
+}
+
 function setActiveTab(tab, { pushHistory = true } = {}) {
+  cancelPageSwipe();
   stopMacroRecording({ discard: true, rerender: false });
   const prevTab = state.activeTab;
   state.activeTab = tab;
@@ -648,6 +794,7 @@ const READONLY_CONTROL_IDS = new Set([
   "changes-pagesize-select",
   "btn-goto-changes",
   "btn-goto-backups",
+  "btn-goto-global",
 ]);
 
 function syncBusyUi() {
@@ -660,6 +807,7 @@ function syncBusyUi() {
   // Lock or restore updating controls cleanly without clobbering pre-existing disabled states
   const scopes = [
     $("#topbar-profile-bar"),
+    $("#sidebar-profile-select-wrap"),
     $("#autosave-controls"),
     $("#dirty-controls"),
     $("#tab-panel"),
@@ -1004,22 +1152,24 @@ async function captureLiveHardwareSnapshot({ fresh = true } = {}) {
   let dpiInfo = state.dpiInfo;
   let rateInfo = state.rateInfo;
   let mode = state.mode;
-  let currentProfileSector = state.directory?.entries?.[state.activeSlot - 1]?.sector ?? state.activeSlot;
+  let currentProfileSector = findDirectoryEntry(state.activeSlot)?.sector ?? state.activeSlot;
   let activeDpiIndex = state.activeDpiIndex;
   let battery = state.battery;
+  let modeStatus = state.modeStatus;
   let sectors = buildCurrentLiveBackupDoc()?.sectors ?? {};
   let warning = null;
 
   if (fresh && state.dev && !state.linkLost) {
     state._capturingDiagSnapshot = true;
     try {
-      const [liveDpi, liveRate, liveMode, liveProf, liveDpiIdx, liveBat, dumpDoc] = await Promise.all([
+      const [liveDpi, liveRate, liveMode, liveProf, liveDpiIdx, liveBat, liveModeStatus, dumpDoc] = await Promise.all([
         state.dev.readDpiInfo().catch(() => null),
         state.dev.readReportRateInfo().catch(() => null),
         state.dev.getMode().catch(() => null),
         state.dev.getCurrentProfile().catch(() => null),
         state.dev.getCurrentDpiIndex().catch(() => null),
         state.dev.battery().catch(() => null),
+        state.dev.readModeStatus().catch(() => null),
         state.dev.dumpBackup().catch(() => null),
       ]);
       if (liveDpi) {
@@ -1031,6 +1181,10 @@ async function captureLiveHardwareSnapshot({ fresh = true } = {}) {
       if (liveProf !== null) currentProfileSector = liveProf;
       if (Number.isInteger(liveDpiIdx)) activeDpiIndex = liveDpiIdx;
       if (liveBat) battery = liveBat;
+      if (liveModeStatus) {
+        modeStatus = liveModeStatus;
+        state.modeStatus = liveModeStatus;
+      }
       if (dumpDoc?.sectors) {
         sectors = dumpDoc.sectors;
       } else {
@@ -1050,7 +1204,7 @@ async function captureLiveHardwareSnapshot({ fresh = true } = {}) {
     features: state.features,
     onboardInfo: state.info,
     directory: state.directory,
-    layout8071: isFormat5LightingDevice(),
+    layout8071: is8071LightingDevice(),
     sectors,
     warning,
     live: {
@@ -1067,6 +1221,7 @@ async function captureLiveHardwareSnapshot({ fresh = true } = {}) {
       ledFeature: state.ledFeature,
       ledZones: state.ledZones,
       startupEffect8071: state.startupEffect8071,
+      modeStatus,
     },
   });
 }
@@ -1229,21 +1384,29 @@ function resolveSlotForSector(sector) {
     if (romIdx >= 1 && romIdx <= state.info.profileCount) return romIdx;
     return null;
   }
+  if (sector >= 1 && sector <= state.info.profileCount) return sector;
   if (state.directory) {
     const foundIdx = state.directory.entries.findIndex((e) => e.sector === sector);
     if (foundIdx >= 0) return foundIdx + 1;
   }
-  if (sector >= 1 && sector <= state.info.profileCount) return sector;
   return null;
 }
 
-function activeMouseDpiValue() {
+function activeMouseDpiPair() {
   const activeProfile = state.profiles.get(state.activeSlot);
   if (activeProfile && Number.isInteger(state.activeDpiIndex) && state.activeDpiIndex >= 0 && state.activeDpiIndex <= 4) {
     const stageVal = activeProfile.dpi[state.activeDpiIndex];
-    if (stageVal && stageVal !== 0xffff) return stageVal;
+    if (stageVal && stageVal !== 0xffff) {
+      return { dpiX: stageVal, dpiY: activeProfile.effectiveDpiY(state.activeDpiIndex) };
+    }
   }
-  return state.dpiInfo?.dpiX ?? null;
+  const dpiX = state.dpiInfo?.dpiX ?? null;
+  const dpiY = state.dpiInfo?.dpiY ?? dpiX;
+  return { dpiX, dpiY };
+}
+
+function activeMouseDpiValue() {
+  return activeMouseDpiPair().dpiX;
 }
 
 function pulseElement(el) {
@@ -1260,21 +1423,32 @@ function renderLiveDpiPill({ pulse = false } = {}) {
     dpiPill.hidden = true;
     return;
   }
-  const dpiVal = activeMouseDpiValue();
+  const { dpiX, dpiY } = activeMouseDpiPair();
   const stageNum =
     Number.isInteger(state.activeDpiIndex) && state.activeDpiIndex >= 0 && state.activeDpiIndex <= 4
       ? state.activeDpiIndex + 1
       : null;
-  if (!dpiVal && stageNum === null) {
+  if (!dpiX && stageNum === null) {
     dpiPill.hidden = true;
     return;
   }
   dpiPill.hidden = false;
-  const dpiText = dpiVal ? `${dpiVal.toLocaleString()} DPI` : "DPI";
+  const isSplit = Boolean(dpiX && dpiY && dpiX !== dpiY);
+  const dpiText = dpiX
+    ? isSplit
+      ? `${dpiX.toLocaleString()}×${dpiY.toLocaleString()} DPI`
+      : `${dpiX.toLocaleString()} DPI`
+    : "DPI";
   const stageText = stageNum !== null ? ` · S${stageNum}` : "";
   const dpiHelp = `Live hardware sensor reading on ${slotDisplayName(state.activeSlot)}${
     stageNum !== null ? ` — active DPI stage S${stageNum} of 5` : ""
-  }${dpiVal ? ` (${dpiVal.toLocaleString()} DPI)` : ""}. Updates automatically when you press DPI buttons on the mouse.`;
+  }${
+    dpiX
+      ? isSplit
+        ? ` (X: ${dpiX.toLocaleString()} DPI · Y: ${dpiY.toLocaleString()} DPI)`
+        : ` (${dpiX.toLocaleString()} DPI)`
+      : ""
+  }. Updates automatically when you press DPI buttons on the mouse.`;
   dpiPill.innerHTML = `<span class="meta-pill-text"><span class="live-dot" aria-hidden="true"></span>${esc(dpiText)}${esc(stageText)}</span>${helpIcon(dpiHelp, "About live DPI indicator")}`;
   dpiPill.removeAttribute("title");
   dpiPill.removeAttribute("data-help");
@@ -1291,6 +1465,10 @@ function syncSensitivityLiveIndicators() {
     const idx = Number(handle.dataset.stage);
     handle.classList.toggle("is-live-stage", isLiveProfile && state.activeDpiIndex === idx);
   }
+  for (const el of $$("[data-link-stage], [data-link-path]", panel)) {
+    const idx = Number(el.dataset.linkStage ?? el.dataset.linkPath);
+    el.classList.toggle("is-live-stage", isLiveProfile && state.activeDpiIndex === idx);
+  }
   for (const row of $$("[data-stage-row]", panel)) {
     const idx = Number(row.dataset.stageRow);
     const active = isLiveProfile && state.activeDpiIndex === idx;
@@ -1303,7 +1481,12 @@ function syncSensitivityLiveIndicators() {
 function isEditingTextInput() {
   const el = document.activeElement;
   if (!el || !$("#tab-panel")?.contains(el)) return false;
-  return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
+  if (el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
+  if (el.tagName === "INPUT") {
+    const t = (el.type || "text").toLowerCase();
+    return t !== "checkbox" && t !== "radio" && t !== "range" && t !== "button" && t !== "submit" && t !== "color";
+  }
+  return false;
 }
 
 async function syncLiveDeviceStatus({ followProfile = true } = {}) {
@@ -1330,10 +1513,10 @@ async function syncLiveDeviceStatus({ followProfile = true } = {}) {
     }
     if (Number.isInteger(dpiIdx) && dpiIdx >= 0 && dpiIdx <= 4) {
       state.activeDpiIndex = dpiIdx;
-      const liveVal = activeMouseDpiValue();
-      if (liveVal && state.dpiInfo) {
-        state.dpiInfo.dpiX = liveVal;
-        state.dpiInfo.dpiY = liveVal;
+      const { dpiX, dpiY } = activeMouseDpiPair();
+      if (dpiX && state.dpiInfo) {
+        state.dpiInfo.dpiX = dpiX;
+        state.dpiInfo.dpiY = dpiY ?? dpiX;
       }
     }
     if (bat) {
@@ -1341,6 +1524,11 @@ async function syncLiveDeviceStatus({ followProfile = true } = {}) {
     }
 
     renderHeader();
+    if (profileChanged) {
+      updateTopbarAndMasthead({ showOfflineBackups: false, showAbout: state.activeTab === "about" });
+      pulseElement($(".quick-profile-select"));
+      pulseElement($("#dpi-pill"));
+    }
     if (profileChanged && !state.isDraggingDpi && !isEditingTextInput()) {
       renderActiveTab();
     } else {
@@ -1364,6 +1552,7 @@ function scheduleOfflineBanner() {
     state._offlineBannerTimer = null;
     if (!state.connected || !state.linkLost) return;
     state.offlineBannerVisible = true;
+    sound.playChime("disconnect");
     renderBanners();
   }, OFFLINE_BANNER_DELAY_MS);
 }
@@ -1611,6 +1800,9 @@ function setLinkLost(lost, reason = "", { silentToast = false } = {}) {
     clearOfflineBannerTimer();
     state.offlineBannerVisible = false;
     state._linkMisses = 0;
+    if (hadVisibleBanner) {
+      sound.playChime("connect");
+    }
     renderHeader();
     updateDirtyHeader({ edited: false });
 
@@ -1677,6 +1869,70 @@ function scheduleLinkWatchdog(delayMs = null) {
   }, ms);
 }
 
+function applyLiveProfileSwitch(newSlot, { dpiIndex = null, skipDpiRead = false } = {}) {
+  const prevEditing = state.editingSlot;
+  state.activeSlot = newSlot;
+
+  const canFollow =
+    !isSlotDirty(state.editingSlot) &&
+    !state.busy &&
+    !state.recordingKey &&
+    !state.recordingMacro &&
+    !state.isDraggingDpi &&
+    !isEditingTextInput();
+  if (canFollow) {
+    state.editingSlot = newSlot;
+  }
+
+  const nextProfile = state.profiles.get(newSlot);
+  if (Number.isInteger(dpiIndex) && dpiIndex >= 0 && dpiIndex <= 4) {
+    state.activeDpiIndex = dpiIndex;
+  } else if (nextProfile && Number.isInteger(nextProfile.defaultDpiIndex)) {
+    state.activeDpiIndex = nextProfile.defaultDpiIndex;
+  }
+  const { dpiX, dpiY } = activeMouseDpiPair();
+  if (dpiX && state.dpiInfo) {
+    state.dpiInfo.dpiX = dpiX;
+    state.dpiInfo.dpiY = dpiY ?? dpiX;
+  }
+
+  renderHeader();
+  updateTopbarAndMasthead({ showOfflineBackups: false, showAbout: state.activeTab === "about" });
+  pulseElement($(".quick-profile-select"));
+  pulseElement($("#dpi-pill"));
+
+  if (
+    (state.editingSlot !== prevEditing || state.activeTab === "profiles") &&
+    !state.isDraggingDpi &&
+    !isEditingTextInput()
+  ) {
+    renderActiveTab();
+  } else {
+    syncSensitivityLiveIndicators();
+  }
+
+  // Confirm exact active DPI stage from the mouse after profile switch
+  if (!skipDpiRead && !state.busy && state.dev) {
+    const seq = ++state._liveSyncSeq;
+    state.dev
+      .getCurrentDpiIndex()
+      .then((idx) => {
+        if (seq !== state._liveSyncSeq || !state.connected) return;
+        if (Number.isInteger(idx) && idx >= 0 && idx <= 4) {
+          state.activeDpiIndex = idx;
+          const pair = activeMouseDpiPair();
+          if (pair.dpiX && state.dpiInfo) {
+            state.dpiInfo.dpiX = pair.dpiX;
+            state.dpiInfo.dpiY = pair.dpiY ?? pair.dpiX;
+          }
+          renderLiveDpiPill();
+          syncSensitivityLiveIndicators();
+        }
+      })
+      .catch(() => {});
+  }
+}
+
 function handleDeviceEvent(ev) {
   if (!state.connected || !state.dev) return;
   logAppActivity("deviceEvent", {
@@ -1704,69 +1960,39 @@ function handleDeviceEvent(ev) {
   }
 
   if (ev.type === "profileChanged") {
-    const newSlot = resolveSlotForSector(ev.sector);
-    if (!newSlot) return;
-    const prevEditing = state.editingSlot;
-    state.activeSlot = newSlot;
-
-    const canFollow = !isSlotDirty(state.editingSlot) && !state.busy && !state.recordingKey && !state.recordingMacro && !state.isDraggingDpi && !isEditingTextInput();
-    if (canFollow) {
-      state.editingSlot = newSlot;
+    const newSlot = ev.sector ? resolveSlotForSector(ev.sector) : null;
+    if (!newSlot) {
+      syncLiveDeviceStatus({ followProfile: true });
+      return;
     }
-
-    // Optimistically reflect the new profile's default stage until the hardware index read completes
-    const nextProfile = state.profiles.get(newSlot);
-    if (nextProfile && Number.isInteger(nextProfile.defaultDpiIndex)) {
-      state.activeDpiIndex = nextProfile.defaultDpiIndex;
-      const val = activeMouseDpiValue();
-      if (val && state.dpiInfo) {
-        state.dpiInfo.dpiX = val;
-        state.dpiInfo.dpiY = val;
-      }
-    }
-
-    renderHeader();
-    pulseElement($(".quick-profile-select"));
-    pulseElement($("#dpi-pill"));
-
-    if ((state.editingSlot !== prevEditing || state.activeTab === "profiles") && !state.isDraggingDpi && !isEditingTextInput()) {
-      renderActiveTab();
-    } else {
-      syncSensitivityLiveIndicators();
-    }
-
-    // Confirm exact active DPI stage from the mouse after profile switch
-    if (!state.busy) {
-      const seq = ++state._liveSyncSeq;
-      state.dev
-        .getCurrentDpiIndex()
-        .then((idx) => {
-          if (seq !== state._liveSyncSeq || !state.connected) return;
-          if (Number.isInteger(idx) && idx >= 0 && idx <= 4) {
-            state.activeDpiIndex = idx;
-            const val = activeMouseDpiValue();
-            if (val && state.dpiInfo) {
-              state.dpiInfo.dpiX = val;
-              state.dpiInfo.dpiY = val;
-            }
-            renderLiveDpiPill();
-            syncSensitivityLiveIndicators();
-          }
-        })
-        .catch(() => {});
-    }
+    applyLiveProfileSwitch(newSlot);
     return;
   }
 
   if (ev.type === "dpiIndexChanged") {
     state.activeDpiIndex = ev.dpiIndex;
-    const val = activeMouseDpiValue();
-    if (val && state.dpiInfo) {
-      state.dpiInfo.dpiX = val;
-      state.dpiInfo.dpiY = val;
+    const { dpiX, dpiY } = activeMouseDpiPair();
+    if (dpiX && state.dpiInfo) {
+      state.dpiInfo.dpiX = dpiX;
+      state.dpiInfo.dpiY = dpiY ?? dpiX;
     }
     renderLiveDpiPill({ pulse: true });
     syncSensitivityLiveIndicators();
+    // Many Logitech mice emit 0x8100 Event 1 (dpiIndexChanged) when cycling onboard profiles
+    // (sometimes without a non-zero Event 0). Confirm current profile just like Solaar does.
+    if (!state.busy) {
+      const seq = ++state._liveSyncSeq;
+      state.dev
+        .getCurrentProfile()
+        .then((sector) => {
+          if (seq !== state._liveSyncSeq || !state.connected || !sector) return;
+          const resolvedSlot = resolveSlotForSector(sector);
+          if (resolvedSlot && resolvedSlot !== state.activeSlot) {
+            applyLiveProfileSwitch(resolvedSlot, { dpiIndex: ev.dpiIndex, skipDpiRead: true });
+          }
+        })
+        .catch(() => {});
+    }
     if (state.diagRecording && !state.busy) {
       state.dev
         .readDpiInfo()
@@ -1834,7 +2060,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   attachTraceListener(dev);
   attachDeviceEventListener(dev);
 
-  const [name, firmware, features, info, mode, dpiInfo, rateInfo, ledFeature, ledZones, battery] = await Promise.all([
+  const [name, firmware, features, info, mode, dpiInfo, rateInfo, ledFeature, ledZones, battery, modeStatus] = await Promise.all([
     dev.name(),
     dev.firmware().catch(() => []),
     dev.features().catch(() => []),
@@ -1845,6 +2071,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
     dev.ledFeature().catch(() => null),
     dev.ledZones().catch(() => []),
     dev.battery().catch(() => null),
+    dev.readModeStatus().catch(() => defaultModeStatus()),
   ]);
 
   state.name = name;
@@ -1857,6 +2084,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   state.ledFeature = ledFeature;
   state.ledZones = ledZones;
   state.battery = battery;
+  state.modeStatus = modeStatus ?? defaultModeStatus();
   state.startupEffect8071 =
     ledFeature === FEATURES.RGB_EFFECTS
       ? await dev.readStartupEffect8071().catch(() => ({ supported: false, enabled: false }))
@@ -1900,6 +2128,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   state.profiles = new Map();
   state.originalProfileBytes = new Map();
   state.emptySlots = new Set();
+  state.splitDpiStages = new Set();
 
   if (state.usingRom) {
     for (let slot = 1; slot <= info.profileCount; slot++) {
@@ -1914,7 +2143,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
     state.activeSlot = Math.max(1, Math.min(info.profileCount, romIdx));
   } else {
     for (let slot = 1; slot <= info.profileCount; slot++) {
-      const entry = state.directory.entries[slot - 1];
+      const entry = findDirectoryEntry(slot);
       const sector = entry?.sector ?? slot;
       const raw = await dev.readSector(sector);
       state.originalProfileBytes.set(slot, new Uint8Array(raw));
@@ -1927,8 +2156,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
         state.profiles.set(slot, romFallback ? decodeProfile(romFallback.raw) : decodeProfile(raw));
       }
     }
-    const foundIdx = state.directory.entries.findIndex((e) => e.sector === currentSector);
-    state.activeSlot = foundIdx >= 0 ? foundIdx + 1 : 1;
+    state.activeSlot = resolveSlotForSector(currentSector) ?? 1;
   }
 
   // Read onboard macro flash pool (sectors after user profiles) and sync existing macros into library
@@ -1945,10 +2173,27 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   }
   syncOnboardMacrosIntoLibrary();
 
+  const pagesJustEnabled = !state._wasPagesEnabled;
+  if (pagesJustEnabled) {
+    state._wasPagesEnabled = true;
+    if (!(isPageLoad && state._hasExplicitInitialTab)) {
+      state.activeTab = "sensitivity";
+      state.lastConnectedTab = "sensitivity";
+    }
+    state._hasExplicitInitialTab = false;
+    state._pendingEnableSwipe = true;
+  }
+
   state.editingSlot = state.activeSlot;
   state.activeDpiIndex = currentDpiIdx ?? state.profiles.get(state.activeSlot)?.defaultDpiIndex ?? 0;
   if (state.ledZones.length === 0 && state.activeTab === "lighting") {
     state.activeTab = "sensitivity";
+  }
+  if (!hasGlobalSettings() && state.activeTab === "global") {
+    state.activeTab = "sensitivity";
+  }
+  if (pagesJustEnabled) {
+    syncUrlParams({ push: false });
   }
   // Pick a sensible default selected button slot (sniper/G6)
   state.selectedSlot = dev.modelInfo.positions.indexOf(5);
@@ -2176,6 +2421,7 @@ async function connectFirstResponding(
       }
       if (onPhase) onPhase(`Found ${dev.model} — reading onboard profiles…`);
       await loadDeviceState(dev, { isPageLoad: true });
+      sound.playChime("connect");
       return dev;
     } catch (err) {
       if (err?.name === "AbortError" || signal?.aborted || (seq !== null && seq !== state._connectSeq)) {
@@ -2200,10 +2446,7 @@ async function connectWebHid({ includeAllLogitech = false } = {}) {
     const seq = ++state._connectSeq;
     const ac = new AbortController();
     state._connectAbort = ac;
-    if (state.dev) await disconnectDevice(true);
-    if (state.activeTab === "about") {
-      state.activeTab = state.lastConnectedTab || "sensitivity";
-    }
+    if (state.dev) await disconnectDevice(true, { switching: true });
     setConnectingState("manual", "Connecting to mouse over WebHID…");
     const dev = await connectFirstResponding(hidDevices, {
       signal: ac.signal,
@@ -2219,8 +2462,11 @@ async function connectWebHid({ includeAllLogitech = false } = {}) {
     if (dev) {
       syncUrlParams({ push: false });
       toast(`Connected to ${dev.model} (HID++ ${dev.protocol.major}.${dev.protocol.minor})`, "success");
+    } else if (!state.connected) {
+      state._wasPagesEnabled = false;
     }
   } catch (err) {
+    if (!state.connected) state._wasPagesEnabled = false;
     state._connectAbort = null;
     setConnectingState(null);
     toast(err.message || String(err), "error", 6500);
@@ -2268,11 +2514,7 @@ async function tryAutoConnectWebHid() {
     if (seq !== state._connectSeq) return;
     if (dev) {
       state.autoConnectNote = null;
-      if (state.activeTab === "about") {
-        state.activeTab = state.lastConnectedTab || "sensitivity";
-        syncUrlParams({ push: false });
-        renderAll();
-      }
+      syncUrlParams({ push: false });
       toast(`Auto-connected to ${dev.model} (HID++ ${dev.protocol.major}.${dev.protocol.minor})`, "success");
     } else if (timedOut || !ac.signal.aborted) {
       state.autoConnectNote = "Remembered mouse didn't answer — wiggle or click it to wake, or click Connect.";
@@ -2297,7 +2539,8 @@ async function tryAutoConnectWebHid() {
   }
 }
 
-async function disconnectDevice(silent = false) {
+async function disconnectDevice(silent = false, { switching = false } = {}) {
+  cancelPageSwipe();
   clearAutoSaveTimers();
   clearOfflineBannerTimer();
   stopLinkWatchdog();
@@ -2334,6 +2577,12 @@ async function disconnectDevice(silent = false) {
   }
   state.dev = null;
   state.connected = false;
+  if (!switching) {
+    state._wasPagesEnabled = false;
+    state._pendingEnableSwipe = false;
+  }
+  state.modeStatus = defaultModeStatus();
+  state.startupEffect8071 = { supported: false, enabled: false };
   state.simulatedPresetId = null;
   state._virtualHidDevice = null;
   state.activeDpiIndex = null;
@@ -2347,6 +2596,7 @@ async function disconnectDevice(silent = false) {
   state.profiles.clear();
   state.originalProfileBytes.clear();
   state.emptySlots.clear();
+  state.splitDpiStages.clear();
   state.macroSectors.clear();
   stopMacroRecording({ discard: true, rerender: false });
   if (!silent) toast("Disconnected from mouse.", "info");
@@ -2387,7 +2637,12 @@ function describeSavedChanges(slotsToWrite, dirChanged, explicitReason) {
   if (slotsToWrite.length === 1) {
     const s = slotsToWrite[0];
     const p = state.profiles.get(s);
-    const dpis = p ? p.dpiLevels().map((l) => l.dpi).join("/") : "";
+    const dpis = p
+      ? p
+          .dpiLevels()
+          .map((l) => (l.dpiY !== l.dpi ? `${l.dpi}×${l.dpiY}` : String(l.dpi)))
+          .join("/")
+      : "";
     parts.push(`Updated ${slotDisplayName(s)}${p ? ` (${p.reportRateHz} Hz${dpis ? `, DPI ${dpis}` : ""})` : ""}`);
   } else if (slotsToWrite.length > 1) {
     parts.push(`Updated Slots ${slotsToWrite.join(", ")}`);
@@ -2400,12 +2655,12 @@ function describeSavedChanges(slotsToWrite, dirChanged, explicitReason) {
 
 function buildCurrentLiveBackupDoc() {
   if (!state.info) return null;
-  const activeSector = state.directory?.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
+  const activeSector = findDirectoryEntry(state.activeSlot)?.sector ?? state.activeSlot;
   if (state.latestBackupDoc) {
     const patchMap = new Map();
     if (state.originalDirectoryBytes) patchMap.set(0x0000, state.originalDirectoryBytes);
     for (const [slot, bytes] of state.originalProfileBytes.entries()) {
-      const sector = state.directory?.entries[slot - 1]?.sector ?? slot;
+      const sector = findDirectoryEntry(slot)?.sector ?? slot;
       patchMap.set(sector, bytes);
     }
     for (const [sector, bytes] of state.macroSectors.entries()) {
@@ -2424,7 +2679,7 @@ function buildCurrentLiveBackupDoc() {
     sectors["0x0000"] = bytesToHex(state.originalDirectoryBytes);
   }
   for (const [slot, bytes] of state.originalProfileBytes.entries()) {
-    const sector = state.directory?.entries[slot - 1]?.sector ?? slot;
+    const sector = findDirectoryEntry(slot)?.sector ?? slot;
     sectors["0x" + sector.toString(16).toUpperCase().padStart(4, "0")] = bytesToHex(bytes);
   }
   for (const [sector, bytes] of state.macroSectors.entries()) {
@@ -2505,7 +2760,7 @@ async function performUndo({ resuming = false } = {}) {
 
 function updateLiveBackupDocWithSectors(updatedSectors) {
   if (!state.latestBackupDoc) return;
-  const activeSector = state.directory?.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
+  const activeSector = findDirectoryEntry(state.activeSlot)?.sector ?? state.activeSlot;
   state.latestBackupDoc = buildPatchedBackupDocument(state.latestBackupDoc, {
     updatedSectors: updatedSectors ?? new Map(),
     currentProfile: activeSector,
@@ -2617,7 +2872,7 @@ async function saveChangesToMouse({ auto = false, resuming = false } = {}) {
     return "skipped";
   }
   const slotsToWrite = dirtySlots();
-  const dirChanged = isDirectoryDirty();
+  let dirChanged = isDirectoryDirty();
   if (slotsToWrite.length === 0 && !dirChanged) {
     if (!auto && !resuming) toast("No unsaved changes.", "info");
     return "skipped";
@@ -2658,7 +2913,11 @@ async function saveChangesToMouse({ auto = false, resuming = false } = {}) {
   try {
     const updatedSectors = new Map();
     for (const slot of slotsToWrite) {
-      const entry = state.directory.entries[slot - 1];
+      let entry = findDirectoryEntry(slot);
+      if (!entry) {
+        entry = ensureDirectoryEntry(slot, { defaultEnabled: false });
+        dirChanged = true;
+      }
       const sector = entry?.sector ?? slot;
       const profile = state.profiles.get(slot);
       const encoded = profile.encode();
@@ -2672,26 +2931,49 @@ async function saveChangesToMouse({ auto = false, resuming = false } = {}) {
       await state.dev.writeSector(0x0000, dirBytes);
       state.originalDirectoryBytes = dirBytes;
       updatedSectors.set(0x0000, dirBytes);
-      // Firmware quirk: directory writes can shift active profile pointer, so re-select active slot
-      const activeSector = state.directory.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
+      // If the active slot was just disabled, move the mouse onto the first enabled slot
+      let activeEntry = findDirectoryEntry(state.activeSlot);
+      if (!activeEntry || !activeEntry.enabled) {
+        const firstEnabled = state.directory.entries.find((e) => e.enabled);
+        if (firstEnabled) {
+          const fallbackSlot = resolveSlotForSector(firstEnabled.sector) ?? firstEnabled.sector;
+          if (state.editingSlot === state.activeSlot) state.editingSlot = fallbackSlot;
+          state.activeSlot = fallbackSlot;
+          activeEntry = firstEnabled;
+        }
+      }
+      const activeSector = activeEntry?.sector ?? state.activeSlot;
       await state.dev.setCurrentProfile(activeSector);
     }
 
-    // If the currently active onboard profile was modified, reload it so changes take effect immediately
-    if (slotsToWrite.includes(state.activeSlot) && state.mode === MODE_ONBOARD) {
+    // Reload when the active profile OR the directory changed so firmware re-parses the new cycle table immediately
+    if ((slotsToWrite.includes(state.activeSlot) || dirChanged) && state.mode === MODE_ONBOARD) {
       await state.dev.reloadCurrentProfile();
       try {
-        const idx = await state.dev.getCurrentDpiIndex();
-        if (Number.isInteger(idx) && idx >= 0 && idx <= 4) {
+        let idx = await state.dev.getCurrentDpiIndex();
+        const activeProf = state.profiles.get(state.activeSlot);
+        if (activeProf && Number.isInteger(idx) && idx >= 0 && idx <= 4) {
+          const activeVal = activeProf.dpi[idx];
+          if (!activeVal || activeVal === 0xffff) {
+            // Safeguard: never leave firmware parked on a disabled DPI stage (which falls back to 800 DPI)
+            const levels = activeProf.dpiLevels();
+            const fallback = levels.some((l) => l.slot === activeProf.defaultDpiIndex)
+              ? activeProf.defaultDpiIndex
+              : levels[0]?.slot;
+            if (Number.isInteger(fallback)) {
+              await state.dev.setCurrentDpiIndex(fallback);
+              idx = fallback;
+            }
+          }
           state.activeDpiIndex = idx;
         }
       } catch {
         // ignore
       }
-      const liveVal = activeMouseDpiValue();
-      if (liveVal && state.dpiInfo) {
-        state.dpiInfo.dpiX = liveVal;
-        state.dpiInfo.dpiY = liveVal;
+      const { dpiX, dpiY } = activeMouseDpiPair();
+      if (dpiX && state.dpiInfo) {
+        state.dpiInfo.dpiX = dpiX;
+        state.dpiInfo.dpiY = dpiY ?? dpiX;
       }
       if (state.diagRecording) {
         try {
@@ -2791,7 +3073,10 @@ async function applySelectiveRevertItems(baselineEntry, items, { label = null, r
 
   let plan;
   try {
-    plan = computeSelectiveRevertSectors(baselineEntry.backup, liveDoc, items);
+    plan = computeSelectiveRevertSectors(baselineEntry.backup, liveDoc, items, {
+      deviceId: state.dev?.deviceId ?? null,
+      profileFormat: state.info?.profileFormat ?? null,
+    });
   } catch (err) {
     toast(err.message, "error", 6500);
     return "failed";
@@ -2823,7 +3108,7 @@ async function applySelectiveRevertItems(baselineEntry, items, { label = null, r
   setBusy(true, "Reverting changes…");
   updateTabBadges();
   try {
-    const activeSector = state.directory?.entries[state.activeSlot - 1]?.sector ?? state.activeSlot;
+    const activeSector = findDirectoryEntry(state.activeSlot)?.sector ?? state.activeSlot;
     let touchedActive = false;
     let wroteDir = false;
 
@@ -2836,8 +3121,14 @@ async function applySelectiveRevertItems(baselineEntry, items, { label = null, r
     if (wroteDir) {
       const nextDir = Directory.decode(plan.sectorsToWrite.find((s) => s.sector === 0x0000).data);
       if (nextDir) {
-        const targetSec = nextDir.entries[state.activeSlot - 1]?.sector ?? nextDir.entries.find((e) => e.enabled)?.sector ?? 1;
+        const targetSec =
+          nextDir.entries.find((e) => e.sector === activeSector && e.enabled)?.sector ??
+          nextDir.entries.find((e) => e.enabled)?.sector ??
+          1;
         await state.dev.setCurrentProfile(targetSec);
+      }
+      if (state.mode === MODE_ONBOARD) {
+        await state.dev.reloadCurrentProfile();
       }
     } else if (touchedActive && state.mode === MODE_ONBOARD) {
       await state.dev.reloadCurrentProfile();
@@ -3036,15 +3327,17 @@ async function connectSimulatedModel(presetId = state.selectedSimPresetId) {
   if (!isDevMode()) return;
   try {
     const preset = SIMULATOR_PRESETS.find((p) => p.id === presetId) ?? SIMULATOR_PRESETS[0];
-    if (state.dev) await disconnectDevice(true);
+    if (state.dev) await disconnectDevice(true, { switching: true });
     state.selectedSimPresetId = preset.id;
     const virtualHid = createSimulatedDevice(preset.id);
     const dev = await G502Device.connect(virtualHid);
     state.simulatedPresetId = preset.id;
     state._virtualHidDevice = virtualHid;
     await loadDeviceState(dev, { isPageLoad: true });
+    sound.playChime("connect");
     toast(`Simulated ${preset.name} connected (Dev Mode)`, "info", 2600);
   } catch (err) {
+    if (!state.connected) state._wasPagesEnabled = false;
     toast(`Simulator failed: ${err.message}`, "error", 5000);
   }
 }
@@ -3124,6 +3417,11 @@ function renderDevSimBar() {
       const curIdx = enabled.findIndex((e) => e.sector === vh.currentProfile);
       const nextSec = enabled[(curIdx + 1) % enabled.length].sector;
       vh.currentProfile = nextSec;
+      const nextSlot = resolveSlotForSector(nextSec);
+      const nextProf = nextSlot ? state.profiles.get(nextSlot) : null;
+      if (nextProf && Number.isInteger(nextProf.defaultDpiIndex)) {
+        vh.currentDpiIndex = nextProf.defaultDpiIndex;
+      }
       vh.emitEvent(FEATURES.ONBOARD_PROFILES, 0, [(nextSec >> 8) & 0xff, nextSec & 0xff]);
     };
   }
@@ -3144,7 +3442,7 @@ function updateTopbarAndMasthead({ showOfflineBackups, showAbout }) {
   const crumbTitle = $("#topbar-crumb-title");
 
   if (!state.connected) {
-    if (crumbIndex) crumbIndex.textContent = showOfflineBackups ? "// 07" : "// 00";
+    if (crumbIndex) crumbIndex.textContent = showOfflineBackups ? "// 08" : "// 00";
     if (crumbTitle) crumbTitle.textContent = showOfflineBackups ? "Backups · Offline" : "About";
     return;
   }
@@ -3170,12 +3468,22 @@ function updateTopbarAndMasthead({ showOfflineBackups, showAbout }) {
   if (title) title.textContent = meta.title;
   if (glyph) glyph.textContent = meta.glyph;
   if (metaHost && state.dev) {
-    const slotTxt = state.info ? slotDisplayName(state.editingSlot) : "";
+    const isProfileScoped = PROFILE_SCOPED_TABS.has(state.activeTab);
+    const slotTxt = isProfileScoped && state.info ? slotDisplayName(state.editingSlot) : "";
     const connMode = state.dev.wireless ? "LIGHTSPEED" : "USB WIRED";
+    const scopeChip = isProfileScoped
+      ? slotTxt
+        ? `<span class="masthead-chip">SLOT <strong>${esc(slotTxt)}</strong></span>`
+        : ""
+      : state.activeTab === "global"
+      ? `<span class="masthead-chip is-global">SCOPE <strong>DEVICE-WIDE · NVM</strong></span>`
+      : state.activeTab === "profiles" && state.info
+      ? `<span class="masthead-chip is-global">SCOPE <strong>ALL ${state.info.profileCount} SLOTS</strong></span>`
+      : `<span class="masthead-chip is-global">SCOPE <strong>DEVICE-WIDE</strong></span>`;
     metaHost.innerHTML = `
       <span class="masthead-chip">DEVICE <strong>${esc(state.dev.model)}</strong></span>
       <span class="masthead-chip">LINK <strong>${esc(connMode)}</strong></span>
-      ${slotTxt ? `<span class="masthead-chip">SLOT <strong>${esc(slotTxt)}</strong></span>` : ""}
+      ${scopeChip}
     `;
   }
 }
@@ -3187,11 +3495,29 @@ function renderAll() {
   state.savedBackups = loadSavedBackups(activeBackupStorage());
   updateTabBadges();
 
+  const welcomeEl = $("#welcome-view");
+  const offlineBackupsEl = $("#offline-backups-view");
+  const workspaceEl = $("#workspace-view");
+  const wantEnableSwipe = Boolean(state._pendingEnableSwipe && state.connected && state.activeTab !== "about");
+  let swipeOutgoingEl = null;
+  let swipeOutgoingTop = 0;
+  if (wantEnableSwipe) {
+    swipeOutgoingEl = !welcomeEl.hidden
+      ? welcomeEl
+      : !offlineBackupsEl.hidden
+      ? offlineBackupsEl
+      : null;
+    if (swipeOutgoingEl) {
+      swipeOutgoingTop = swipeOutgoingEl.offsetTop;
+    }
+    state._pendingEnableSwipe = false;
+  }
+
   const showOfflineBackups = !state.connected && state.offlineBackupsOpen;
   const showAbout = state.connected ? state.activeTab === "about" : !showOfflineBackups;
-  $("#welcome-view").hidden = !showAbout;
-  $("#offline-backups-view").hidden = !showOfflineBackups;
-  $("#workspace-view").hidden = !state.connected || showAbout;
+  welcomeEl.hidden = !showAbout;
+  offlineBackupsEl.hidden = !showOfflineBackups;
+  workspaceEl.hidden = !state.connected || showAbout;
 
   const aboutBtn = $("#nav-btn-about");
   const configLabel = $("#sidebar-config-label");
@@ -3223,10 +3549,23 @@ function renderAll() {
 
   updateTopbarAndMasthead({ showOfflineBackups, showAbout });
 
+  const profileScopeBox = $("#sidebar-profile-scope");
+  const configGroup = $("#sidebar-group-config");
+  const offlineToggleRow = $("#sidebar-offline-toggle-row");
+  const hideOfflineChk = $("#chk-hide-offline-nav");
+  if (offlineToggleRow) offlineToggleRow.hidden = state.connected;
+  if (hideOfflineChk) hideOfflineChk.checked = Boolean(state.hideOfflineNav);
+
   if (!state.connected) {
-    $("#tab-btn-lighting").hidden = false;
+    const hideLocked = Boolean(state.hideOfflineNav);
+    if (configGroup) configGroup.hidden = hideLocked;
+    if (profileScopeBox) {
+      profileScopeBox.classList.add("is-offline");
+      profileScopeBox.classList.remove("is-scope-active");
+    }
     for (const btn of $$(".tab-btn")) {
       const isBackups = btn.dataset.tab === "backups";
+      btn.hidden = hideLocked && !isBackups;
       btn.disabled = !isBackups;
       btn.classList.toggle("is-locked", !isBackups);
       const active = isBackups && showOfflineBackups;
@@ -3242,11 +3581,31 @@ function renderAll() {
     return;
   }
 
-  // Hide Lighting tab cleanly when device has no lighting zones
+  if (configGroup) configGroup.hidden = false;
+
+  // Hide Lighting / Global tabs cleanly when device has none of those capabilities
   const hasLighting = state.ledZones.length > 0;
-  $("#tab-btn-lighting").hidden = !hasLighting;
+  const showGlobal = hasGlobalSettings();
+  if (!showGlobal && state.activeTab === "global") {
+    state.activeTab = "sensitivity";
+    syncUrlParams({ push: false });
+    updateTopbarAndMasthead({ showOfflineBackups, showAbout });
+  }
+  if (!hasLighting && state.activeTab === "lighting") {
+    state.activeTab = "sensitivity";
+    syncUrlParams({ push: false });
+    updateTopbarAndMasthead({ showOfflineBackups, showAbout });
+  }
+
+  if (profileScopeBox) {
+    profileScopeBox.classList.remove("is-offline");
+    profileScopeBox.classList.toggle("is-scope-active", !showAbout && PROFILE_SCOPED_TABS.has(state.activeTab));
+  }
 
   for (const btn of $$(".tab-btn")) {
+    const isLighting = btn.dataset.tab === "lighting";
+    const isGlobal = btn.dataset.tab === "global";
+    btn.hidden = (isLighting && !hasLighting) || (isGlobal && !showGlobal);
     btn.disabled = false;
     btn.classList.remove("is-locked");
     btn.removeAttribute("title");
@@ -3261,6 +3620,10 @@ function renderAll() {
   }
 
   renderActiveTab();
+
+  if (wantEnableSwipe) {
+    playPagesEnabledTransition(swipeOutgoingEl, swipeOutgoingTop);
+  }
 }
 
 function renderHeader() {
@@ -3272,6 +3635,16 @@ function renderHeader() {
   const batPill = $("#battery-pill");
   const fwPill = $("#firmware-pill");
   const autoSaveBox = $("#autosave-controls");
+  const hideOfflineChk = $("#chk-hide-offline-nav");
+  if (hideOfflineChk) {
+    hideOfflineChk.checked = state.hideOfflineNav;
+    hideOfflineChk.onchange = () => {
+      state.hideOfflineNav = hideOfflineChk.checked;
+      saveUserSettings({ hideOfflineNav: state.hideOfflineNav });
+      renderAll();
+    };
+  }
+
   const autoSaveChk = $("#chk-auto-save");
   const autoSaveLabel = $("#autosave-label");
 
@@ -3295,6 +3668,16 @@ function renderHeader() {
       statusHelp.removeAttribute("data-help");
     }
     profileBar.hidden = true;
+    const selOffline = $("#header-profile-select");
+    if (selOffline) {
+      selOffline.disabled = true;
+      selOffline.innerHTML = `<option>No mouse connected</option>`;
+    }
+    const scopeBadgeOffline = $("#profile-scope-badge");
+    if (scopeBadgeOffline) {
+      scopeBadgeOffline.className = "profile-scope-badge";
+      scopeBadgeOffline.textContent = "OFFLINE";
+    }
     btnDisconnect.hidden = true;
     if (btnConnect) {
       if (state.connecting === "manual") {
@@ -3353,15 +3736,26 @@ function renderHeader() {
   btnDisconnect.hidden = false;
 
   const sel = $("#header-profile-select");
-  sel.innerHTML = "";
-  for (let s = 1; s <= state.info.profileCount; s++) {
-    const opt = document.createElement("option");
-    opt.value = String(s);
-    const activeMark = s === state.activeSlot ? " ★" : "";
-    const dirtyMark = isSlotDirty(s) ? " •" : "";
-    opt.textContent = `${slotDisplayName(s)}${activeMark}${dirtyMark}`;
-    if (s === state.editingSlot) opt.selected = true;
-    sel.appendChild(opt);
+  if (sel) {
+    sel.disabled = false;
+    sel.innerHTML = "";
+    for (let s = 1; s <= state.info.profileCount; s++) {
+      const opt = document.createElement("option");
+      opt.value = String(s);
+      const entry = findDirectoryEntry(s);
+      const activeMark = s === state.activeSlot ? " ★" : "";
+      const disabledMark = !state.usingRom && (!entry || !entry.enabled) ? " (off)" : "";
+      const dirtyMark = isSlotDirty(s) ? " •" : "";
+      opt.textContent = `${slotDisplayName(s)}${activeMark}${disabledMark}${dirtyMark}`;
+      if (s === state.editingSlot) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+  const scopeBadge = $("#profile-scope-badge");
+  if (scopeBadge) {
+    const isLiveEditing = state.editingSlot === state.activeSlot;
+    scopeBadge.className = `profile-scope-badge ${isLiveEditing ? "is-live" : "is-preview"}`;
+    scopeBadge.textContent = isLiveEditing ? "● LIVE" : `SLOT ${state.editingSlot}`;
   }
 
   renderLiveDpiPill();
@@ -3527,6 +3921,9 @@ function renderActiveTab() {
     case "profiles":
       renderProfilesTab(panel);
       break;
+    case "global":
+      renderGlobalTab(panel);
+      break;
     case "changes":
       renderChangesTab(panel);
       break;
@@ -3653,11 +4050,12 @@ const SENSIBLE_MAX_DPI = 6400;
 
 function renderSensitivityTab(panel) {
   const profile = currentProfile();
-  const { min, max: sensorMax, segments, lod, hasLod } = state.dpiInfo;
+  const { min, max: sensorMax, segments, hasLod } = state.dpiInfo;
+  const hasSeparateY = supportsSeparateDpiY();
 
   // Normal rail covers the sensible 100 – 6,400 DPI range; Ludicrous Mode unlocks the full sensor ceiling
   const hasLudicrousRange = sensorMax > SENSIBLE_MAX_DPI;
-  const profileHasHighDpi = profile.dpiLevels().some((l) => l.dpi > SENSIBLE_MAX_DPI);
+  const profileHasHighDpi = profile.dpiLevels().some((l) => l.dpi > SENSIBLE_MAX_DPI || l.dpiY > SENSIBLE_MAX_DPI);
   if (profileHasHighDpi && hasLudicrousRange) {
     state.ludicrousDpi = true;
   }
@@ -3678,16 +4076,33 @@ function renderSensitivityTab(panel) {
 
   // Order stage cards left-to-right to match the slider (ascending DPI, disabled stages at the right end)
   const orderedStages = profile.dpi
-    .map((val, i) => ({ val, i, enabled: val !== 0 && val !== 0xffff }))
+    .map((val, i) => {
+      const enabled = val !== 0 && val !== 0xffff;
+      const valY = enabled ? profile.effectiveDpiY(i) : 0;
+      const splitKey = `${state.editingSlot}:${i}`;
+      const isSplit = hasSeparateY && enabled && (profile.isDpiSplit(i) || state.splitDpiStages.has(splitKey));
+      return { val, valY, i, enabled, isSplit };
+    })
     .sort((a, b) => {
       if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
       if (a.enabled && b.enabled && a.val !== b.val) return a.val - b.val;
       return a.i - b.i;
     });
 
-  const handlesHtml = orderedStages
-    .filter((s) => s.enabled)
-    .map(({ val, i }) => {
+  const LINK_CLOSED_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><rect x="5.2" y="1.4" width="5.6" height="5.8" rx="2.6"/><rect x="5.2" y="8.8" width="5.6" height="5.8" rx="2.6"/><line x1="8" y1="6.1" x2="8" y2="9.9"/></svg>`;
+  const LINK_BROKEN_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><path d="M5.2 6V3.9a2.8 2.8 0 0 1 5.6 0V6"/><path d="M5.2 10v2.1a2.8 2.8 0 0 0 5.6 0V10"/><line x1="1.8" y1="8" x2="3.8" y2="8"/><line x1="12.2" y1="8" x2="14.2" y2="8"/></svg>`;
+
+  const buildCouplerPath = (pctX, pctY, split) => {
+    const x1 = (pctX * 10).toFixed(2);
+    const x2 = (pctY * 10).toFixed(2);
+    if (!split) return `M ${x1} 0 L ${x1} 44`;
+    return `M ${x1} 0 C ${x1} 22, ${x2} 22, ${x2} 44`;
+  };
+
+  const enabledStages = orderedStages.filter((s) => s.enabled);
+
+  const handlesXHtml = enabledStages
+    .map(({ val, valY, i, isSplit }) => {
       const pct = dpiToLogPercent(val, min, max).toFixed(2);
       const isLiveStage = isLiveProfile && state.activeDpiIndex === i;
       const tags = [
@@ -3696,14 +4111,109 @@ function renderSensitivityTab(panel) {
       ]
         .filter(Boolean)
         .join("");
+      const axisTitle = hasSeparateY
+        ? isSplit
+          ? `Stage ${i + 1} X: ${val} DPI (Y: ${valY} DPI — split)`
+          : `Stage ${i + 1}: ${val} DPI (X & Y linked)`
+        : `Stage ${i + 1}: ${val} DPI`;
       return `
-        <div class="dpi-handle ${isLiveStage ? "is-live-stage" : ""}" data-stage="${i}" style="left:${pct}%;--handle-color:${STAGE_COLORS[i]};" title="Stage ${i + 1}: ${val} DPI${isLiveStage ? " (Active on mouse)" : ""}">
+        <div class="dpi-handle ${hasSeparateY ? "is-axis-x" : ""} ${isLiveStage ? "is-live-stage" : ""} ${isSplit ? "is-split-xy" : ""}" data-stage="${i}" data-axis="${hasSeparateY ? "x" : "both"}" data-tags="${esc(tags)}" style="left:${pct}%;--handle-color:${STAGE_COLORS[i]};" title="${axisTitle}${isLiveStage ? " · Active on mouse" : ""}">
           ${i + 1}
           <span class="dpi-handle-tip">${val}${tags ? " " + tags : ""}</span>
         </div>
       `;
     })
     .join("");
+
+  const handlesYHtml = hasSeparateY
+    ? enabledStages
+        .map(({ val, valY, i, isSplit }) => {
+          const pctY = dpiToLogPercent(valY, min, max).toFixed(2);
+          const isLiveStage = isLiveProfile && state.activeDpiIndex === i;
+          const showYTip = isSplit && valY !== val;
+          return `
+            <div class="dpi-handle is-axis-y ${isLiveStage ? "is-live-stage" : ""} ${isSplit ? "is-split-xy" : ""}" data-stage="${i}" data-axis="y" style="left:${pctY}%;--handle-color:${STAGE_COLORS[i]};" title="Stage ${i + 1} Y: ${valY} DPI (${isSplit ? `split from X: ${val}` : "linked with X"})${isLiveStage ? " · Active on mouse" : ""}">
+              ${i + 1}
+              <span class="dpi-handle-tip is-bottom ${showYTip ? "is-visible" : ""}">${valY}</span>
+            </div>
+          `;
+        })
+        .join("")
+    : "";
+
+  const linkPathsHtml = hasSeparateY
+    ? enabledStages
+        .map(({ val, valY, i, isSplit }) => {
+          const pctX = dpiToLogPercent(val, min, max);
+          const pctY = dpiToLogPercent(valY, min, max);
+          const isLiveStage = isLiveProfile && state.activeDpiIndex === i;
+          const d = buildCouplerPath(pctX, pctY, isSplit);
+          return `<path class="dpi-link-path ${isSplit ? "is-broken" : "is-linked"} ${isLiveStage ? "is-live-stage" : ""}" data-link-path="${i}" style="--handle-color:${STAGE_COLORS[i]};" d="${d}" vector-effect="non-scaling-stroke" />`;
+        })
+        .join("")
+    : "";
+
+  const evalCouplerPoint = (pctX, pctY, t) => {
+    const u = 1 - t;
+    const x = u * u * u * pctX + 3 * u * u * t * pctX + 3 * u * t * t * pctY + t * t * t * pctY;
+    const yPx = 3 * u * u * t * 22 + 3 * u * t * t * 22 + t * t * t * 44;
+    return { leftPct: x, topPct: (yPx / 44) * 100 };
+  };
+
+  const linkButtonsHtml = hasSeparateY
+    ? (() => {
+        const placed = [];
+        // Place linked stages first at t=0.5, then split stages picking the clearest point along their Bezier curve
+        const orderedForLink = [
+          ...enabledStages.filter((s) => !s.isSplit),
+          ...enabledStages.filter((s) => s.isSplit),
+        ];
+        const posByStage = new Map();
+        for (const s of orderedForLink) {
+          const pctX = dpiToLogPercent(s.val, min, max);
+          const pctY = dpiToLogPercent(s.valY, min, max);
+          let chosen = { leftPct: (pctX + pctY) / 2, topPct: 50 };
+          if (s.isSplit && placed.length > 0) {
+            const minClearance = (pt) =>
+              Math.min(
+                ...placed.map((p) =>
+                  Math.hypot(pt.leftPct - p.leftPct, (pt.topPct - p.topPct) * 0.08)
+                )
+              );
+            if (minClearance(chosen) < 3.6) {
+              const candidates = [0.24, 0.76, 0.34, 0.66].map((t) => evalCouplerPoint(pctX, pctY, t));
+              for (const cand of candidates) {
+                if (minClearance(cand) > minClearance(chosen)) chosen = cand;
+              }
+            }
+          }
+          placed.push(chosen);
+          posByStage.set(s.i, chosen);
+        }
+
+        return enabledStages
+          .map(({ val, valY, i, isSplit }) => {
+            const pos = posByStage.get(i) ?? { leftPct: dpiToLogPercent(val, min, max), topPct: 50 };
+            const isLiveStage = isLiveProfile && state.activeDpiIndex === i;
+            const label = isSplit
+              ? `Stage ${i + 1} split (X: ${val} / Y: ${valY} DPI) — click to re-link Y to X`
+              : `Stage ${i + 1} linked (${val} DPI) — click to unlink & split X/Y`;
+            return `
+              <button
+                type="button"
+                class="dpi-link-btn ${isSplit ? "is-broken" : "is-linked"} ${isLiveStage ? "is-live-stage" : ""}"
+                data-link-stage="${i}"
+                style="left:${pos.leftPct.toFixed(2)}%;top:${pos.topPct.toFixed(1)}%;--handle-color:${STAGE_COLORS[i]};"
+                ${state.usingRom ? "disabled" : ""}
+                title="${label}"
+                aria-label="${label}"
+                aria-pressed="${isSplit ? "true" : "false"}"
+              >${isSplit ? LINK_BROKEN_SVG : LINK_CLOSED_SVG}</button>
+            `;
+          })
+          .join("");
+      })()
+    : "";
 
   // Bidirectional symmetric half-heights around y=17 (center of 34px SVG):
   //   T0: 3.5 -> T1: 5.5 -> T2: 8 -> T3: 10.5 -> T4 (5 factory defaults): 14.5 + top/bottom caps
@@ -3732,14 +4242,63 @@ function renderSensitivityTab(panel) {
 
   const enabledCount = profile.dpiLevels().length;
   const stagesHtml = orderedStages
-    .map(({ val, i, enabled }) => {
+    .map(({ val, valY, i, enabled, isSplit }) => {
       const isDefault = profile.defaultDpiIndex === i;
       const isSniper = profile.shiftDpiIndex === i;
       const isLiveStage = isLiveProfile && state.activeDpiIndex === i;
-      const stepHere = enabled ? stepForDpi(val, segments) : stepForDpi(800, segments);
+      const stepX = enabled ? stepForDpi(val, segments) : stepForDpi(800, segments);
+      const stepY = enabled ? stepForDpi(valY, segments) : stepX;
+      const stepLabel = isSplit && stepX !== stepY ? `step X:${stepX} · Y:${stepY}` : `step ${stepX} DPI`;
       const canSwitchLiveStage = enabled && isLiveProfile && state.mode === MODE_ONBOARD;
+      const stageDpiDesc = hasSeparateY && valY !== val ? `X ${val} / Y ${valY} DPI` : `${val} DPI`;
+
+      const stepperBlock = isSplit
+        ? `
+          <div class="dpi-axis-stack">
+            <div class="dpi-axis-row">
+              <span class="dpi-axis-tag is-x" title="Horizontal (X-axis) DPI">X</span>
+              <div class="dpi-stepper">
+                <button type="button" data-dpi-step="-1" data-axis="x" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Decrease X by ${stepX} DPI">−</button>
+                <input type="number" data-dpi-input="${i}" data-axis="x" value="${val}" min="${min}" max="${sensorMax}" ${state.usingRom ? "disabled" : ""} aria-label="Stage ${i + 1} X DPI" />
+                <button type="button" data-dpi-step="1" data-axis="x" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Increase X by ${stepX} DPI">+</button>
+              </div>
+            </div>
+            <div class="dpi-axis-row">
+              <span class="dpi-axis-tag is-y" title="Vertical (Y-axis) DPI">Y</span>
+              <div class="dpi-stepper">
+                <button type="button" data-dpi-step="-1" data-axis="y" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Decrease Y by ${stepY} DPI">−</button>
+                <input type="number" data-dpi-input="${i}" data-axis="y" value="${valY}" min="${min}" max="${sensorMax}" ${state.usingRom ? "disabled" : ""} aria-label="Stage ${i + 1} Y DPI" />
+                <button type="button" data-dpi-step="1" data-axis="y" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Increase Y by ${stepY} DPI">+</button>
+              </div>
+            </div>
+          </div>
+        `
+        : `
+          <div class="dpi-stepper">
+            <button type="button" data-dpi-step="-1" data-axis="both" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Decrease by ${stepX} DPI">−</button>
+            <input type="number" data-dpi-input="${i}" data-axis="both" value="${val}" min="${min}" max="${sensorMax}" ${state.usingRom ? "disabled" : ""} aria-label="Stage ${i + 1} DPI" />
+            <button type="button" data-dpi-step="1" data-axis="both" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Increase by ${stepX} DPI">+</button>
+          </div>
+        `;
+
+      const splitToggleHtml = hasSeparateY
+        ? `
+          <div class="dpi-stage-xy-toggle ${isSplit ? "is-active" : ""}">
+            <span>Split X/Y</span>
+            <label class="switch" title="${
+              isSplit
+                ? `Link X and Y DPI back together on Stage ${i + 1} (sets Y = ${val} DPI)`
+                : `Set independent horizontal (X) and vertical (Y) DPI on Stage ${i + 1}`
+            }">
+              <input type="checkbox" data-split-xy="${i}" ${isSplit ? "checked" : ""} ${state.usingRom ? "disabled" : ""} />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        `
+        : "";
+
       return `
-        <div class="dpi-stage-card ${enabled ? "" : "is-disabled"} ${isLiveStage ? "is-live-stage" : ""}" data-stage-row="${i}">
+        <div class="dpi-stage-card ${enabled ? "" : "is-disabled"} ${isLiveStage ? "is-live-stage" : ""} ${isSplit ? "is-split-xy" : ""}" data-stage-row="${i}">
           <div class="dpi-stage-card-head">
             <div class="dpi-stage-id">
               <button
@@ -3750,7 +4309,7 @@ function renderSensitivityTab(panel) {
                 ${!enabled ? "disabled" : ""}
                 title="${
                   canSwitchLiveStage
-                    ? `Click to switch mouse to Stage ${i + 1} (${val} DPI)`
+                    ? `Click to switch mouse to Stage ${i + 1} (${stageDpiDesc})`
                     : enabled
                     ? `Activate Slot ${state.editingSlot} on the mouse to switch DPI stages`
                     : `Stage ${i + 1} disabled`
@@ -3758,26 +4317,29 @@ function renderSensitivityTab(panel) {
               >${i + 1}</button>
               <span class="live-stage-pill" data-live-badge="${i}" ${isLiveStage ? "" : "hidden"}>● Active</span>
             </div>
-            <button
-              type="button"
-              class="btn btn-ghost dpi-stage-toggle"
-              data-toggle-stage="${i}"
-              ${state.usingRom || (enabled && enabledCount <= 1) ? "disabled" : ""}
-              title="${enabled ? `Disable Stage ${i + 1}` : `Enable Stage ${i + 1}`}"
-            >
-              ${enabled ? "×" : "+ Enable"}
-            </button>
+            ${
+              enabled
+                ? `
+                  <button
+                    type="button"
+                    class="dpi-stage-toggle is-disable"
+                    data-toggle-stage="${i}"
+                    ${state.usingRom || enabledCount <= 1 ? "disabled" : ""}
+                    title="${enabledCount <= 1 ? "At least 1 DPI stage must remain enabled" : `Disable Stage ${i + 1}`}"
+                  >
+                    <span aria-hidden="true">✕</span> Disable
+                  </button>
+                `
+                : `<span class="dpi-stage-off-tag">OFF</span>`
+            }
           </div>
           ${
             enabled
               ? `
-                <div class="dpi-stepper">
-                  <button type="button" data-dpi-step="-1" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Decrease by ${stepHere} DPI">−</button>
-                  <input type="number" data-dpi-input="${i}" value="${val}" min="${min}" max="${max}" ${state.usingRom ? "disabled" : ""} />
-                  <button type="button" data-dpi-step="1" data-stage="${i}" ${state.usingRom ? "disabled" : ""} title="Increase by ${stepHere} DPI">+</button>
-                </div>
+                ${splitToggleHtml}
+                ${stepperBlock}
                 <div class="dpi-stage-meta">
-                  step ${stepHere} DPI${helpIcon("Hardware sensor DPI granularity at this range. HERO 2 uses finer steps at low DPI (e.g. 5 DPI) and wider steps at very high DPI.", "About DPI step size")}
+                  ${stepLabel}${helpIcon("Hardware sensor DPI granularity at this range. HERO 2 uses finer steps at low DPI (e.g. 5 DPI) and wider steps at very high DPI.", "About DPI step size")}
                 </div>
                 <div class="dpi-stage-chips">
                   <button type="button" class="chip-toggle ${isDefault ? "is-default" : ""}" data-set-default="${i}" ${state.usingRom ? "disabled" : ""} title="Default DPI stage when profile loads">
@@ -3788,7 +4350,20 @@ function renderSensitivityTab(panel) {
                   </button>
                 </div>
               `
-              : `<div class="dpi-stage-off">Stage ${i + 1} off</div>`
+              : `
+                <div class="dpi-stage-off-body">
+                  <div class="dpi-stage-off">Stage ${i + 1} off</div>
+                  <button
+                    type="button"
+                    class="dpi-stage-toggle is-enable"
+                    data-toggle-stage="${i}"
+                    ${state.usingRom ? "disabled" : ""}
+                    title="Enable Stage ${i + 1}"
+                  >
+                    + Enable Stage
+                  </button>
+                </div>
+              `
           }
         </div>
       `;
@@ -3834,28 +4409,22 @@ function renderSensitivityTab(panel) {
       `
       : "";
 
-  const lodControlHtml = hasLod
-    ? `
-      <div class="switch-row" style="margin-top:10px">
+  const globalSensorNames = [];
+  if (state.modeStatus?.hasGamingSurface) globalSensorNames.push("Gaming Surface Mode");
+  if (hasLod) globalSensorNames.push("Lift-Off Distance");
+  const globalSensorHintHtml =
+    globalSensorNames.length > 0
+      ? `
+      <div class="global-redirect-row">
         <div>
-          <strong>Lift-Off Distance (LOD)${helpIcon("How high you can lift the mouse off the mousepad before the optical sensor stops tracking (Low / Med / High).", "About Lift-Off Distance")}</strong>
-          <div style="font-size:12px;color:var(--text-2)">Sensor tracking height reported by <code>0x2202</code>${helpIcon("HID++ feature 0x2202 (ExtendedAdjustableDpi): controls sensor DPI and Lift-Off Distance on HERO 2 firmware.", "About 0x2202")}</div>
+          <strong>${esc(globalSensorNames.join(" & "))}</strong> — device-wide sensor settings shared across all profiles.
         </div>
-        <div class="segmented">
-          ${[
-            [1, "Low"],
-            [2, "Med"],
-            [3, "High"],
-          ]
-            .map(
-              ([code, lbl]) =>
-                `<button type="button" class="seg-btn btn-sm ${lod === code ? "is-active" : ""}" data-lod="${code}">${lbl}</button>`
-            )
-            .join("")}
-        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-global">
+          06 Global →
+        </button>
       </div>
     `
-    : "";
+      : "";
 
   panel.innerHTML = `
     <div class="stack-lg">
@@ -3866,16 +4435,25 @@ function renderSensitivityTab(panel) {
             <p class="card-sub">
               Logarithmic track (${min.toLocaleString()} – ${max.toLocaleString()} DPI${
                 hasLudicrousRange && !ludicrousActive ? ` · sensor max ${sensorMax.toLocaleString()}` : ""
-              }, piecewise snapping via <code>${esc(state.dpiInfo.featureName)}</code>${helpIcon("Logitech HID++ 2.0 sensor feature used to query valid DPI steps and apply live sensor sensitivity.", "About DPI feature")}). Drag handles or edit stages below; click a stage badge on the active profile to switch to it.
+              }, piecewise snapping via <code>${esc(state.dpiInfo.featureName)}</code>${helpIcon("Logitech HID++ 2.0 sensor feature used to query valid DPI steps and apply live sensor sensitivity.", "About DPI feature")}${
+                hasSeparateY
+                  ? ` · independent X/Y per stage${helpIcon("Format 10 onboard flash stores separate horizontal (X at 0x03–0x0C) and vertical (Y at 0x56–0x5F) DPI per stage. Flip Split X/Y on any stage to decouple them; linked edits always keep both axes in sync.", "About independent X/Y DPI")}`
+                  : ""
+              }). Drag handles or edit stages below; click a stage badge on the active profile to switch to it.
             </p>
           </div>
         </div>
 
-        <div class="dpi-track-wrap">
+        <div class="dpi-track-wrap ${hasSeparateY ? "is-dual-axis" : ""}">
           <div class="dpi-track-header">
             <div class="dpi-scale-readout">
               RAIL SCALE: <strong>${min.toLocaleString()} – ${max.toLocaleString()} DPI</strong>
               ${ludicrousActive ? `<span style="color:var(--amber);margin-left:8px">// LUDICROUS</span>` : ""}
+              ${
+                hasSeparateY
+                  ? `<span class="dpi-dual-hint">// CLICK LINK TO SPLIT X/Y</span>`
+                  : ""
+              }
             </div>
             ${
               hasLudicrousRange
@@ -3901,17 +4479,60 @@ function renderSensitivityTab(panel) {
                 : ""
             }
           </div>
-          <div class="dpi-track" id="dpi-track">
-            <div class="dpi-track-rail" id="dpi-track-rail">
-              <div class="dpi-rail-glow" id="dpi-rail-glow" aria-hidden="true"></div>
-              <svg class="dpi-rail-svg" width="100%" height="34" aria-hidden="true">${railTicksHtml}</svg>
-              <div class="dpi-hover-cursor" id="dpi-hover-cursor" aria-hidden="true">
-                <span class="dpi-hover-tip" id="dpi-hover-tip"></span>
-              </div>
-              ${handlesHtml}
-            </div>
-          </div>
-          <div class="dpi-ticks">${ticksHtml}</div>
+          ${
+            hasSeparateY
+              ? `
+                <div class="dpi-dual-grid">
+                  <div class="dpi-rail-axis-label is-x" title="Horizontal (X-axis) DPI rail">X</div>
+                  <div class="dpi-track is-axis-x" id="dpi-track-x" data-track-axis="x">
+                    <div class="dpi-track-rail is-axis-x" id="dpi-track-rail-x" data-rail-axis="x">
+                      <div class="dpi-rail-glow is-axis-x" data-rail-glow="x" aria-hidden="true"></div>
+                      <svg class="dpi-rail-svg is-axis-x" width="100%" height="34" aria-hidden="true">${railTicksHtml}</svg>
+                      <div class="dpi-hover-cursor is-axis-x" data-hover-cursor="x" aria-hidden="true">
+                        <span class="dpi-hover-tip" data-hover-tip="x"></span>
+                      </div>
+                      ${handlesXHtml}
+                    </div>
+                  </div>
+
+                  <div class="dpi-rail-link-gutter" aria-hidden="true" title="Click any stage link to couple or decouple X & Y">
+                    <span>⇄</span>
+                  </div>
+                  <div class="dpi-link-layer" id="dpi-link-layer">
+                    <svg class="dpi-link-svg" viewBox="0 0 1000 44" preserveAspectRatio="none" aria-hidden="true">${linkPathsHtml}</svg>
+                    ${linkButtonsHtml}
+                  </div>
+
+                  <div class="dpi-rail-axis-label is-y" title="Vertical (Y-axis) DPI rail">Y</div>
+                  <div class="dpi-track is-axis-y" id="dpi-track-y" data-track-axis="y">
+                    <div class="dpi-track-rail is-axis-y" id="dpi-track-rail-y" data-rail-axis="y">
+                      <div class="dpi-rail-glow is-axis-y" data-rail-glow="y" aria-hidden="true"></div>
+                      <svg class="dpi-rail-svg is-axis-y" width="100%" height="34" aria-hidden="true">${railTicksHtml}</svg>
+                      <div class="dpi-hover-cursor is-axis-y" data-hover-cursor="y" aria-hidden="true">
+                        <span class="dpi-hover-tip is-bottom" data-hover-tip="y"></span>
+                      </div>
+                      ${handlesYHtml}
+                    </div>
+                  </div>
+
+                  <div class="dpi-rail-ruler-spacer" aria-hidden="true"></div>
+                  <div class="dpi-ticks">${ticksHtml}</div>
+                </div>
+              `
+              : `
+                <div class="dpi-track" id="dpi-track" data-track-axis="both">
+                  <div class="dpi-track-rail" id="dpi-track-rail" data-rail-axis="both">
+                    <div class="dpi-rail-glow" data-rail-glow="both" aria-hidden="true"></div>
+                    <svg class="dpi-rail-svg" width="100%" height="34" aria-hidden="true">${railTicksHtml}</svg>
+                    <div class="dpi-hover-cursor" data-hover-cursor="both" aria-hidden="true">
+                      <span class="dpi-hover-tip" data-hover-tip="both"></span>
+                    </div>
+                    ${handlesXHtml}
+                  </div>
+                </div>
+                <div class="dpi-ticks">${ticksHtml}</div>
+              `
+          }
         </div>
 
         <div class="dpi-stages-grid">${stagesHtml}</div>
@@ -3948,40 +4569,36 @@ function renderSensitivityTab(panel) {
               <span class="switch-slider"></span>
             </label>
           </div>
-          ${lodControlHtml}
+          ${globalSensorHintHtml}
         </div>
       </div>
     </div>
   `;
 
   // Bind Sensitivity events
-  const applyDpiChange = (stageIdx, rawValue, { rerender = true } = {}) => {
+  const applyDpiChange = (stageIdx, rawValue, { axis = "both", rerender = true } = {}) => {
     if (state.usingRom || state.busy) return;
     ensureSlotSeeded(state.editingSlot);
     const p = currentProfile();
     const snapped = snapDpi(rawValue, segments);
-    p.dpi[stageIdx] = snapped;
-    updateDirtyHeader({ edited: true, reason: `DPI Stage ${stageIdx + 1} → ${snapped} DPI on ${slotDisplayName(state.editingSlot)}` });
+    let reason;
+    if (hasSeparateY && axis === "y") {
+      p.setStageDpi(stageIdx, p.dpi[stageIdx], snapped);
+      reason = `DPI Stage ${stageIdx + 1} Y → ${snapped} DPI (X: ${p.dpi[stageIdx]}) on ${slotDisplayName(state.editingSlot)}`;
+    } else if (hasSeparateY && axis === "x") {
+      const keepY = p.effectiveDpiY(stageIdx);
+      p.setStageDpi(stageIdx, snapped, keepY);
+      reason = `DPI Stage ${stageIdx + 1} X → ${snapped} DPI (Y: ${keepY}) on ${slotDisplayName(state.editingSlot)}`;
+    } else {
+      p.setStageDpi(stageIdx, snapped);
+      reason = `DPI Stage ${stageIdx + 1} → ${snapped} DPI on ${slotDisplayName(state.editingSlot)}`;
+    }
+    updateDirtyHeader({ edited: true, reason });
     if (rerender) renderSensitivityTab(panel);
   };
 
-  // Draggable handles on log-scale rail + live hover rail glow, reticle, snapped DPI tooltip & vernier wave
-  const track = $("#dpi-track", panel);
-  const rail = $("#dpi-track-rail", panel);
-  const railGlow = $("#dpi-rail-glow", panel);
-  const hoverCursor = $("#dpi-hover-cursor", panel);
-  const hoverTip = $("#dpi-hover-tip", panel);
+  // Draggable handles on log-scale rail(s) + live hover rail glow, reticle, snapped DPI tooltip, vernier wave & live X/Y linkage
   const tierBaseWidth = [0.65, 0.8, 0.95, 1.15, 1.65];
-  const tickLines = $$(".dpi-rail-svg line[data-tick-pct]", rail).map((el) => {
-    const tierMatch = el.getAttribute("class")?.match(/tick-t(\d)/);
-    const tier = tierMatch ? Number(tierMatch[1]) : 0;
-    return {
-      el,
-      pct: Number(el.dataset.tickPct),
-      baseWidth: tierBaseWidth[tier] ?? 0.65,
-    };
-  });
-  const handleEls = $$(".dpi-handle", rail);
 
   // Stepped slider snapping during drag: locks crisply onto the nearest rail step (scaled to sensor steps).
   // Holding Shift while dragging bypasses the stepped stops for raw 1-step sensor precision.
@@ -4003,143 +4620,311 @@ function renderSensitivityTab(panel) {
     return best;
   };
 
-  const updateRailLighting = (pct) => {
-    const t = Math.min(1, Math.max(0, pct / 100));
-    // Goldilocks brightness ramp: clearly visible at 100 DPI (0.44), ramping smoothly to crisp cyan at 44k DPI (1.0)
-    const intensity = 0.44 + Math.pow(t, 1.15) * 0.56;
-    if (railGlow) {
-      railGlow.style.setProperty("--hover-x", `${pct.toFixed(2)}%`);
-      railGlow.style.setProperty("--hover-intensity", intensity.toFixed(3));
-      railGlow.classList.add("is-visible");
-    }
-    const radiusPct = 4.8;
-    for (const item of tickLines) {
-      const dist = Math.abs(item.pct - pct);
-      if (dist < radiusPct) {
-        const factor = Math.cos((dist / radiusPct) * (Math.PI / 2));
-        const scaleY = (1 + factor * 0.38).toFixed(3);
-        const widthPx = (item.baseWidth + factor * 0.52).toFixed(2);
-        const tickAlpha = Math.min(0.98, (0.48 + t * 0.46) * (0.65 + factor * 0.48)).toFixed(2);
-        item.el.style.transform = `scaleY(${scaleY})`;
-        item.el.style.strokeWidth = `${widthPx}px`;
-        item.el.style.stroke = `rgba(74, 224, 248, ${tickAlpha})`;
-      } else {
+  // Build controller for each rail ("both" on formats 1-5; "x" + "y" on format 10)
+  const railControllers = new Map();
+  for (const trackEl of $$(".dpi-track[data-track-axis]", panel)) {
+    const axisKey = trackEl.dataset.trackAxis;
+    const railEl = $(`[data-rail-axis="${axisKey}"]`, trackEl);
+    const glowEl = $(`[data-rail-glow="${axisKey}"]`, railEl);
+    const cursorEl = $(`[data-hover-cursor="${axisKey}"]`, railEl);
+    const tipEl = $(`[data-hover-tip="${axisKey}"]`, railEl);
+    const isAmber = axisKey === "y";
+    const tickLines = $$(".dpi-rail-svg line[data-tick-pct]", railEl).map((el) => {
+      const tierMatch = el.getAttribute("class")?.match(/tick-t(\d)/);
+      const tier = tierMatch ? Number(tierMatch[1]) : 0;
+      return {
+        el,
+        pct: Number(el.dataset.tickPct),
+        baseWidth: tierBaseWidth[tier] ?? 0.65,
+      };
+    });
+    const handleEls = $$(".dpi-handle", railEl);
+
+    const updateRailLighting = (pct) => {
+      const t = Math.min(1, Math.max(0, pct / 100));
+      const intensity = 0.44 + Math.pow(t, 1.15) * 0.56;
+      if (glowEl) {
+        glowEl.style.setProperty("--hover-x", `${pct.toFixed(2)}%`);
+        glowEl.style.setProperty("--hover-intensity", intensity.toFixed(3));
+        glowEl.classList.add("is-visible");
+      }
+      const radiusPct = 4.8;
+      for (const item of tickLines) {
+        const dist = Math.abs(item.pct - pct);
+        if (dist < radiusPct) {
+          const factor = Math.cos((dist / radiusPct) * (Math.PI / 2));
+          const scaleY = (1 + factor * 0.38).toFixed(3);
+          const widthPx = (item.baseWidth + factor * 0.52).toFixed(2);
+          const tickAlpha = Math.min(0.98, (0.48 + t * 0.46) * (0.65 + factor * 0.48)).toFixed(2);
+          item.el.style.transform = `scaleY(${scaleY})`;
+          item.el.style.strokeWidth = `${widthPx}px`;
+          item.el.style.stroke = isAmber
+            ? `rgba(251, 191, 36, ${tickAlpha})`
+            : `rgba(74, 224, 248, ${tickAlpha})`;
+        } else {
+          if (item.el.style.transform) item.el.style.transform = "";
+          if (item.el.style.strokeWidth) item.el.style.strokeWidth = "";
+          if (item.el.style.stroke) item.el.style.stroke = "";
+        }
+      }
+    };
+
+    const clearHoverWave = () => {
+      if (glowEl) glowEl.classList.remove("is-visible");
+      if (cursorEl) cursorEl.classList.remove("is-visible");
+      for (const item of tickLines) {
         if (item.el.style.transform) item.el.style.transform = "";
         if (item.el.style.strokeWidth) item.el.style.strokeWidth = "";
         if (item.el.style.stroke) item.el.style.stroke = "";
       }
-    }
-  };
+    };
 
-  const clearHoverWave = () => {
-    if (railGlow) railGlow.classList.remove("is-visible");
-    if (hoverCursor) hoverCursor.classList.remove("is-visible");
-    for (const item of tickLines) {
-      if (item.el.style.transform) item.el.style.transform = "";
-      if (item.el.style.strokeWidth) item.el.style.strokeWidth = "";
-      if (item.el.style.stroke) item.el.style.stroke = "";
-    }
-  };
-
-  if (track && rail && hoverCursor && hoverTip) {
-    let lastHoverTickDpi = null;
-
-    track.addEventListener("pointermove", (ev) => {
-      if (state.busy) {
-        lastHoverTickDpi = null;
-        clearHoverWave();
-        return;
-      }
-      if (state.isDraggingDpi) return;
-      const onHandle = Boolean(ev.target?.closest?.(".dpi-handle"));
-      const rect = rail.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      const pct = Math.min(100, Math.max(0, ((ev.clientX - rect.left) / rect.width) * 100));
-      const { dpi: previewDpi, pct: previewPct, tier: previewTier } = resolveDraggedStep(pct, {
-        bypassSteps: ev.shiftKey,
-      });
-
-      updateRailLighting(pct);
-
-      const cursorPx = (pct / 100) * rect.width;
-      const nearStage =
-        onHandle ||
-        handleEls.some((h) => {
-          const hRect = h.getBoundingClientRect();
-          const hCenter = hRect.left - rect.left + hRect.width / 2;
-          return Math.abs(cursorPx - hCenter) < 48;
+    if (trackEl && railEl && cursorEl && tipEl) {
+      let lastHoverTickDpi = null;
+      trackEl.addEventListener("pointermove", (ev) => {
+        if (state.busy) {
+          lastHoverTickDpi = null;
+          clearHoverWave();
+          return;
+        }
+        if (state.isDraggingDpi) return;
+        const onHandle = Boolean(ev.target?.closest?.(".dpi-handle"));
+        const rect = railEl.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const pct = Math.min(100, Math.max(0, ((ev.clientX - rect.left) / rect.width) * 100));
+        const { dpi: previewDpi, pct: previewPct, tier: previewTier } = resolveDraggedStep(pct, {
+          bypassSteps: ev.shiftKey,
         });
 
-      if (nearStage) {
-        lastHoverTickDpi = null;
-        hoverCursor.classList.remove("is-visible");
-      } else {
-        if (lastHoverTickDpi !== null && previewDpi !== lastHoverTickDpi) {
-          sound.playRailTick({ t: previewPct / 100, tier: previewTier, mode: "hover" });
-        }
-        lastHoverTickDpi = previewDpi;
-        hoverCursor.style.left = `${pct.toFixed(2)}%`;
-        const isDef = defaultStopSet.has(previewDpi);
-        const stepHere = stepForDpi(previewDpi, segments);
-        hoverTip.innerHTML = `${previewDpi.toLocaleString()} DPI<span class="dpi-hover-tip-sub">${
-          isDef ? "DEFAULT" : `±${stepHere}`
-        }</span>`;
-        hoverCursor.classList.add("is-visible");
-      }
-    });
+        updateRailLighting(pct);
 
-    track.addEventListener("pointerleave", () => {
-      lastHoverTickDpi = null;
-      if (!state.isDraggingDpi) clearHoverWave();
-    });
+        const cursorPx = (pct / 100) * rect.width;
+        const nearStage =
+          onHandle ||
+          handleEls.some((h) => {
+            const hRect = h.getBoundingClientRect();
+            const hCenter = hRect.left - rect.left + hRect.width / 2;
+            return Math.abs(cursorPx - hCenter) < 48;
+          });
+
+        if (nearStage) {
+          lastHoverTickDpi = null;
+          cursorEl.classList.remove("is-visible");
+        } else {
+          if (lastHoverTickDpi !== null && previewDpi !== lastHoverTickDpi) {
+            sound.playRailTick({ t: previewPct / 100, tier: previewTier, mode: "hover" });
+          }
+          lastHoverTickDpi = previewDpi;
+          cursorEl.style.left = `${pct.toFixed(2)}%`;
+          const isDef = defaultStopSet.has(previewDpi);
+          const stepHere = stepForDpi(previewDpi, segments);
+          const axisPrefix = hasSeparateY ? `<span class="dpi-hover-tip-axis">${axisKey.toUpperCase()}</span> ` : "";
+          tipEl.innerHTML = `${axisPrefix}${previewDpi.toLocaleString()} DPI<span class="dpi-hover-tip-sub">${
+            isDef ? "DEFAULT" : `±${stepHere}`
+          }</span>`;
+          cursorEl.classList.add("is-visible");
+        }
+      });
+
+      trackEl.addEventListener("pointerleave", () => {
+        lastHoverTickDpi = null;
+        if (!state.isDraggingDpi) clearHoverWave();
+      });
+    }
+
+    railControllers.set(axisKey, { trackEl, railEl, cursorEl, updateRailLighting, clearHoverWave });
   }
 
-  for (const handle of $$(".dpi-handle", rail)) {
+  const clearAllHoverWaves = () => {
+    for (const ctrl of railControllers.values()) ctrl.clearHoverWave();
+  };
+
+  // Shared helper to toggle a stage between Linked (X=Y) and Split (independent X/Y)
+  const toggleStageSplit = (stageIdx, wantSplit, { playToggleSound = false } = {}) => {
+    if (state.usingRom || state.busy || !hasSeparateY) return;
+    const splitKey = `${state.editingSlot}:${stageIdx}`;
+    if (playToggleSound) {
+      sound.playButtonClick(wantSplit ? "toggleOn" : "toggleOff");
+    }
+    if (wantSplit) {
+      state.splitDpiStages.add(splitKey);
+    } else {
+      state.splitDpiStages.delete(splitKey);
+      const p = currentProfile();
+      if (p.isDpiSplit(stageIdx)) {
+        ensureSlotSeeded(state.editingSlot);
+        const xVal = p.dpi[stageIdx];
+        p.setStageDpi(stageIdx, xVal, xVal);
+        updateDirtyHeader({
+          edited: true,
+          reason: `Linked X/Y DPI on Stage ${stageIdx + 1} (${xVal} DPI) on ${slotDisplayName(state.editingSlot)}`,
+        });
+      }
+    }
+    renderSensitivityTab(panel);
+  };
+
+  // Synchronized hover highlight across X handle, Y handle, coupler curve, linkage button & stage card
+  if (hasSeparateY) {
+    const setStageHover = (stageIdx, on) => {
+      for (const el of $$(
+        `.dpi-handle[data-stage="${stageIdx}"], [data-link-stage="${stageIdx}"], [data-link-path="${stageIdx}"]`,
+        panel
+      )) {
+        el.classList.toggle("is-stage-hover", on);
+      }
+    };
+    for (const el of $$(".dpi-handle[data-stage], [data-link-stage], .dpi-stage-card[data-stage-row]", panel)) {
+      const idx = Number(el.dataset.stage ?? el.dataset.linkStage ?? el.dataset.stageRow);
+      el.addEventListener("pointerenter", () => setStageHover(idx, true));
+      el.addEventListener("pointerleave", () => setStageHover(idx, false));
+    }
+    for (const linkBtn of $$("[data-link-stage]", panel)) {
+      linkBtn.onclick = () => {
+        const idx = Number(linkBtn.dataset.linkStage);
+        const p = currentProfile();
+        const currentlySplit = p.isDpiSplit(idx) || state.splitDpiStages.has(`${state.editingSlot}:${idx}`);
+        toggleStageSplit(idx, !currentlySplit, { playToggleSound: true });
+      };
+    }
+  }
+
+  for (const handle of $$(".dpi-handle", panel)) {
     handle.addEventListener("pointerdown", (e) => {
       if (state.usingRom || state.busy) return;
-      if (hoverCursor) hoverCursor.classList.remove("is-visible");
+      clearAllHoverWaves();
       e.preventDefault();
       const stageIdx = Number(handle.dataset.stage);
+      const handleAxis = handle.dataset.axis || "both"; // "both" | "x" | "y"
+      const activeCtrl = railControllers.get(handleAxis) ?? railControllers.get("both");
+      const otherCtrl = hasSeparateY ? railControllers.get(handleAxis === "x" ? "y" : "x") : null;
+      if (!activeCtrl) return;
+
       handle.setPointerCapture(e.pointerId);
       handle.classList.add("is-dragging");
       state.isDraggingDpi = true;
-      const tip = $(".dpi-handle-tip", handle);
-      const input = $(`[data-dpi-input="${stageIdx}"]`, panel);
 
-      let lastSnapped = currentProfile().dpi[stageIdx];
+      const xHandle = hasSeparateY ? $(`.dpi-handle[data-stage="${stageIdx}"][data-axis="x"]`, panel) : handle;
+      const yHandle = hasSeparateY ? $(`.dpi-handle[data-stage="${stageIdx}"][data-axis="y"]`, panel) : null;
+      const xTip = xHandle ? $(".dpi-handle-tip", xHandle) : null;
+      const yTip = yHandle ? $(".dpi-handle-tip", yHandle) : null;
+      const xTags = xHandle?.dataset.tags ? ` ${xHandle.dataset.tags}` : "";
+      const linkPath = hasSeparateY ? $(`[data-link-path="${stageIdx}"]`, panel) : null;
+      const linkBtn = hasSeparateY ? $(`[data-link-stage="${stageIdx}"]`, panel) : null;
+
+      const pNow = currentProfile();
+      const stageSplit =
+        hasSeparateY && (pNow.isDpiSplit(stageIdx) || state.splitDpiStages.has(`${state.editingSlot}:${stageIdx}`));
+      const coupled = hasSeparateY && !stageSplit;
+
+      const xInput =
+        $(`[data-dpi-input="${stageIdx}"][data-axis="x"]`, panel) ?? $(`[data-dpi-input="${stageIdx}"]`, panel);
+      const yInput = $(`[data-dpi-input="${stageIdx}"][data-axis="y"]`, panel);
+
+      if (coupled) {
+        xHandle?.classList.add("is-coupled-dragging");
+        yHandle?.classList.add("is-coupled-dragging");
+        linkBtn?.classList.add("is-coupled-dragging");
+      } else if (hasSeparateY) {
+        linkBtn?.classList.add("is-coupled-dragging");
+      }
+
+      const lockedX = pNow.dpi[stageIdx];
+      const lockedY = pNow.effectiveDpiY(stageIdx);
+      const lockedXPct = dpiToLogPercent(lockedX, min, max);
+      const lockedYPct = dpiToLogPercent(lockedY, min, max);
+
+      let lastSnapped = handleAxis === "y" ? lockedY : lockedX;
       let movedDuringDrag = false;
       const startPct = dpiToLogPercent(lastSnapped, min, max);
-      updateRailLighting(startPct);
+      activeCtrl.updateRailLighting(startPct);
+      if (coupled && otherCtrl) otherCtrl.updateRailLighting(startPct);
       sound.playRailTick({ t: startPct / 100, tier: 2, mode: "grab" });
+
       const onMove = (ev) => {
-        const rect = rail.getBoundingClientRect();
+        const rect = activeCtrl.railEl.getBoundingClientRect();
         const pct = Math.min(100, Math.max(0, ((ev.clientX - rect.left) / rect.width) * 100));
         const { dpi: snapped, pct: snappedPct, tier } = resolveDraggedStep(pct, { bypassSteps: ev.shiftKey });
-        updateRailLighting(snappedPct);
+        activeCtrl.updateRailLighting(snappedPct);
+        if (coupled && otherCtrl) otherCtrl.updateRailLighting(snappedPct);
         handle.classList.toggle("is-detent", tier >= 3);
+
         if (snapped !== lastSnapped) {
           lastSnapped = snapped;
           movedDuringDrag = true;
           sound.playRailTick({ t: snappedPct / 100, tier, mode: "drag" });
-          handle.style.left = `${snappedPct.toFixed(2)}%`;
-          if (tip) tip.textContent = String(snapped);
-          if (input) input.value = String(snapped);
+
           ensureSlotSeeded(state.editingSlot);
-          currentProfile().dpi[stageIdx] = snapped;
+          const p = currentProfile();
+
+          if (!hasSeparateY) {
+            handle.style.left = `${snappedPct.toFixed(2)}%`;
+            if (xTip) xTip.textContent = `${snapped}${xTags}`;
+            if (xInput) xInput.value = String(snapped);
+            p.setStageDpi(stageIdx, snapped);
+          } else if (coupled) {
+            // Linked on dual rails: move BOTH X & Y handles + unbroken coupler in lockstep
+            if (xHandle) xHandle.style.left = `${snappedPct.toFixed(2)}%`;
+            if (yHandle) yHandle.style.left = `${snappedPct.toFixed(2)}%`;
+            if (xTip) xTip.textContent = `${snapped}${xTags}`;
+            if (yTip) {
+              yTip.textContent = String(snapped);
+              yTip.classList.remove("is-visible");
+            }
+            if (linkBtn) linkBtn.style.left = `${snappedPct.toFixed(2)}%`;
+            if (linkPath) linkPath.setAttribute("d", buildCouplerPath(snappedPct, snappedPct, false));
+            if (xInput) xInput.value = String(snapped);
+            p.setStageDpi(stageIdx, snapped);
+          } else if (handleAxis === "x") {
+            // Split X drag: move X handle + curve X end while Y stays parked
+            if (xHandle) xHandle.style.left = `${snappedPct.toFixed(2)}%`;
+            if (xTip) xTip.textContent = `${snapped}${xTags}`;
+            if (yTip) yTip.classList.toggle("is-visible", snapped !== lockedY);
+            if (linkBtn) {
+              linkBtn.style.left = `${((snappedPct + lockedYPct) / 2).toFixed(2)}%`;
+              linkBtn.style.top = "50%";
+            }
+            if (linkPath) linkPath.setAttribute("d", buildCouplerPath(snappedPct, lockedYPct, true));
+            if (xInput) xInput.value = String(snapped);
+            p.setStageDpi(stageIdx, snapped, lockedY);
+          } else {
+            // Split Y drag: move Y handle + curve Y end while X stays parked
+            if (yHandle) yHandle.style.left = `${snappedPct.toFixed(2)}%`;
+            if (yTip) {
+              yTip.textContent = String(snapped);
+              yTip.classList.toggle("is-visible", snapped !== lockedX);
+            }
+            if (linkBtn) {
+              linkBtn.style.left = `${((lockedXPct + snappedPct) / 2).toFixed(2)}%`;
+              linkBtn.style.top = "50%";
+            }
+            if (linkPath) linkPath.setAttribute("d", buildCouplerPath(lockedXPct, snappedPct, true));
+            if (yInput) yInput.value = String(snapped);
+            p.setStageDpi(stageIdx, lockedX, snapped);
+          }
           updateDirtyHeader();
         }
       };
+
       const onUp = () => {
         state.isDraggingDpi = false;
         handle.classList.remove("is-dragging", "is-detent");
-        clearHoverWave();
+        xHandle?.classList.remove("is-coupled-dragging");
+        yHandle?.classList.remove("is-coupled-dragging");
+        linkBtn?.classList.remove("is-coupled-dragging");
+        clearAllHoverWaves();
         handle.removeEventListener("pointermove", onMove);
         handle.removeEventListener("pointerup", onUp);
         handle.removeEventListener("pointercancel", onUp);
         if (movedDuringDrag) {
           sound.playRailTick({ t: dpiToLogPercent(lastSnapped, min, max) / 100, tier: 1, mode: "release" });
+          const reason = !stageSplit
+            ? `DPI Stage ${stageIdx + 1} → ${lastSnapped} DPI on ${slotDisplayName(state.editingSlot)}`
+            : handleAxis === "y"
+            ? `DPI Stage ${stageIdx + 1} Y → ${lastSnapped} DPI (X: ${lockedX}) on ${slotDisplayName(state.editingSlot)}`
+            : `DPI Stage ${stageIdx + 1} X → ${lastSnapped} DPI (Y: ${lockedY}) on ${slotDisplayName(state.editingSlot)}`;
+          updateDirtyHeader({ edited: true, reason });
         }
-        updateDirtyHeader({ edited: true, reason: `DPI Stage ${stageIdx + 1} → ${lastSnapped} DPI on ${slotDisplayName(state.editingSlot)}` });
         renderSensitivityTab(panel);
       };
       handle.addEventListener("pointermove", onMove);
@@ -4160,21 +4945,32 @@ function renderSensitivityTab(panel) {
     };
   }
 
+  for (const chk of $$("[data-split-xy]", panel)) {
+    chk.onchange = () => {
+      const stageIdx = Number(chk.dataset.splitXy);
+      toggleStageSplit(stageIdx, chk.checked);
+    };
+  }
+
   for (const btn of $$("[data-dpi-step]", panel)) {
     btn.onclick = () => {
       const stageIdx = Number(btn.dataset.stage);
       const dir = Number(btn.dataset.dpiStep);
-      const next = stepDpi(currentProfile().dpi[stageIdx], dir, segments);
-      applyDpiChange(stageIdx, next);
+      const axis = btn.dataset.axis || "both";
+      const p = currentProfile();
+      const baseVal = axis === "y" ? p.effectiveDpiY(stageIdx) : p.dpi[stageIdx];
+      const next = stepDpi(baseVal, dir, segments);
+      applyDpiChange(stageIdx, next, { axis });
     };
   }
 
   for (const input of $$("[data-dpi-input]", panel)) {
     input.onchange = () => {
       const stageIdx = Number(input.dataset.dpiInput);
+      const axis = input.dataset.axis || "both";
       const num = Number(input.value);
       if (Number.isFinite(num) && num > 0) {
-        applyDpiChange(stageIdx, num);
+        applyDpiChange(stageIdx, num, { axis });
       }
     };
   }
@@ -4207,13 +5003,14 @@ function renderSensitivityTab(panel) {
       const enabled = p.dpi[idx] !== 0 && p.dpi[idx] !== 0xffff;
       if (enabled) {
         if (p.dpiLevels().length <= 1) return;
-        p.dpi[idx] = 0;
+        state.splitDpiStages.delete(`${state.editingSlot}:${idx}`);
+        p.setStageDpi(idx, 0);
         const firstActive = p.dpiLevels()[0].slot;
         if (p.defaultDpiIndex === idx) p.defaultDpiIndex = firstActive;
         if (p.shiftDpiIndex === idx) p.shiftDpiIndex = firstActive;
       } else {
         const prevDpi = p.dpiLevels().at(-1)?.dpi ?? 800;
-        p.dpi[idx] = snapDpi(Math.min(max, prevDpi * 2), segments);
+        p.setStageDpi(idx, snapDpi(Math.min(max, prevDpi * 2), segments));
       }
       updateDirtyHeader({
         edited: true,
@@ -4226,13 +5023,16 @@ function renderSensitivityTab(panel) {
   for (const btn of $$("[data-activate-stage]", panel)) {
     btn.onclick = async () => {
       const idx = Number(btn.dataset.activateStage);
-      const dpi = currentProfile().dpi[idx];
+      const p = currentProfile();
+      const dpi = p.dpi[idx];
+      const dpiY = p.effectiveDpiY(idx);
       if (!dpi || dpi === 0xffff) return;
       if (state.editingSlot !== state.activeSlot) {
         toast(`Slot ${state.editingSlot} is not active on the mouse — activate it in Profiles first to switch live DPI stages.`, "info", 3800);
         return;
       }
-      const opLabel = `Switch active DPI → Stage ${idx + 1} (${dpi} DPI)`;
+      const dpiLabel = hasSeparateY && dpiY !== dpi ? `${dpi}×${dpiY} DPI` : `${dpi} DPI`;
+      const opLabel = `Switch active DPI → Stage ${idx + 1} (${dpiLabel})`;
       const runSwitch = async ({ resuming = false } = {}) => {
         if (!state.dev || state.busy) return "skipped";
         if (state.linkLost) {
@@ -4246,11 +5046,11 @@ function renderSensitivityTab(panel) {
           state.activeDpiIndex = idx;
           if (state.dpiInfo) {
             state.dpiInfo.dpiX = dpi;
-            state.dpiInfo.dpiY = dpi;
+            state.dpiInfo.dpiY = dpiY;
           }
           renderLiveDpiPill({ pulse: true });
           syncSensitivityLiveIndicators();
-          if (!resuming) toast(`Active DPI → Stage ${idx + 1} (${dpi} DPI)`, "info", 2000);
+          if (!resuming) toast(`Active DPI → Stage ${idx + 1} (${dpiLabel})`, "info", 2000);
           return "ok";
         } catch (err) {
           if (isLinkOfflineError(err)) {
@@ -4293,40 +5093,9 @@ function renderSensitivityTab(panel) {
     };
   }
 
-  for (const btn of $$("[data-lod]", panel)) {
-    btn.onclick = async () => {
-      const newLod = Number(btn.dataset.lod);
-      const lodLabel = btn.textContent;
-      const opLabel = `Set Lift-Off Distance → ${lodLabel}`;
-      const runLod = async ({ resuming = false } = {}) => {
-        if (!state.dev || !state.dpiInfo || state.busy) return "skipped";
-        if (state.linkLost) {
-          if (!resuming) {
-            recordInterruptedOp({ key: "lod", label: opLabel, phase: "queued", run: runLod });
-          }
-          return "offline";
-        }
-        try {
-          await state.dev.setLiveDpi(state.dpiInfo.dpiX, { dpiY: state.dpiInfo.dpiY, lod: newLod });
-          state.dpiInfo.lod = newLod;
-          if (state.activeTab === "sensitivity") renderSensitivityTab($("#tab-panel"));
-          if (!resuming) toast(`Lift-Off Distance set to ${lodLabel}`, "success", 2200);
-          return "ok";
-        } catch (err) {
-          if (isLinkOfflineError(err)) {
-            if (resuming) {
-              setLinkLost(true, "interrupted", { silentToast: true });
-            } else {
-              recordInterruptedOp({ key: "lod", label: opLabel, phase: "interrupted", run: runLod });
-            }
-            return "offline";
-          }
-          toast(`Failed to set LOD: ${err.message}`, "error");
-          return "failed";
-        }
-      };
-      await runLod();
-    };
+  const gotoGlobalBtn = $("#btn-goto-global", panel);
+  if (gotoGlobalBtn) {
+    gotoGlobalBtn.onclick = () => setActiveTab("global");
   }
 }
 
@@ -5238,7 +6007,7 @@ async function eraseMacroFromMouse(macroId, { deleteFromLibrary = false, resumin
     }
 
     for (const slot of touchedSlots) {
-      const entry = state.directory?.entries[slot - 1];
+      const entry = findDirectoryEntry(slot);
       const pSec = entry?.sector ?? slot;
       const p = state.profiles.get(slot);
       const encoded = p.encode();
@@ -6344,19 +7113,15 @@ function renderLighting8071Tab(panel) {
         ${
           state.startupEffect8071?.supported
             ? `
-            <div class="lighting-section-box">
-              <div class="lighting-section-head">
-                <div>
-                  <div class="lighting-section-title">Device Startup Animation (<code>0x8071</code> NvConfig)${helpIcon("Non-volatile device configuration inside HID++ feature 0x8071 (function 3): toggles the wake/power-on LED sweep globally across all profiles.", "About 0x8071 NvConfig")}</div>
-                  <div style="font-size:12px;color:var(--text-2);margin-top:2px">
-                    Firmware wake/power-on animation stored globally on the mouse across all profiles.
-                  </div>
-                </div>
-                <label class="switch" title="Toggle firmware startup animation">
-                  <input type="checkbox" id="chk-startup-anim" ${state.startupEffect8071.enabled ? "checked" : ""} />
-                  <span class="switch-slider"></span>
-                </label>
+            <div class="global-redirect-row">
+              <div>
+                <strong>Device Startup Animation</strong> (<code>0x8071</code> NvConfig · currently ${
+                  state.startupEffect8071.enabled ? "Enabled" : "Disabled"
+                }) — device-wide setting shared across all profiles.
               </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-global">
+                06 Global →
+              </button>
             </div>
           `
             : ""
@@ -6532,44 +7297,9 @@ function renderLighting8071Tab(panel) {
     };
   }
 
-  const chkStartup = $("#chk-startup-anim", panel);
-  if (chkStartup) {
-    chkStartup.onchange = async () => {
-      const want = chkStartup.checked;
-      const opLabel = `${want ? "Enable" : "Disable"} startup animation`;
-      const runStartup = async ({ resuming = false } = {}) => {
-        if (!state.dev || state.busy) return "skipped";
-        if (state.linkLost) {
-          if (!resuming) {
-            recordInterruptedOp({ key: "startup-anim", label: opLabel, phase: "queued", run: runStartup });
-          }
-          return "offline";
-        }
-        chkStartup.disabled = true;
-        try {
-          const res = await state.dev.setStartupEffect8071(want);
-          state.startupEffect8071 = { ...state.startupEffect8071, enabled: res.enabled };
-          if (state.activeTab === "lighting") renderLightingTab($("#tab-panel"));
-          if (!resuming) toast(`Startup animation ${res.enabled ? "enabled" : "disabled"} on device.`, "success");
-          return "ok";
-        } catch (err) {
-          if (isLinkOfflineError(err)) {
-            if (resuming) {
-              setLinkLost(true, "interrupted", { silentToast: true });
-            } else {
-              recordInterruptedOp({ key: "startup-anim", label: opLabel, phase: "interrupted", run: runStartup });
-            }
-            return "offline";
-          }
-          chkStartup.checked = !want;
-          toast(`Could not update startup animation: ${err.message}`, "error");
-          return "failed";
-        } finally {
-          chkStartup.disabled = false;
-        }
-      };
-      await runStartup();
-    };
+  const gotoGlobalBtn = $("#btn-goto-global", panel);
+  if (gotoGlobalBtn) {
+    gotoGlobalBtn.onclick = () => setActiveTab("global");
   }
 }
 
@@ -6949,29 +7679,36 @@ function renderLighting8070Tab(panel) {
 
 function renderProfilesTab(panel) {
   const count = state.info.profileCount;
-  const enabledCount = state.directory?.entries.filter((e) => e.enabled).length ?? 1;
+  const enabledCount = Array.from({ length: count }, (_, idx) => findDirectoryEntry(idx + 1)).filter(
+    (e) => e?.enabled
+  ).length;
 
   const cardsHtml = Array.from({ length: count }, (_, idx) => {
     const slot = idx + 1;
     const p = state.profiles.get(slot);
-    const entry = state.directory?.entries[idx];
+    const entry = findDirectoryEntry(slot);
     const isActive = slot === state.activeSlot;
     const isEditing = slot === state.editingSlot;
     const isEmpty = state.emptySlots.has(slot);
     const isDirty = isSlotDirty(slot);
-    const enabled = entry ? entry.enabled : true;
-    const dpis = p?.dpiLevels().map((l) => l.dpi).join(" / ") || "—";
+    const enabled = entry ? entry.enabled : false;
+    const dpis =
+      p
+        ?.dpiLevels()
+        .map((l) => (l.dpiY !== l.dpi ? `${l.dpi}×${l.dpiY}` : String(l.dpi)))
+        .join(" / ") || "—";
 
     return `
-      <article class="profile-card ${isActive ? "is-active-slot" : ""}">
+      <article class="profile-card ${isActive ? "is-active-slot" : ""} ${!enabled && !state.usingRom ? "is-disabled-slot" : ""}">
         <div class="profile-card-head">
           <div class="btn-row">
             <span class="slot-tag ${isActive ? "is-live" : ""}">SLOT ${slot}${isActive ? " · ACTIVE" : ""}</span>
+            ${!enabled && !state.usingRom ? `<span class="slot-tag is-disabled">OFF · SKIPPED</span>` : ""}
             ${isEditing ? `<span class="slot-tag" style="color:var(--accent)">EDITING</span>` : ""}
             ${isDirty ? `<span class="slot-tag" style="color:var(--amber)">MODIFIED</span>` : ""}
-            ${isEmpty ? `<span class="slot-tag">BLANK FLASH${helpIcon("This user flash sector has never been written (erased 0xFF bytes). Editing it seeds a clean copy from factory ROM automatically.", "About Blank Flash")}</span>` : ""}
+            ${isEmpty ? `<span class="slot-tag">BLANK FLASH${helpIcon("This user flash sector has never been written (erased 0xFF bytes). Enabling or editing it seeds a clean copy from factory ROM automatically.", "About Blank Flash")}</span>` : ""}
           </div>
-          <label class="switch" title="Include slot ${slot} in G9 profile cycle">
+          <label class="switch" title="${enabled ? `Skip slot ${slot} in profile cycle` : `Include slot ${slot} in profile cycle`}">
             <input type="checkbox" data-slot-enabled="${slot}" ${enabled ? "checked" : ""} ${
       state.usingRom || (enabled && enabledCount <= 1) ? "disabled" : ""
     } />
@@ -7075,13 +7812,15 @@ function renderProfilesTab(panel) {
   for (const chk of $$("[data-slot-enabled]", panel)) {
     chk.onchange = () => {
       const slot = Number(chk.dataset.slotEnabled);
-      const entry = state.directory.entries[slot - 1];
+      const wantEnabled = chk.checked;
+      const entry = ensureDirectoryEntry(slot, { defaultEnabled: wantEnabled });
       if (!entry) return;
-      if (chk.checked && state.emptySlots.has(slot)) {
+      if (wantEnabled && state.emptySlots.has(slot)) {
         ensureSlotSeeded(slot);
       }
-      entry.enabled = chk.checked;
-      updateDirtyHeader({ edited: true, reason: `${chk.checked ? "Enabled" : "Disabled"} Slot ${slot} in profile cycle` });
+      entry.enabled = wantEnabled;
+      updateDirtyHeader({ edited: true, reason: `${wantEnabled ? "Enabled" : "Disabled"} Slot ${slot} in profile cycle` });
+      renderHeader();
       renderProfilesTab(panel);
     };
   }
@@ -7098,9 +7837,13 @@ function renderProfilesTab(panel) {
           }
           return "offline";
         }
-        const entry = state.directory.entries[slot - 1];
-        const prevEnabled = entry ? entry.enabled : true;
-        const needsWrite = state.emptySlots.has(slot) || (entry && !entry.enabled);
+        const prevDirClone = state.directory.clone();
+        const prevEntry = findDirectoryEntry(slot);
+        const entry = ensureDirectoryEntry(slot, { defaultEnabled: false });
+        if (!entry) return "failed";
+        const needsSectorWrite = state.emptySlots.has(slot);
+        const needsDirWrite = !prevEntry || !entry.enabled;
+        const needsWrite = needsSectorWrite || needsDirWrite;
         let pushedUndo = false;
         let wroteDir = false;
         setBusy(true, `Activating ${slotDisplayName(slot)}…`);
@@ -7110,7 +7853,7 @@ function renderProfilesTab(panel) {
             pushUndoSnapshot(opLabel);
             pushedUndo = true;
           }
-          if (state.emptySlots.has(slot)) {
+          if (needsSectorWrite) {
             ensureSlotSeeded(slot);
             const p = state.profiles.get(slot);
             const encoded = p.encode();
@@ -7118,7 +7861,7 @@ function renderProfilesTab(panel) {
             state.originalProfileBytes.set(slot, encoded);
             updatedSectors.set(entry.sector, encoded);
           }
-          if (entry && !entry.enabled) {
+          if (needsDirWrite) {
             entry.enabled = true;
             const dirBytes = state.directory.encode(state.info.sectorSize);
             await state.dev.writeSector(0x0000, dirBytes);
@@ -7126,7 +7869,7 @@ function renderProfilesTab(panel) {
             updatedSectors.set(0x0000, dirBytes);
             wroteDir = true;
           }
-          await state.dev.setCurrentProfile(entry?.sector ?? slot);
+          await state.dev.setCurrentProfile(entry.sector);
           state.activeSlot = slot;
           state.editingSlot = slot;
           try {
@@ -7145,7 +7888,7 @@ function renderProfilesTab(panel) {
           return "ok";
         } catch (err) {
           if (pushedUndo) state.undoStack.pop();
-          if (entry && !wroteDir) entry.enabled = prevEnabled;
+          if (!wroteDir) state.directory = prevDirClone;
           if (isLinkOfflineError(err)) {
             if (resuming) {
               setLinkLost(true, "interrupted", { silentToast: true });
@@ -7244,7 +7987,10 @@ function renderProfilesTab(panel) {
     const startedAt = Date.now();
     try {
       const text = await file.text();
-      const { profile, notes } = importSingleProfile(text, state.dev.deviceId, state.info.sectorSize);
+      const { profile, notes } = importSingleProfile(text, state.dev.deviceId, state.info.sectorSize, {
+        layout8071: is8071LightingDevice(),
+        profileFormat: state.info?.profileFormat ?? null,
+      });
       recordCallEntry({
         ts: startedAt,
         call: "ui.importSingleProfile",
@@ -7284,6 +8030,358 @@ function renderProfilesTab(panel) {
   const gotoBackups = $("#btn-goto-backups", panel);
   if (gotoBackups) {
     gotoBackups.onclick = () => setActiveTab("backups");
+  }
+}
+
+// ---------------------------------------------------------------- TAB 6: GLOBAL (DEVICE-WIDE NVM SETTINGS)
+
+function renderGlobalTab(panel) {
+  const ms = state.modeStatus ?? defaultModeStatus();
+  const hasModeStatus = Boolean(ms.hasLightforce || ms.hasGamingSurface);
+  const hasLod = Boolean(state.dpiInfo?.hasLod);
+  const lod = state.dpiInfo?.lod ?? 0;
+  const hasStartupAnim = Boolean(state.startupEffect8071?.supported);
+
+  if (!hasModeStatus && !hasLod && !hasStartupAnim) {
+    panel.innerHTML = `
+      <div class="card">
+        <h3>No Device-Wide Global Settings</h3>
+        <p class="card-sub">
+          This mouse model stores all of its configurable parameters inside its onboard profile slots.
+        </p>
+      </div>
+    `;
+    return;
+  }
+
+  const lfDescriptions = {
+    [MODE_STATUS_LIGHTFORCE.OPTICAL]:
+      "Pure optical laser actuation on primary clicks — lowest click latency, zero mechanical debounce, immune to contact double-clicking.",
+    [MODE_STATUS_LIGHTFORCE.HYBRID]:
+      "Hybrid optical + mechanical power-saving actuation — uses mechanical contact sensing to cut LED draw and extend wireless battery life.",
+  };
+
+  const gsDescriptions = {
+    [MODE_STATUS_GAMING_SURFACE.AUTO]:
+      "Firmware automatically engages high-consistency gaming mousepad tracking during fast motion and optimizes power on standard surfaces.",
+    [MODE_STATUS_GAMING_SURFACE.ON]:
+      "Locks the HERO optical sensor permanently into high-precision Gaming Surface tracking for maximum consistency on gaming pads.",
+    [MODE_STATUS_GAMING_SURFACE.OFF]:
+      "Standard desk/matte surface tracking mode — slightly lower optical power draw for casual or office surfaces.",
+  };
+
+  const lodDescriptions = {
+    1: "Low (~1 mm) — sensor stops tracking immediately on slight lift, ideal for low-DPI FPS mouse resets.",
+    2: "Medium (~2 mm) — balanced factory tracking height for most cloth and hard mousepads.",
+    3: "High (~3 mm) — generous tracking tolerance for thick, textured, or uneven surfaces.",
+  };
+
+  const modeStatusCardHtml = hasModeStatus
+    ? `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>Switches &amp; Surface Tracking</h3>
+            <p class="card-sub">
+              Stored in persistent hardware NVM via <code>0x8090 ModeStatus</code>${helpIcon("HID++ 2.0 feature 0x8090 (ModeStatus): persistent firmware register controlling LIGHTFORCE primary switch actuation (bit 0) and Gaming Surface Mode (bits 1–2). Updated via 4-byte masked writes so unrelated firmware bits stay untouched.", "About 0x8090 ModeStatus")}.
+            </p>
+          </div>
+        </div>
+
+        <div class="stack-md">
+          ${
+            ms.hasLightforce
+              ? `
+                <div class="switch-row">
+                  <div>
+                    <strong>LIGHTFORCE Primary Switches${helpIcon("G502 X wireless mice use hybrid optical-mechanical LMB/RMB switches. Optical mode runs the infrared beam continuously for zero-debounce speed; Hybrid mode uses mechanical contact to gate the optical sensor and save battery.", "About LIGHTFORCE Switch Mode")}</strong>
+                    <div class="global-setting-desc">${esc(
+                      lfDescriptions[ms.lightforce] ?? "Configure primary left/right click switch sensing mode."
+                    )}</div>
+                  </div>
+                  <div class="segmented" role="group" aria-label="LIGHTFORCE Switch Mode">
+                    <button type="button" class="seg-btn btn-sm ${ms.lightforce === MODE_STATUS_LIGHTFORCE.OPTICAL ? "is-active" : ""}" data-global-lightforce="${MODE_STATUS_LIGHTFORCE.OPTICAL}">Optical</button>
+                    <button type="button" class="seg-btn btn-sm ${ms.lightforce === MODE_STATUS_LIGHTFORCE.HYBRID ? "is-active" : ""}" data-global-lightforce="${MODE_STATUS_LIGHTFORCE.HYBRID}">Hybrid</button>
+                  </div>
+                </div>
+              `
+              : ""
+          }
+
+          ${
+            ms.hasGamingSurface
+              ? `
+                <div class="switch-row">
+                  <div>
+                    <strong>Gaming Surface Mode${helpIcon("Tunes the HERO optical sensor's tracking & surface adaptation pipeline. Auto adapts dynamically; On locks maximum tracking consistency for gaming pads; Off prioritizes battery efficiency on standard surfaces.", "About Gaming Surface Mode")}</strong>
+                    <div class="global-setting-desc">${esc(
+                      gsDescriptions[ms.gamingSurface] ?? "Configure HERO optical surface tracking behavior."
+                    )}</div>
+                  </div>
+                  <div class="segmented" role="group" aria-label="Gaming Surface Mode">
+                    <button type="button" class="seg-btn btn-sm ${ms.gamingSurface === MODE_STATUS_GAMING_SURFACE.AUTO ? "is-active" : ""}" data-global-surface="${MODE_STATUS_GAMING_SURFACE.AUTO}">Auto</button>
+                    <button type="button" class="seg-btn btn-sm ${ms.gamingSurface === MODE_STATUS_GAMING_SURFACE.ON ? "is-active" : ""}" data-global-surface="${MODE_STATUS_GAMING_SURFACE.ON}">On</button>
+                    <button type="button" class="seg-btn btn-sm ${ms.gamingSurface === MODE_STATUS_GAMING_SURFACE.OFF ? "is-active" : ""}" data-global-surface="${MODE_STATUS_GAMING_SURFACE.OFF}">Off</button>
+                  </div>
+                </div>
+              `
+              : ""
+          }
+        </div>
+
+        <div class="global-reg-footer">
+          <span>NVM REGISTER · <code>0x8090</code> · status0 <code>0x${ms.status0.toString(16).toUpperCase().padStart(2, "0")}</code> · status1 <code>0x${ms.status1.toString(16).toUpperCase().padStart(2, "0")}</code>${helpIcon("Live read-back of the 2-byte ModeStatus register from the mouse firmware. Writes use a 4-byte bitmask [0x00, value, 0x00, mask] and immediately read back to verify.", "About 0x8090 NVM register")}</span>
+          <span>PERSISTS ACROSS POWER CYCLES</span>
+        </div>
+      </div>
+    `
+    : "";
+
+  const sensorStartupCardHtml =
+    hasLod || hasStartupAnim
+      ? `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>Sensor &amp; Device Behavior</h3>
+            <p class="card-sub">
+              Additional device-wide firmware controls shared across every onboard profile.
+            </p>
+          </div>
+        </div>
+
+        <div class="stack-md">
+          ${
+            hasLod
+              ? `
+                <div class="switch-row">
+                  <div>
+                    <strong>Lift-Off Distance (LOD)${helpIcon("How high you can lift the mouse off the mousepad before the optical sensor stops tracking (Low / Med / High). Reported & set globally via 0x2202 ExtendedAdjustableDpi.", "About Lift-Off Distance")}</strong>
+                    <div class="global-setting-desc">${esc(
+                      lodDescriptions[lod] ?? "Sensor tracking cutoff height controlled via 0x2202."
+                    )}</div>
+                  </div>
+                  <div class="segmented" role="group" aria-label="Lift-Off Distance">
+                    ${[
+                      [1, "Low"],
+                      [2, "Med"],
+                      [3, "High"],
+                    ]
+                      .map(
+                        ([code, lbl]) =>
+                          `<button type="button" class="seg-btn btn-sm ${lod === code ? "is-active" : ""}" data-global-lod="${code}">${lbl}</button>`
+                      )
+                      .join("")}
+                  </div>
+                </div>
+              `
+              : ""
+          }
+
+          ${
+            hasStartupAnim
+              ? `
+                <div class="switch-row">
+                  <div>
+                    <strong>Device Startup Animation (<code>0x8071</code> NvConfig)${helpIcon("Non-volatile device configuration inside HID++ feature 0x8071 (function 3): toggles the wake/power-on LED sweep globally across all profiles without altering saved colors.", "About 0x8071 NvConfig")}</strong>
+                    <div class="global-setting-desc">
+                      Plays the firmware LED sweep when the mouse powers on or wakes from deep sleep.
+                    </div>
+                  </div>
+                  <label class="switch" title="Toggle firmware startup animation">
+                    <input type="checkbox" id="chk-global-startup-anim" ${state.startupEffect8071.enabled ? "checked" : ""} />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+              `
+              : ""
+          }
+        </div>
+      </div>
+    `
+      : "";
+
+  panel.innerHTML = `
+    <div class="stack-lg">
+      <div class="global-scope-strip">
+        <div>
+          <strong>// DEVICE-WIDE SCOPE</strong>
+          These settings are stored in mouse firmware NVM rather than onboard profile sectors — they apply across all profiles and take effect immediately.
+        </div>
+      </div>
+      ${modeStatusCardHtml}
+      ${sensorStartupCardHtml}
+    </div>
+  `;
+
+  // Bind 0x8090 LIGHTFORCE switch mode
+  for (const btn of $$("[data-global-lightforce]", panel)) {
+    btn.onclick = async () => {
+      const nextVal = Number(btn.dataset.globalLightforce);
+      if (state.modeStatus?.lightforce === nextVal) return;
+      const modeLabel = nextVal === MODE_STATUS_LIGHTFORCE.OPTICAL ? "Optical" : "Hybrid";
+      const opLabel = `Set LIGHTFORCE Switch Mode → ${modeLabel}`;
+      const runLightforce = async ({ resuming = false } = {}) => {
+        if (!state.dev || state.busy) return "skipped";
+        if (state.linkLost) {
+          if (!resuming) {
+            recordInterruptedOp({ key: "mode-lightforce", label: opLabel, phase: "queued", run: runLightforce });
+          }
+          return "offline";
+        }
+        setBusy(true, `Setting LIGHTFORCE → ${modeLabel}…`);
+        try {
+          const confirmed = await state.dev.setModeStatus({ lightforce: nextVal });
+          state.modeStatus = confirmed;
+          logAppActivity("modeStatusChanged", { lightforce: confirmed.lightforce, status1: confirmed.status1 });
+          if (!resuming) toast(`LIGHTFORCE Switch Mode set to ${modeLabel} (saved to mouse NVM).`, "success", 2800);
+          return "ok";
+        } catch (err) {
+          if (isLinkOfflineError(err)) {
+            if (resuming) {
+              setLinkLost(true, "interrupted", { silentToast: true });
+            } else {
+              recordInterruptedOp({ key: "mode-lightforce", label: opLabel, phase: "interrupted", run: runLightforce });
+            }
+            return "offline";
+          }
+          toast(`Failed to update LIGHTFORCE mode: ${err.message}`, "error", 5000);
+          return "failed";
+        } finally {
+          setBusy(false);
+          if (state.activeTab === "global") renderGlobalTab($("#tab-panel"));
+        }
+      };
+      await runLightforce();
+    };
+  }
+
+  // Bind 0x8090 Gaming Surface mode
+  for (const btn of $$("[data-global-surface]", panel)) {
+    btn.onclick = async () => {
+      const nextVal = Number(btn.dataset.globalSurface);
+      if (state.modeStatus?.gamingSurface === nextVal) return;
+      const surfLabel =
+        nextVal === MODE_STATUS_GAMING_SURFACE.AUTO
+          ? "Auto"
+          : nextVal === MODE_STATUS_GAMING_SURFACE.ON
+          ? "On"
+          : "Off";
+      const opLabel = `Set Gaming Surface Mode → ${surfLabel}`;
+      const runSurface = async ({ resuming = false } = {}) => {
+        if (!state.dev || state.busy) return "skipped";
+        if (state.linkLost) {
+          if (!resuming) {
+            recordInterruptedOp({ key: "mode-surface", label: opLabel, phase: "queued", run: runSurface });
+          }
+          return "offline";
+        }
+        setBusy(true, `Setting Gaming Surface → ${surfLabel}…`);
+        try {
+          const confirmed = await state.dev.setModeStatus({ gamingSurface: nextVal });
+          state.modeStatus = confirmed;
+          logAppActivity("modeStatusChanged", { gamingSurface: confirmed.gamingSurface, status1: confirmed.status1 });
+          if (!resuming) toast(`Gaming Surface Mode set to ${surfLabel} (saved to mouse NVM).`, "success", 2800);
+          return "ok";
+        } catch (err) {
+          if (isLinkOfflineError(err)) {
+            if (resuming) {
+              setLinkLost(true, "interrupted", { silentToast: true });
+            } else {
+              recordInterruptedOp({ key: "mode-surface", label: opLabel, phase: "interrupted", run: runSurface });
+            }
+            return "offline";
+          }
+          toast(`Failed to update Gaming Surface Mode: ${err.message}`, "error", 5000);
+          return "failed";
+        } finally {
+          setBusy(false);
+          if (state.activeTab === "global") renderGlobalTab($("#tab-panel"));
+        }
+      };
+      await runSurface();
+    };
+  }
+
+  // Bind 0x2202 Lift-Off Distance
+  for (const btn of $$("[data-global-lod]", panel)) {
+    btn.onclick = async () => {
+      const newLod = Number(btn.dataset.globalLod);
+      if (state.dpiInfo?.lod === newLod) return;
+      const lodLabel = btn.textContent;
+      const opLabel = `Set Lift-Off Distance → ${lodLabel}`;
+      const runLod = async ({ resuming = false } = {}) => {
+        if (!state.dev || !state.dpiInfo || state.busy) return "skipped";
+        if (state.linkLost) {
+          if (!resuming) {
+            recordInterruptedOp({ key: "lod", label: opLabel, phase: "queued", run: runLod });
+          }
+          return "offline";
+        }
+        setBusy(true, `Setting LOD → ${lodLabel}…`);
+        try {
+          await state.dev.setLiveDpi(state.dpiInfo.dpiX, { dpiY: state.dpiInfo.dpiY, lod: newLod });
+          state.dpiInfo.lod = newLod;
+          if (!resuming) toast(`Lift-Off Distance set to ${lodLabel}.`, "success", 2400);
+          return "ok";
+        } catch (err) {
+          if (isLinkOfflineError(err)) {
+            if (resuming) {
+              setLinkLost(true, "interrupted", { silentToast: true });
+            } else {
+              recordInterruptedOp({ key: "lod", label: opLabel, phase: "interrupted", run: runLod });
+            }
+            return "offline";
+          }
+          toast(`Failed to set Lift-Off Distance: ${err.message}`, "error", 5000);
+          return "failed";
+        } finally {
+          setBusy(false);
+          if (state.activeTab === "global") renderGlobalTab($("#tab-panel"));
+        }
+      };
+      await runLod();
+    };
+  }
+
+  // Bind 0x8071 Startup Animation toggle
+  const chkStartup = $("#chk-global-startup-anim", panel);
+  if (chkStartup) {
+    chkStartup.onchange = async () => {
+      const want = chkStartup.checked;
+      const opLabel = `${want ? "Enable" : "Disable"} startup animation`;
+      const runStartup = async ({ resuming = false } = {}) => {
+        if (!state.dev || state.busy) return "skipped";
+        if (state.linkLost) {
+          if (!resuming) {
+            recordInterruptedOp({ key: "startup-anim", label: opLabel, phase: "queued", run: runStartup });
+          }
+          return "offline";
+        }
+        setBusy(true, `${want ? "Enabling" : "Disabling"} startup animation…`);
+        try {
+          const res = await state.dev.setStartupEffect8071(want);
+          state.startupEffect8071 = { ...state.startupEffect8071, enabled: res.enabled };
+          if (!resuming) toast(`Startup animation ${res.enabled ? "enabled" : "disabled"} on device.`, "success", 2600);
+          return "ok";
+        } catch (err) {
+          if (isLinkOfflineError(err)) {
+            if (resuming) {
+              setLinkLost(true, "interrupted", { silentToast: true });
+            } else {
+              recordInterruptedOp({ key: "startup-anim", label: opLabel, phase: "interrupted", run: runStartup });
+            }
+            return "offline";
+          }
+          toast(`Could not update startup animation: ${err.message}`, "error", 5000);
+          return "failed";
+        } finally {
+          setBusy(false);
+          if (state.activeTab === "global") renderGlobalTab($("#tab-panel"));
+        }
+      };
+      await runStartup();
+    };
   }
 }
 
@@ -8801,6 +9899,16 @@ function initApp() {
     performUndo();
   });
 
+  const hideOfflineChk = $("#chk-hide-offline-nav");
+  if (hideOfflineChk) {
+    hideOfflineChk.checked = state.hideOfflineNav;
+    hideOfflineChk.onchange = () => {
+      state.hideOfflineNav = hideOfflineChk.checked;
+      saveUserSettings({ hideOfflineNav: state.hideOfflineNav });
+      renderAll();
+    };
+  }
+
   const autoSaveChk = $("#chk-auto-save");
   if (autoSaveChk) {
     autoSaveChk.checked = state.autoSave;
@@ -8935,8 +10043,18 @@ function initApp() {
     stopWakeReconnectListener();
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && state.connected && state.dev?.wireless && !state.simulatedPresetId) {
-      checkDeviceLink({ manual: false });
+    if (document.visibilityState === "visible" && state.connected && !state.simulatedPresetId) {
+      if (state.dev?.wireless) {
+        checkDeviceLink({ manual: false });
+      }
+      if (!state.linkLost && !state.busy) {
+        syncLiveDeviceStatus({ followProfile: true });
+      }
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (state.connected && !state.linkLost && !state.busy && !state.simulatedPresetId) {
+      syncLiveDeviceStatus({ followProfile: true });
     }
   });
 
@@ -8960,46 +10078,162 @@ function initApp() {
 }
 
 function initSoundControls() {
+  const group = $("#sound-control-group");
   const toggleBtn = $("#btn-sound-toggle");
-  const syncToggle = () => {
-    if (!toggleBtn) return;
-    const on = Boolean(state.soundEnabled);
-    toggleBtn.classList.toggle("is-on", on);
-    toggleBtn.classList.toggle("is-muted", !on);
-    toggleBtn.setAttribute("aria-pressed", on ? "true" : "false");
-    toggleBtn.setAttribute("aria-label", on ? "Mute interface sound effects" : "Unmute interface sound effects");
-    toggleBtn.title = on
-      ? "Tactile UI clicks & rail sounds active (click to mute)"
-      : "Interface sound effects muted (click to unmute)";
-    const lbl = $(".sound-toggle-label", toggleBtn);
-    if (lbl) lbl.textContent = on ? "SFX" : "MUTE";
+  const menuBtn = $("#btn-sound-menu");
+  const menu = $("#sound-menu");
+  const menuStateEl = $("#sound-menu-state");
+  const chkHaptics = $("#chk-sound-haptics");
+  const chkConnection = $("#chk-sound-connection");
+
+  const setMenuOpen = (open) => {
+    if (!menu || !menuBtn || !group) return;
+    menu.hidden = !open;
+    group.classList.toggle("is-open", open);
+    menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
   };
 
-  syncToggle();
+  const syncSoundUi = () => {
+    const masterOn = Boolean(state.soundEnabled);
+    const hapticsOn = masterOn && Boolean(state.soundHaptics);
+    const connOn = masterOn && Boolean(state.soundConnection);
+    const anyOn = hapticsOn || connOn;
+    const isPartial = anyOn && !(hapticsOn && connOn);
+
+    sound.setEnabled(masterOn);
+    sound.setHapticsEnabled(Boolean(state.soundHaptics));
+    sound.setConnectionEnabled(Boolean(state.soundConnection));
+
+    if (group) {
+      group.classList.toggle("is-on", anyOn);
+      group.classList.toggle("is-muted", !anyOn);
+      group.classList.toggle("is-partial", isPartial);
+    }
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("is-on", anyOn);
+      toggleBtn.classList.toggle("is-muted", !anyOn);
+      toggleBtn.setAttribute("aria-pressed", anyOn ? "true" : "false");
+      toggleBtn.setAttribute("aria-label", anyOn ? "Mute all sound effects" : "Unmute sound effects");
+      if (!anyOn) {
+        toggleBtn.title = "All sound effects muted (click to unmute)";
+      } else if (hapticsOn && connOn) {
+        toggleBtn.title = "Haptics & Connection chimes active (click to mute all)";
+      } else if (hapticsOn) {
+        toggleBtn.title = "Haptics active · Connection chimes muted (click to mute all)";
+      } else {
+        toggleBtn.title = "Connection chimes active · Haptics muted (click to mute all)";
+      }
+      const lbl = $(".sound-toggle-label", toggleBtn);
+      if (lbl) lbl.textContent = anyOn ? "SFX" : "MUTE";
+    }
+    if (chkHaptics) chkHaptics.checked = hapticsOn;
+    if (chkConnection) chkConnection.checked = connOn;
+    if (menuStateEl) {
+      menuStateEl.textContent = !anyOn
+        ? "MUTED"
+        : hapticsOn && connOn
+        ? "ALL ON"
+        : hapticsOn
+        ? "HAPTICS"
+        : "CHIMES";
+    }
+  };
+
+  syncSoundUi();
 
   if (toggleBtn) {
     toggleBtn.onclick = () => {
-      const next = !state.soundEnabled;
-      state.soundEnabled = next;
-      saveUserSettings({ soundEnabled: next });
+      const anyOn = Boolean(state.soundEnabled) && (Boolean(state.soundHaptics) || Boolean(state.soundConnection));
+      if (anyOn) {
+        sound.playButtonClick("toggleOff", { force: true });
+        state.soundEnabled = false;
+        saveUserSettings({ soundEnabled: false });
+      } else {
+        state.soundEnabled = true;
+        if (!state.soundHaptics && !state.soundConnection) {
+          state.soundHaptics = true;
+          state.soundConnection = true;
+        }
+        saveUserSettings({
+          soundEnabled: state.soundEnabled,
+          soundHaptics: state.soundHaptics,
+          soundConnection: state.soundConnection,
+        });
+        syncSoundUi();
+        sound.playButtonClick("toggleOn", { force: true });
+        return;
+      }
+      syncSoundUi();
+    };
+  }
+
+  if (menuBtn && menu) {
+    menuBtn.onclick = (e) => {
+      e.stopPropagation();
+      setMenuOpen(menu.hidden);
+    };
+
+    document.addEventListener("pointerdown", (e) => {
+      if (!menu.hidden && group && !group.contains(e.target)) {
+        setMenuOpen(false);
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !menu.hidden) {
+        setMenuOpen(false);
+        menuBtn.focus();
+      }
+    });
+  }
+
+  if (chkHaptics) {
+    chkHaptics.onchange = () => {
+      const next = chkHaptics.checked;
       if (next) {
-        sound.setEnabled(true);
+        state.soundEnabled = true;
+        state.soundHaptics = true;
+        saveUserSettings({ soundEnabled: true, soundHaptics: true });
+        syncSoundUi();
         sound.playButtonClick("toggleOn", { force: true });
       } else {
         sound.playButtonClick("toggleOff", { force: true });
-        sound.setEnabled(false);
+        state.soundHaptics = false;
+        if (!state.soundConnection) state.soundEnabled = false;
+        saveUserSettings({ soundEnabled: state.soundEnabled, soundHaptics: false });
+        syncSoundUi();
       }
-      syncToggle();
+    };
+  }
+
+  if (chkConnection) {
+    chkConnection.onchange = () => {
+      const next = chkConnection.checked;
+      if (next) {
+        state.soundEnabled = true;
+        state.soundConnection = true;
+        saveUserSettings({ soundEnabled: true, soundConnection: true });
+        syncSoundUi();
+        sound.playChime("connect", { force: true });
+      } else {
+        if (state.soundEnabled && state.soundHaptics) {
+          sound.playButtonClick("toggleOff");
+        }
+        state.soundConnection = false;
+        if (!state.soundHaptics) state.soundEnabled = false;
+        saveUserSettings({ soundEnabled: state.soundEnabled, soundConnection: false });
+        syncSoundUi();
+      }
     };
   }
 
   const classifyClickable = (target) => {
     if (!target || typeof target.closest !== "function") return null;
-    if (target.closest("input, select, textarea, label.switch, label.chip-toggle")) return null;
+    if (target.closest("input, select, textarea, label.switch, label.chip-toggle, label.sound-menu-row")) return null;
     const el = target.closest('button, [role="button"], .button-row, .swatch, .key-recorder');
     if (!el) return null;
     if (el.id === "btn-sound-toggle") return null;
-    if (el.classList.contains("dpi-handle")) return null;
+    if (el.classList.contains("dpi-handle") || el.classList.contains("dpi-link-btn")) return null;
     if (
       el.disabled ||
       el.getAttribute("aria-disabled") === "true" ||
@@ -9014,7 +10248,7 @@ function initSoundControls() {
       return Number(el.dataset.dpiStep) > 0 ? "stepUp" : "stepDown";
     }
     if (el.classList.contains("btn-primary")) return "primary";
-    if (el.matches(".help-icon, .info-tip, .swatch, .page-btn, .stage-chip, .chip-toggle")) return "subtle";
+    if (el.matches(".help-icon, .info-tip, .swatch, .page-btn, .stage-chip, .chip-toggle, .sound-menu-btn")) return "subtle";
     return "default";
   };
 
@@ -9045,6 +10279,7 @@ function initSoundControls() {
     (e) => {
       const el = e.target;
       if (!el || el.disabled) return;
+      if (el.id === "chk-sound-haptics" || el.id === "chk-sound-connection") return;
       if (el.matches('input[type="checkbox"]')) {
         sound.playButtonClick(el.checked ? "toggleOn" : "toggleOff");
       } else if (el.matches('input[type="radio"], select')) {

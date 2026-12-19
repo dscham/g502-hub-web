@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   computeButtonClickParams,
+  computeChimeParams,
   computeRailTickParams,
   createSoundEngine,
 } from "../src/sound.js";
@@ -187,4 +188,56 @@ test("createSoundEngine respects mute state, passive hover autoplay safety, and 
   assert.equal(engine.playButtonClick("default"), false);
   assert.equal(engine.playRailTick({ t: 0.6, tier: 4, mode: "drag" }), false);
   assert.equal(engine.playButtonClick("toggleOff", { force: true }), true);
+});
+
+test("computeChimeParams and playChime synthesize ascending connect and descending disconnect chimes cleanly", () => {
+  const conn = computeChimeParams("connect");
+  const disc = computeChimeParams("disconnect");
+  assert.equal(conn.notes.length, 3);
+  assert.ok(conn.notes[0].startHz < conn.notes[1].startHz && conn.notes[1].startHz < conn.notes[2].startHz);
+  assert.equal(disc.notes.length, 2);
+  assert.ok(disc.notes[0].startHz > disc.notes[1].startHz);
+  assert.ok(disc.filterHz < conn.filterHz);
+
+  let clock = 500;
+  const { FakeAudioContext, events } = createFakeAudioContext();
+  const engine = createSoundEngine({
+    enabled: true,
+    AudioContextCtor: FakeAudioContext,
+    now: () => clock,
+  });
+
+  // Connect chime plays 3 notes × 2 partials (fundamental + overtone) = 6 oscillators
+  assert.equal(engine.playChime("connect"), true);
+  assert.equal(events.oscillators, 6);
+
+  // Cooldown prevents duplicate rapid chimes within 250 ms
+  clock += 100;
+  assert.equal(engine.playChime("disconnect"), false);
+
+  // After cooldown, disconnect chime plays 2 notes × 2 partials = 4 oscillators
+  clock += 200;
+  assert.equal(engine.playChime("disconnect"), true);
+  assert.equal(events.oscillators, 10);
+
+  // Respects master mute and selective Haptics / Connection channel toggles
+  engine.setEnabled(false);
+  clock += 400;
+  assert.equal(engine.playChime("connect"), false);
+  assert.equal(events.oscillators, 10);
+
+  engine.setEnabled(true);
+  engine.setHapticsEnabled(false);
+  clock += 400;
+  assert.equal(engine.playButtonClick("default"), false);
+  assert.equal(engine.playRailTick({ t: 0.5, tier: 2, mode: "drag" }), false);
+  assert.equal(engine.playChime("connect"), true);
+  assert.equal(events.oscillators, 16);
+
+  engine.setHapticsEnabled(true);
+  engine.setConnectionEnabled(false);
+  clock += 400;
+  assert.equal(engine.playChime("disconnect"), false);
+  assert.equal(engine.playButtonClick("default"), true);
+  assert.equal(events.oscillators, 17);
 });

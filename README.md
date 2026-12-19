@@ -46,7 +46,7 @@ Every Logitech G502 model is supported with full onboard DPI, report rate, 11-bu
 |---|---|---|---|---|---|---|---|---|
 | **G502 X LIGHTSPEED** | `046d:c098` | `046d:409f` | `c547`, `c53a`, `c545`, `c54d`, `c541`, `c543` | HERO 25K / HERO 2 up to 44K (`0x2201` / `0x2202`) | 5 × 255 B (fmt 3 / 10) | G502 X | None *(no RGB hardware)* | `0x1004` Unified |
 | **G502 X** (wired) | `046d:c099` | — *(wired only)* | — *(wired only)* | HERO 25K (`0x2201`) | 5 × 255 B (fmt 4) | G502 X | None *(no RGB hardware)* | Wired |
-| **G502 X PLUS** | `046d:c095` | `046d:4099` | `c547`, `c53a`, `c545`, `c54d`, `c541`, `c543` | HERO 25K / HERO 2 up to 44K (`0x2201` / `0x2202` + LOD) | 5 × 255 B (fmt 5) | G502 X | **`0x8071` Onboard RGB Strip** *(Off, Fixed, Breathing, Cycle, Color Wave, Pulsar Point, Neutron Null, idle timers & startup toggle)* | `0x1004` Unified |
+| **G502 X PLUS** | `046d:c095` | `046d:4099` | `c547`, `c53a`, `c545`, `c54d`, `c541`, `c543` | HERO 25K / HERO 2 up to 44K (`0x2201` / `0x2202` + LOD) | 5 × 255 B (fmt 5 / 10) | G502 X | **`0x8071` Onboard RGB Strip** *(Off, Fixed, Breathing, Cycle, Color Wave, Pulsar Point, Neutron Null, idle timers & startup toggle)* | `0x1004` Unified |
 | **G502 LIGHTSPEED** | `046d:c08d` | `046d:407f` | `c539`, `c53a`, `c53f` | HERO 25K (`0x2201`) | 5 × 255 B (fmt 3) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | `0x1001` Voltage |
 | **G502 HERO** | `046d:c08b` | — *(wired only)* | — *(wired only)* | HERO 25K (`0x2201`) | 5 × 255 B (fmt 2) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | Wired |
 | **G502 Proteus Spectrum** | `046d:c332` | — *(wired only)* | — *(wired only)* | PMW3366 12K (`0x2201`) | 3 × 256 B (fmt 2) | HERO | **`0x8070` 2-Zone RGB** *(DPI Lights + G Logo)* | Wired |
@@ -112,10 +112,11 @@ Unplug and replug the mouse or receiver after reloading udev rules.
 ## Protocol & Safety Highlights
 
 - **WebHID HID++ 2.0 Framing (`src/hidpp.js`)**: Sends exact 6-byte (`0x10`) and 19-byte (`0x11`) payloads (without the `reportId` byte) via `device.sendReport(reportId, payload)`, decodes `inputreport` without the `reportId` byte, and rotates software IDs across `FREE_SW_IDS` per request (keeping the same ID across retries, matching `g502-hub` PR #26).
-- **Dual Sensor & Report Rate Support (`src/device.js`)**:
+- **Dual Sensor, Report Rate & Global Hardware Controls (`src/device.js`)**:
   - Legacy `0x2201` AdjustableDpi + `0x8060` AdjustableReportRate
-  - Modern `0x2202` ExtendedAdjustableDpi (multi-page split-BE16 piecewise ranges up to 44,000 DPI, separate X/Y reading, and Lift-Off Distance preservation) + `0x8061` ExtendedAdjustableReportRate
-  - Onboard profile formats `1–5` and `10` (`0x0A`)
+  - Modern `0x2202` ExtendedAdjustableDpi (multi-page split-BE16 piecewise ranges up to 44,000 DPI, independent X/Y DPI, and Lift-Off Distance) + `0x8061` ExtendedAdjustableReportRate
+  - Onboard profile formats `1–5` and `10` (`0x0A`), including Format 10 independent X/Y DPI (`0x56–0x5F`) with interactive **Dual Linked X/Y Vernier Rails** (click couplers or per-stage toggles to split or re-link axes)
+  - Dedicated **Global** tab (`06 Global`, shown when supported) for device-wide NVM hardware settings: `0x8090 ModeStatus` (**LIGHTFORCE Optical / Hybrid** switch mode & **Gaming Surface Mode** Auto / On / Off via safe 4-byte masked writes), `0x2202` **Lift-Off Distance**, and `0x8071` **Startup Lighting Animation**
 - **Complete Lighting Stack (`0x8070`, `0x8071`, `0x1300`)**:
   - **`0x8070` ColorLedEffects** (G502 HERO, LIGHTSPEED, Proteus Spectrum): 2-zone RGB (DPI Lights + G Logo) with sync toggle, Off / Fixed / Breathing / Color Cycle, and volatile RAM live preview.
   - **`0x8071` RgbEffects + Onboard Format 5** (G502 X PLUS): Built-in onboard 8-LED strip effects saved directly to flash (Off, Fixed, Breathing, Color Cycle, Color Wave Horizontal / Reverse, Pulsar Point), inactivity lighting (Dim Active, Neutron Null, Breathing, Off) + dim/sleep timers (bytes `28–31`), and device-wide `0x8071` NvConfig startup animation toggle — persisting over LIGHTSPEED with zero background software while preserving any stored custom animation slots (`0x0C`).
@@ -131,7 +132,7 @@ Unplug and replug the mouse or receiver after reloading udev rules.
   - Always-on HID++ 2.0 event listener updates the active profile, live DPI stage, and battery indicator immediately whenever you press hardware DPI or profile-cycle buttons on the mouse.
   - Accurate battery telemetry across both `0x1004` UnifiedBattery and `0x1001` BatteryVoltage (13-point non-linear Li-Po discharge curve with raw `mV` telemetry).
   - Debounced Auto-Save (enabled by default, toggleable) writes verified edits straight to onboard flash; `Ctrl+Z` / `⌘+Z` (and the topbar Undo button) step back across up to 25 session flash writes.
-  - Optional Web Audio API synthesized tactile click & stepped DPI rail sound effects with a persisted topbar `SFX` / `MUTE` toggle.
+  - Optional Web Audio API synthesized tactile click, stepped DPI rail ticks, and connect/disconnect chimes with a persisted split topbar `SFX` toggle & channel dropdown (`Haptics` / `Connection`).
 - **Flash Safety, Page-Load Backups & Granular Revert (`src/backups.js`)**:
   - Strict denylist blocks all hidden engineering & DFU features (`0x00C0–0x00C3`, `0x00D0`, `0x18xx`, `0x1Exx`).
   - Byte-exact read-modify-write preserves all unknown/firmware bytes verbatim.
@@ -147,7 +148,7 @@ Unplug and replug the mouse or receiver after reloading udev rules.
 |---|---|---|
 | Operating systems | **Linux, Windows & macOS** (Chromium WebHID) | Linux only (`/dev/hidraw`) |
 | Install footprint | Zero install (static files in browser) | Python + PySide6 desktop app |
-| Sensitivity, horizontal slider-sorted DPI stages (up to 44K), Polling, Angle Snapping, LOD | Yes | Yes |
+| Sensitivity, dual linked X/Y DPI stages (up to 44K), Polling, Angle Snapping, LOD & `0x8090` Global NVM (LIGHTFORCE / Gaming Surface) | Yes | Yes (without `0x8090`) |
 | 11-button Normal & G-Shift remapping on real mouse product photos | Yes | Yes |
 | Onboard hardware macros (`macroFormat 1`, single-shot, zero background software) | Yes | Yes |
 | `0x8070` 2-Zone RGB Lighting (HERO / LIGHTSPEED / Proteus Spectrum) | Yes | Yes |
@@ -185,7 +186,7 @@ This project was built using **Antigravity** (Google DeepMind's agentic AI codin
 
 A huge thank you to **Ahmed Saad** ([Ahmedxsaad/g502-hub](https://github.com/Ahmedxsaad/g502-hub)) for building the original **G502 Hub** and documenting the G502 HID++ 2.0 wire protocol, hardware quirks, button layouts, photo hotspot geometry, safety rules, and udev rules that this browser rewrite is ported from.
 
-As with the original `g502-hub`, this project also stands on the shoulders of the open-source Logitech reverse-engineering community: [CharlExMachina/LibreHub](https://github.com/CharlExMachina/LibreHub) (for the G502 X PLUS `0x8071` / format-5 G HUB protocol map), [g502-hub #30](https://github.com/Ahmedxsaad/g502-hub/issues/30), [libratbag](https://github.com/libratbag/libratbag), [Solaar](https://github.com/pwr-Solaar/Solaar), [cvuchener/hidpp](https://github.com/cvuchener/hidpp), [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), [OpenLogi](https://github.com/AprilNEA/OpenLogi), [omalogi](https://github.com/elberacasa/omalogi), and the Linux kernel's `hid-logitech-hidpp` driver.
+As with the original `g502-hub`, this project also stands on the shoulders of the open-source Logitech reverse-engineering community: [OpenMouse-Project/mouse-protocol](https://github.com/OpenMouse-Project/mouse-protocol) (for documenting Format 10 independent X/Y DPI at `0x56–0x5F` in [#463](https://github.com/OpenMouse-Project/mouse-protocol/issues/463) and `0x8090 ModeStatus`), [CharlExMachina/LibreHub](https://github.com/CharlExMachina/LibreHub) (for the G502 X PLUS `0x8071` / format-5 G HUB protocol map), [g502-hub #30](https://github.com/Ahmedxsaad/g502-hub/issues/30), [libratbag](https://github.com/libratbag/libratbag), [Solaar](https://github.com/pwr-Solaar/Solaar), [cvuchener/hidpp](https://github.com/cvuchener/hidpp), [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), [OpenLogi](https://github.com/AprilNEA/OpenLogi), [omalogi](https://github.com/elberacasa/omalogi), and the Linux kernel's `hid-logitech-hidpp` driver. Thanks also to `u/PIume` on Reddit for reporting and helping diagnose the Format 10 X/Y DPI firmware interaction!
 
 ### Mouse Product Photos
 

@@ -61,6 +61,7 @@ test("buildHardwareSnapshot captures live X/Y DPI, onboard rawHex, profile heade
   assert.equal(snap.live.dpiInfo.segments.length, 9);
   assert.equal(snap.profileSummaries.length, 5);
   assert.equal(snap.profileSummaries[0].crcOk, true);
+  assert.deepEqual(snap.profileSummaries[0].dpiY, [800, 1200, 1600, 2400, 3200]);
   assert.equal(snap.profileSummaries[0].headerBytes13to31Hex.split(" ").length, 19);
   assert.ok(snap.sectors["0x0000"]);
   assert.ok(snap.sectors["0x0001"]);

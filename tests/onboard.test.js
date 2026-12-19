@@ -500,3 +500,73 @@ test("G502 X PLUS format-5 lighting codecs match real G HUB captures byte-for-by
   assert.equal(customEff.slot, 2);
   assert.equal(bytesToHex(customEff.encode()), "0c02000000010020640000");
 });
+
+test("Real Format 10 (0x0A) G502 X PLUS sector decodes/encodes independent X/Y DPI at 0x56–0x5F byte-exact (OpenMouse #463)", () => {
+  // Real hardware-tested CRC-valid Format 10 dump from OpenMouse-Project/mouse-protocol#463 (u/PIume / blnwe):
+  // Stage 2 active: X=1500 (dc 05 at 0x05), Y=1200 (b0 04 at 0x58); unused stages have X=0 and leftover Y=[800, 1600, 2400, 3200]
+  const fmt10Hex =
+    "0101010000dc05000000000000ffffff" +
+    "ff01ffff0303ffffffffffff3c002c01" +
+    "80010001800100028001000480010008" +
+    "80010020800100109001000090020000" +
+    "8000ffff8001008080010040ffffffff" +
+    "ffffffffffff2003b00440066009800c" +
+    "ff".repeat(112) +
+    "000000000000000000000001ffffff02" +
+    "00000000000010000000000000206400" +
+    "000000000000000000000000025d81";
+  const raw = hexToBytes(fmt10Hex);
+  assert.equal(raw.length, 255);
+  assert.equal(crcOk(raw), true);
+
+  const p = Profile.decode(raw, { layout8071: true, profileFormat: 10 });
+  assert.equal(p.hasSeparateDpiY, true);
+  assert.deepEqual(p.dpi, [0, 1500, 0, 0, 0]);
+  assert.deepEqual(p.dpiY, [800, 1200, 1600, 2400, 3200]);
+  assert.equal(p.effectiveDpiY(1), 1200);
+  assert.equal(p.isDpiSplit(1), true);
+  assert.deepEqual(p.dpiLevels(), [{ slot: 1, dpi: 1500, dpiY: 1200 }]);
+  assert.equal(p.getActive8071Led().effect, 0x01); // Fixed white (#ffffff)
+  assert.equal(p.getActive8071Led().hexColor, "#ffffff");
+
+  // Untouched round-trip MUST be 100% byte-for-byte identical (never clobbering 0x54..0x5F with button slots 13..15)
+  assert.equal(bytesEqual(p.encode(), raw), true);
+
+  // Linked edit on stage 2 (1600 DPI) updates BOTH X (0x05..0x06) AND Y (0x58..0x59) without touching other bytes
+  const linked = p.clone();
+  linked.setStageDpi(1, 1600);
+  const linkedBytes = linked.encode();
+  assert.equal(crcOk(linkedBytes), true);
+  const linkedDecoded = Profile.decode(linkedBytes, { layout8071: true, profileFormat: 10 });
+  assert.equal(linkedDecoded.dpi[1], 1600);
+  assert.equal(linkedDecoded.effectiveDpiY(1), 1600);
+  assert.equal(linkedDecoded.isDpiSplit(1), false);
+  // Check exact mutated offsets: ONLY 0x05..0x06 (X stage 2), 0x58..0x59 (Y stage 2), and 0xFD..0xFE (CRC)
+  const changedOffsets = [];
+  for (let i = 0; i < 255; i++) {
+    if (linkedBytes[i] !== raw[i]) changedOffsets.push(i);
+  }
+  assert.deepEqual(changedOffsets, [5, 6, 88, 89, 253, 254]);
+
+  // Split edit on stage 2 (X=1800, Y=900) + .g502profile export/import round-trip
+  const split = p.clone();
+  split.setStageDpi(1, 1800, 900);
+  const exported = exportSingleProfile(split, "046d:c095");
+  const parsedExport = JSON.parse(exported);
+  assert.deepEqual(parsedExport.summary.dpi, [1800]);
+  assert.deepEqual(parsedExport.summary.dpi_y, [900]);
+  const { profile: imported } = importSingleProfile(exported, "046d:c095", 255, {
+    layout8071: true,
+    profileFormat: 10,
+  });
+  assert.equal(imported.hasSeparateDpiY, true);
+  assert.equal(imported.dpi[1], 1800);
+  assert.equal(imported.effectiveDpiY(1), 900);
+  assert.equal(imported.isDpiSplit(1), true);
+
+  // Re-enabling a disabled stage (stage 3, which had stale Y=2400) linked to 2000 syncs Y=2000 too
+  split.setStageDpi(3, 2000);
+  assert.equal(split.dpi[3], 2000);
+  assert.equal(split.effectiveDpiY(3), 2000);
+  assert.equal(split.isDpiSplit(3), false);
+});

@@ -23,6 +23,7 @@ import {
   bytesEqual,
   bytesToHex,
   crcOk,
+  detectFormat10Sector,
   parseBackupDocument,
 } from "./onboard.js";
 
@@ -39,6 +40,7 @@ export const VALID_TABS = Object.freeze([
   "macros",
   "lighting",
   "profiles",
+  "global",
   "changes",
   "backups",
   "diagnostics",
@@ -54,7 +56,13 @@ function defaultStorage() {
 }
 
 export function loadUserSettings(storage = defaultStorage()) {
-  const defaults = { autoSave: true, soundEnabled: true };
+  const defaults = {
+    autoSave: true,
+    soundEnabled: true,
+    soundHaptics: true,
+    soundConnection: true,
+    hideOfflineNav: true,
+  };
   if (!storage) return defaults;
   try {
     const raw = storage.getItem(SETTINGS_STORAGE_KEY);
@@ -63,6 +71,9 @@ export function loadUserSettings(storage = defaultStorage()) {
     return {
       autoSave: typeof parsed?.autoSave === "boolean" ? parsed.autoSave : true,
       soundEnabled: typeof parsed?.soundEnabled === "boolean" ? parsed.soundEnabled : true,
+      soundHaptics: typeof parsed?.soundHaptics === "boolean" ? parsed.soundHaptics : true,
+      soundConnection: typeof parsed?.soundConnection === "boolean" ? parsed.soundConnection : true,
+      hideOfflineNav: typeof parsed?.hideOfflineNav === "boolean" ? parsed.hideOfflineNav : true,
     };
   } catch {
     return defaults;
@@ -200,8 +211,13 @@ export function summarizeBackupDocument(rawDoc) {
     }
 
     const activeBytes = parsed.sectors.get(activeSector) ?? parsed.sectors.get(1);
-    const activeProfile = activeBytes ? Profile.decode(activeBytes) : null;
+    const activeProfile = activeBytes
+      ? Profile.decode(activeBytes, { profileFormat: detectFormat10Sector(activeBytes) ? 10 : null })
+      : null;
     const dpis = activeProfile ? activeProfile.dpiLevels().map((l) => l.dpi) : [];
+    const dpiLabels = activeProfile
+      ? activeProfile.dpiLevels().map((l) => (l.dpiY !== l.dpi ? `${l.dpi}×${l.dpiY}` : String(l.dpi)))
+      : [];
     const hz = activeProfile ? activeProfile.reportRateHz : null;
     const activeName = activeProfile?.label || `Slot ${activeSlot}`;
 
@@ -213,7 +229,7 @@ export function summarizeBackupDocument(rawDoc) {
       if (enabledCount !== null) parts.push(`${enabledCount}/${dir.entries.length} enabled`);
     }
     if (hz) parts.push(`${hz} Hz`);
-    if (dpis.length > 0) parts.push(`DPI ${dpis.join("/")}`);
+    if (dpiLabels.length > 0) parts.push(`DPI ${dpiLabels.join("/")}`);
 
     return {
       text: parts.join(" · ") || `${userSectorCount} user + ${romSectorCount} ROM sectors`,
@@ -280,6 +296,9 @@ function applyKnownProfileFields(target, source) {
   target.defaultDpiIndex = source.defaultDpiIndex;
   target.shiftDpiIndex = source.shiftDpiIndex;
   target.dpi = [...source.dpi];
+  if (target.hasSeparateDpiY && source.hasSeparateDpiY && Array.isArray(source.dpiY)) {
+    target.dpiY = [...source.dpiY];
+  }
   target.color = [...source.color];
   target.buttons = [...source.buttons];
   target.gshift = [...source.gshift];
@@ -292,6 +311,12 @@ function formatDpiVal(v) {
   return v && v !== 0xffff ? `${v} DPI` : "Off";
 }
 
+function formatDpiStagePair(x, y, hasSeparateY = false) {
+  if (!x || x === 0xffff) return "Off";
+  if (hasSeparateY && y && y !== 0xffff && y !== x) return `${x}×${y} DPI`;
+  return `${x} DPI`;
+}
+
 /**
  * Compute structured, individually-revertible field-level changes from `baselineDoc` to `currentDoc`.
  *
@@ -299,7 +324,11 @@ function formatDpiVal(v) {
  * `fieldLabel`, `beforeText`, `afterText`, `description`), and the exact revert metadata
  * (`sector`, `slot`, `kind`, `index`) consumed by `computeSelectiveRevertSectors`.
  */
-export function computeDetailedChanges(baselineDoc, currentDoc, { deviceId = null, positions = null } = {}) {
+export function computeDetailedChanges(
+  baselineDoc,
+  currentDoc,
+  { deviceId = null, positions = null, profileFormat = null } = {}
+) {
   try {
     const a = parseBackupDocument(baselineDoc);
     const b = parseBackupDocument(currentDoc);
@@ -517,8 +546,10 @@ export function computeDetailedChanges(baselineDoc, currentDoc, { deviceId = nul
       }
 
       const layout8071 = isRgb8071Device(deviceId, b.name || a.name);
-      const pa = Profile.decode(rawA, { layout8071 });
-      const pb = Profile.decode(rawB, { layout8071 });
+      const sectorFmt =
+        profileFormat ?? (detectFormat10Sector(rawA) || detectFormat10Sector(rawB) ? 10 : null);
+      const pa = Profile.decode(rawA, { layout8071, profileFormat: sectorFmt });
+      const pb = Profile.decode(rawB, { layout8071, profileFormat: sectorFmt });
       const scopeLabel = pb.label ? `${slotTag} · ${pb.label}` : pa.label ? `${slotTag} · ${pa.label}` : slotTag;
 
       if ((pa.name ?? null) !== (pb.name ?? null)) {
@@ -608,17 +639,22 @@ export function computeDetailedChanges(baselineDoc, currentDoc, { deviceId = nul
       for (let i = 0; i < 5; i++) {
         const da = pa.dpi[i] && pa.dpi[i] !== 0xffff ? pa.dpi[i] : 0;
         const db = pb.dpi[i] && pb.dpi[i] !== 0xffff ? pb.dpi[i] : 0;
-        if (da !== db) {
+        const daY = pa.effectiveDpiY(i);
+        const dbY = pb.effectiveDpiY(i);
+        if (da !== db || (pa.hasSeparateDpiY && daY !== dbY)) {
+          const anySplit = pa.hasSeparateDpiY && ((da && daY !== da) || (db && dbY !== db));
+          const shortBefore = da ? (pa.hasSeparateDpiY && daY !== da ? `${da}×${daY}` : String(da)) : "Off";
+          const shortAfter = db ? (pb.hasSeparateDpiY && dbY !== db ? `${db}×${dbY}` : String(db)) : "Off";
           items.push({
             id: `sec:${sector}:dpi:${i}`,
             sector,
             slot,
             scopeLabel,
             category: "DPI",
-            fieldLabel: `DPI Stage ${i + 1}`,
-            beforeText: formatDpiVal(pa.dpi[i]),
-            afterText: formatDpiVal(pb.dpi[i]),
-            description: `${slotTag} · DPI S${i + 1}: ${da || "Off"} → ${db || "Off"}`,
+            fieldLabel: anySplit ? `DPI Stage ${i + 1} (X/Y)` : `DPI Stage ${i + 1}`,
+            beforeText: formatDpiStagePair(da, daY, pa.hasSeparateDpiY),
+            afterText: formatDpiStagePair(db, dbY, pb.hasSeparateDpiY),
+            description: `${slotTag} · DPI S${i + 1}: ${shortBefore} → ${shortAfter}`,
             kind: "dpi_stage",
             index: i,
           });
@@ -879,7 +915,12 @@ export function diffBackupDocuments(beforeDoc, afterDoc, opts = {}) {
  * Returns `{ sectorsToWrite: Array<{ sector, data, allowBadCrc }>, revertedCount }`
  * ordered with profile sectors FIRST and directory `0x0000` LAST.
  */
-export function computeSelectiveRevertSectors(baselineDoc, currentDoc, selectedItems) {
+export function computeSelectiveRevertSectors(
+  baselineDoc,
+  currentDoc,
+  selectedItems,
+  { deviceId = null, profileFormat = null } = {}
+) {
   const list = Array.isArray(selectedItems) ? selectedItems : [];
   if (list.length === 0) {
     return { sectorsToWrite: [], revertedCount: 0 };
@@ -986,8 +1027,11 @@ export function computeSelectiveRevertSectors(baselineDoc, currentDoc, selectedI
       continue;
     }
 
-    const baseProfile = Profile.decode(baseBytes);
-    const curProfile = Profile.decode(curBytes);
+    const layout8071 = isRgb8071Device(deviceId, cur.name || base.name);
+    const sectorFmt =
+      profileFormat ?? (detectFormat10Sector(baseBytes) || detectFormat10Sector(curBytes) ? 10 : null);
+    const baseProfile = Profile.decode(baseBytes, { layout8071, profileFormat: sectorFmt });
+    const curProfile = Profile.decode(curBytes, { layout8071, profileFormat: sectorFmt });
     const revertRawOther = items.some((it) => it.kind === "raw_sector_other");
 
     // Start from baseline raw bytes if reverting unknown bytes (keeping current known fields),
@@ -1019,6 +1063,9 @@ export function computeSelectiveRevertSectors(baselineDoc, currentDoc, selectedI
         case "dpi_stage":
           if (Number.isInteger(it.index) && it.index >= 0 && it.index < 5) {
             target.dpi[it.index] = baseProfile.dpi[it.index];
+            if (target.hasSeparateDpiY && Array.isArray(target.dpiY) && Array.isArray(baseProfile.dpiY)) {
+              target.dpiY[it.index] = baseProfile.dpiY[it.index];
+            }
           }
           break;
         case "button":

@@ -146,7 +146,7 @@ export const ALL_MODELS = Object.freeze([
     lightingFeature: 0x8071,
     lightingSummary: "0x8071 Onboard RGB Strip + Timers",
     sensorSummary: "HERO 25K/2 up to 44K (0x2201/0x2202)",
-    profilesSummary: "5 × 255 B (fmt 5)",
+    profilesSummary: "5 × 255 B (fmt 5 / 10)",
     batterySummary: "0x1004 Unified",
     cable: [0xc095],
     nodes: [0x4099],
@@ -252,6 +252,7 @@ export const FEATURES = Object.freeze({
   COLOR_LED_EFFECTS: 0x8070,
   RGB_EFFECTS: 0x8071,
   PER_KEY_LIGHTING_V2: 0x8081,
+  MODE_STATUS: 0x8090,
   ONBOARD_PROFILES: 0x8100,
   BUTTON_SPY: 0x8110,
 });

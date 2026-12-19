@@ -241,22 +241,100 @@ export function computeButtonClickParams(kind = "default", { rand = Math.random 
 }
 
 /**
+ * Pure acoustic parameter calculator for device connect / disconnect chimes.
+ * Connect: airy ascending fifth + octave (D5 -> A5 -> D6).
+ * Disconnect: muted descending fifth power-down pulse (E5 -> A4) for the delayed offline warning banner.
+ */
+export function computeChimeParams(kind = "connect") {
+  if (kind === "disconnect") {
+    return {
+      kind: "disconnect",
+      filterHz: 2200,
+      notes: [
+        {
+          delaySec: 0,
+          type: "sine",
+          startHz: 659.25,
+          endHz: 652.0,
+          gain: 0.072,
+          attackSec: 0.006,
+          durSec: 0.17,
+          overtone: { type: "triangle", mul: 0.5, gain: 0.018 },
+        },
+        {
+          delaySec: 0.115,
+          type: "sine",
+          startHz: 440.0,
+          endHz: 428.0,
+          gain: 0.082,
+          attackSec: 0.008,
+          durSec: 0.29,
+          overtone: { type: "triangle", mul: 0.5, gain: 0.022 },
+        },
+      ],
+    };
+  }
+
+  return {
+    kind: "connect",
+    filterHz: 3800,
+    notes: [
+      {
+        delaySec: 0,
+        type: "sine",
+        startHz: 587.33,
+        endHz: 587.33,
+        gain: 0.08,
+        attackSec: 0.004,
+        durSec: 0.19,
+        overtone: { type: "sine", mul: 2, gain: 0.02 },
+      },
+      {
+        delaySec: 0.068,
+        type: "sine",
+        startHz: 880.0,
+        endHz: 880.0,
+        gain: 0.09,
+        attackSec: 0.004,
+        durSec: 0.22,
+        overtone: { type: "sine", mul: 2, gain: 0.022 },
+      },
+      {
+        delaySec: 0.136,
+        type: "sine",
+        startHz: 1174.66,
+        endHz: 1174.66,
+        gain: 0.072,
+        attackSec: 0.005,
+        durSec: 0.32,
+        overtone: { type: "triangle", mul: 2, gain: 0.014 },
+      },
+    ],
+  };
+}
+
+/**
  * Create a self-contained Web Audio tactile sound engine.
  */
 export function createSoundEngine({
   enabled = true,
+  hapticsEnabled = true,
+  connectionEnabled = true,
   AudioContextCtor = null,
   now = () => (typeof performance !== "undefined" ? performance.now() : Date.now()),
   rand = Math.random,
   masterVolume = 0.85,
 } = {}) {
   let isEnabled = Boolean(enabled);
+  let isHapticsEnabled = Boolean(hapticsEnabled);
+  let isConnectionEnabled = Boolean(connectionEnabled);
   let ctx = null;
   let bus = null;
   let noiseBuffer = null;
   let lastRailDragAt = -Infinity;
   let lastRailHoverAt = -Infinity;
   let lastButtonAt = -Infinity;
+  let lastChimeAt = -Infinity;
 
   const resolveAudioContextCtor = () => {
     if (AudioContextCtor) return AudioContextCtor;
@@ -373,12 +451,12 @@ export function createSoundEngine({
   };
 
   const unlock = () => {
-    if (!isEnabled) return false;
+    if (!isEnabled || (!isHapticsEnabled && !isConnectionEnabled)) return false;
     return Boolean(ensureContext({ allowCreate: true }));
   };
 
   const playRailTick = ({ t = 0.5, tier = 0, mode = "drag" } = {}) => {
-    if (!isEnabled) return false;
+    if (!isEnabled || !isHapticsEnabled) return false;
 
     const ts = now();
     if (mode === "hover") {
@@ -441,7 +519,7 @@ export function createSoundEngine({
   };
 
   const playButtonClick = (kind = "default", { force = false } = {}) => {
-    if (!isEnabled && !force) return false;
+    if ((!isEnabled || !isHapticsEnabled) && !force) return false;
     const ts = now();
     if (!force && ts - lastButtonAt < 22) return false;
     lastButtonAt = ts;
@@ -470,6 +548,87 @@ export function createSoundEngine({
     return true;
   };
 
+  const scheduleChimeSequence = (audioCtx, params) => {
+    if (!bus) return;
+    const nyquist = (audioCtx.sampleRate || 48000) * 0.45;
+    const tBase = audioCtx.currentTime;
+
+    const lp = audioCtx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.setValueAtTime(clamp(params.filterHz ?? 3600, 600, nyquist), tBase);
+    lp.Q.setValueAtTime(0.7, tBase);
+    lp.connect(bus);
+
+    const schedulePartial = (t0, { type, startHz, endHz, gain, attackSec, durSec }) => {
+      const osc = audioCtx.createOscillator();
+      osc.type = type || "sine";
+      osc.frequency.setValueAtTime(clamp(startHz, 80, nyquist), t0);
+      if (endHz && Math.abs(endHz - startHz) > 0.1) {
+        osc.frequency.exponentialRampToValueAtTime(clamp(endHz, 80, nyquist), t0 + durSec);
+      }
+
+      const g = audioCtx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(Math.max(0.0002, gain), t0 + attackSec);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + durSec);
+
+      osc.connect(g);
+      g.connect(lp);
+      osc.start(t0);
+      osc.stop(t0 + durSec + 0.01);
+    };
+
+    for (const note of params.notes) {
+      const t0 = tBase + note.delaySec;
+      schedulePartial(t0, note);
+      if (note.overtone) {
+        schedulePartial(t0, {
+          type: note.overtone.type,
+          startHz: note.startHz * note.overtone.mul,
+          endHz: (note.endHz ?? note.startHz) * note.overtone.mul,
+          gain: note.overtone.gain,
+          attackSec: note.attackSec,
+          durSec: note.durSec * 0.85,
+        });
+      }
+    }
+  };
+
+  const playChime = (kind = "connect", { force = false } = {}) => {
+    if ((!isEnabled || !isConnectionEnabled) && !force) return false;
+    const ts = now();
+    if (!force && ts - lastChimeAt < 250) return false;
+
+    const audioCtx = ensureContext({ allowCreate: true });
+    if (!audioCtx) return false;
+
+    const params = computeChimeParams(kind);
+    if (audioCtx.state === "running") {
+      lastChimeAt = ts;
+      scheduleChimeSequence(audioCtx, params);
+      return true;
+    }
+
+    // If AudioContext is waking up from a recent gesture, allow a short 350 ms window
+    // so auto-connect chimes never fire unexpectedly minutes later on an unrelated click.
+    if (typeof audioCtx.resume === "function") {
+      try {
+        const p = audioCtx.resume();
+        if (p && typeof p.then === "function") {
+          p.then(() => {
+            if (((!isEnabled || !isConnectionEnabled) && !force) || audioCtx.state !== "running") return;
+            if (now() - ts > 350) return;
+            lastChimeAt = now();
+            scheduleChimeSequence(audioCtx, params);
+          }).catch(() => {});
+        }
+      } catch {
+        // ignore autoplay restrictions
+      }
+    }
+    return false;
+  };
+
   return {
     get enabled() {
       return isEnabled;
@@ -477,8 +636,21 @@ export function createSoundEngine({
     setEnabled(next) {
       isEnabled = Boolean(next);
     },
+    get hapticsEnabled() {
+      return isHapticsEnabled;
+    },
+    setHapticsEnabled(next) {
+      isHapticsEnabled = Boolean(next);
+    },
+    get connectionEnabled() {
+      return isConnectionEnabled;
+    },
+    setConnectionEnabled(next) {
+      isConnectionEnabled = Boolean(next);
+    },
     unlock,
     playRailTick,
     playButtonClick,
+    playChime,
   };
 }

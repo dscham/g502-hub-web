@@ -7,6 +7,7 @@
  * known fields back on top of raw, so unknown/firmware-specific bytes survive untouched.
  */
 
+import { APP_VERSION } from "./config.js";
 import {
   CONSUMER_LABELS,
   comboName,
@@ -17,11 +18,28 @@ import {
 } from "./constants.js";
 
 export const BUTTON_SLOTS = 16;
+export const FORMAT_10_BUTTON_SLOTS = 13;
+export const FORMAT_10_DPI_Y_OFFSET = 0x56; // 86..95: 5 × u16LE Y-axis DPI on Format 10 (0x0A)
 export const LED_BLOCK = 11;
 export const NAME_UNITS = 24; // UTF-16LE code units (48 bytes)
 export const ROM_BASE = 0x0100;
 export const GHUB_DEFAULT_NAME = "PROFILE_NAME_DEFAULT";
 export const SUPPORTED_PROFILE_FORMATS = new Set([1, 2, 3, 4, 5, 10]);
+
+/**
+ * Heuristic check for Format 10 (0x0A) sectors when `profileFormat` is not explicitly provided:
+ * Format 10 leaves bytes 0x54..0x55 as 0xFF padding and stores 5 × u16LE Y-axis DPI values
+ * at 0x56..0x5F (bytes 86..95), whereas formats 1-5 treat 0x54..0x5F as unused button slots 13..15.
+ */
+export function detectFormat10Sector(sectorData) {
+  const data = sectorData instanceof Uint8Array ? sectorData : new Uint8Array(sectorData);
+  if (data.length < FORMAT_10_DPI_Y_OFFSET + 10) return false;
+  if (data[84] !== 0xff || data[85] !== 0xff) return false;
+  for (let i = FORMAT_10_DPI_Y_OFFSET; i < FORMAT_10_DPI_Y_OFFSET + 10; i++) {
+    if (data[i] !== 0xff) return true;
+  }
+  return false;
+}
 
 // ---------------------------------------------------------------- Byte helpers
 
@@ -715,6 +733,7 @@ export class Profile {
     defaultDpiIndex,
     shiftDpiIndex,
     dpi,
+    dpiY = null,
     color,
     angleSnapping,
     dimAfterSeconds = null,
@@ -726,12 +745,14 @@ export class Profile {
     altLeds,
     ledFlags = 0xff,
     layout8071 = false,
+    profileFormat = null,
     raw,
   }) {
     this.reportIntervalMs = reportIntervalMs;
     this.defaultDpiIndex = defaultDpiIndex;
     this.shiftDpiIndex = shiftDpiIndex;
     this.dpi = [...dpi];
+    this.dpiY = Array.isArray(dpiY) ? [...dpiY] : null;
     this.color = [...color];
     this.angleSnapping = angleSnapping;
     this.dimAfterSeconds = dimAfterSeconds;
@@ -743,23 +764,78 @@ export class Profile {
     this.altLeds = [...altLeds];
     this.ledFlags = ledFlags & 0xff;
     this.layout8071 = Boolean(layout8071);
+    this.profileFormat = profileFormat ?? null;
     this.raw = new Uint8Array(raw);
   }
 
-  static decode(sectorData, { layout8071 = false } = {}) {
+  get hasSeparateDpiY() {
+    return this.profileFormat === 10;
+  }
+
+  effectiveDpiY(slot) {
+    const x = this.dpi[slot];
+    if (!x || x === 0xffff) return 0;
+    if (this.hasSeparateDpiY && Array.isArray(this.dpiY)) {
+      const y = this.dpiY[slot];
+      if (y && y !== 0xffff) return y;
+    }
+    return x;
+  }
+
+  isDpiSplit(slot) {
+    const x = this.dpi[slot];
+    if (!x || x === 0xffff || !this.hasSeparateDpiY) return false;
+    return this.effectiveDpiY(slot) !== x;
+  }
+
+  /**
+   * Update a DPI stage's X (and optionally independent Y) sensitivity.
+   * On Format 10 (0x0A), linked edits (dpiY === null) update BOTH 0x03..0x0C (X) and 0x56..0x5F (Y)
+   * so G HUB-populated Y values never stay stale; disabling a stage (dpiX === 0) leaves Y untouched.
+   */
+  setStageDpi(slot, dpiX, dpiY = null) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= 5) return;
+    const x = (dpiX ?? 0) & 0xffff;
+    this.dpi[slot] = x;
+    if (this.hasSeparateDpiY) {
+      if (!Array.isArray(this.dpiY)) {
+        this.dpiY = this.dpi.map((v) => (v && v !== 0xffff ? v : 0xffff));
+      }
+      if (dpiY !== null && dpiY !== undefined) {
+        this.dpiY[slot] = dpiY & 0xffff;
+      } else if (x !== 0 && x !== 0xffff) {
+        this.dpiY[slot] = x;
+      }
+    }
+  }
+
+  static decode(sectorData, { layout8071 = false, profileFormat = null } = {}) {
     const data = sectorData instanceof Uint8Array ? new Uint8Array(sectorData) : new Uint8Array(sectorData);
     if (data.length < 254) {
       throw new Error(`Profile sector too small (${data.length} bytes)`);
     }
+    const isFormat10 = profileFormat === 10;
     const dpi = [];
     for (let i = 0; i < 5; i++) {
       dpi.push(data[3 + 2 * i] | (data[4 + 2 * i] << 8));
     }
+    const dpiY = isFormat10
+      ? Array.from(
+          { length: 5 },
+          (_, i) => data[FORMAT_10_DPI_Y_OFFSET + 2 * i] | (data[FORMAT_10_DPI_Y_OFFSET + 2 * i + 1] << 8)
+        )
+      : null;
+    const slotCount = isFormat10 ? FORMAT_10_BUTTON_SLOTS : BUTTON_SLOTS;
     const buttons = [];
     const gshift = [];
     for (let i = 0; i < BUTTON_SLOTS; i++) {
-      buttons.push(Binding.decode(data.subarray(32 + 4 * i, 36 + 4 * i)));
-      gshift.push(Binding.decode(data.subarray(96 + 4 * i, 100 + 4 * i)));
+      if (i < slotCount) {
+        buttons.push(Binding.decode(data.subarray(32 + 4 * i, 36 + 4 * i)));
+        gshift.push(Binding.decode(data.subarray(96 + 4 * i, 100 + 4 * i)));
+      } else {
+        buttons.push(new Unassigned());
+        gshift.push(new Unassigned());
+      }
     }
     const rawDim = data[28] | (data[29] << 8);
     const rawOff = data[30] | (data[31] << 8);
@@ -768,6 +844,7 @@ export class Profile {
       defaultDpiIndex: data[1],
       shiftDpiIndex: data[2],
       dpi,
+      dpiY,
       color: [data[13], data[14], data[15]],
       angleSnapping: data[17],
       dimAfterSeconds: rawDim === 0xffff ? null : rawDim,
@@ -785,6 +862,7 @@ export class Profile {
       ],
       ledFlags: data[252],
       layout8071,
+      profileFormat,
       raw: data,
     });
   }
@@ -812,9 +890,17 @@ export class Profile {
         : this.lightsOffAfterSeconds & 0xffff;
     out[30] = offVal & 0xff;
     out[31] = (offVal >> 8) & 0xff;
-    for (let i = 0; i < BUTTON_SLOTS; i++) {
+    const slotCount = this.hasSeparateDpiY ? FORMAT_10_BUTTON_SLOTS : BUTTON_SLOTS;
+    for (let i = 0; i < slotCount; i++) {
       out.set(this.buttons[i].encode(), 32 + 4 * i);
       out.set(this.gshift[i].encode(), 96 + 4 * i);
+    }
+    if (this.hasSeparateDpiY && Array.isArray(this.dpiY)) {
+      for (let i = 0; i < 5; i++) {
+        const val = (this.dpiY[i] ?? 0xffff) & 0xffff;
+        out[FORMAT_10_DPI_Y_OFFSET + 2 * i] = val & 0xff;
+        out[FORMAT_10_DPI_Y_OFFSET + 2 * i + 1] = (val >> 8) & 0xff;
+      }
     }
     out.set(encodeUtf16LeName(this.name), 160);
     const ledOffsets = [208, 219, 230, 241];
@@ -885,7 +971,10 @@ export class Profile {
   }
 
   clone() {
-    return Profile.decode(this.encode(), { layout8071: this.layout8071 });
+    return Profile.decode(this.encode(), {
+      layout8071: this.layout8071,
+      profileFormat: this.profileFormat,
+    });
   }
 
   get label() {
@@ -904,7 +993,7 @@ export class Profile {
     for (let i = 0; i < this.dpi.length; i++) {
       const d = this.dpi[i];
       if (d !== 0 && d !== 0xffff) {
-        out.push({ slot: i, dpi: d });
+        out.push({ slot: i, dpi: d, dpiY: this.effectiveDpiY(i) });
       }
     }
     return out;
@@ -1288,26 +1377,33 @@ export function exportSingleProfile(profile, deviceId) {
   const data = profile.encode();
   const levels = profile.dpiLevels();
   const defaultIdx = levels.findIndex((l) => l.slot === profile.defaultDpiIndex);
+  const summary = {
+    name: profile.name,
+    report_rate_hz: profile.reportRateHz,
+    dpi: levels.map((l) => l.dpi),
+    ...(profile.hasSeparateDpiY ? { dpi_y: levels.map((l) => l.dpiY) } : {}),
+    default_dpi_level: defaultIdx >= 0 ? defaultIdx + 1 : null,
+    lighting: profile.leds.map((led) => led.describe()),
+    buttons: profile.buttons.slice(0, 11).map((b) => b.describe()),
+    gshift: profile.gshift.slice(0, 11).map((b) => b.describe()),
+  };
   const doc = {
     format: PROFILE_SHARE_FORMAT,
     version: PROFILE_SHARE_VERSION,
     device: deviceId,
-    app: "G502 Hub Web 1.0.0",
-    summary: {
-      name: profile.name,
-      report_rate_hz: profile.reportRateHz,
-      dpi: levels.map((l) => l.dpi),
-      default_dpi_level: defaultIdx >= 0 ? defaultIdx + 1 : null,
-      lighting: profile.leds.map((led) => led.describe()),
-      buttons: profile.buttons.slice(0, 11).map((b) => b.describe()),
-      gshift: profile.gshift.slice(0, 11).map((b) => b.describe()),
-    },
+    app: `G502 Hub Web ${APP_VERSION}`,
+    summary,
     sector: bytesToHex(data),
   };
   return JSON.stringify(doc, null, 2) + "\n";
 }
 
-export function importSingleProfile(text, expectedDeviceId, sectorSize = 255) {
+export function importSingleProfile(
+  text,
+  expectedDeviceId,
+  sectorSize = 255,
+  { layout8071 = false, profileFormat = null } = {}
+) {
   let doc;
   try {
     doc = JSON.parse(text);
@@ -1330,13 +1426,15 @@ export function importSingleProfile(text, expectedDeviceId, sectorSize = 255) {
   if (data.length !== sectorSize || !crcOk(data)) {
     throw new Error("Profile data is damaged (checksum mismatch)");
   }
-  const profile = Profile.decode(data);
+  const effectiveFormat = profileFormat ?? (detectFormat10Sector(data) ? 10 : null);
+  const profile = Profile.decode(data, { layout8071, profileFormat: effectiveFormat });
+  const slotCount = profile.hasSeparateDpiY ? FORMAT_10_BUTTON_SLOTS : BUTTON_SLOTS;
   const notes = [];
   for (const [layer, bindings] of [
     ["", profile.buttons],
     ["G-Shift ", profile.gshift],
   ]) {
-    for (let i = 0; i < bindings.length; i++) {
+    for (let i = 0; i < slotCount; i++) {
       if (bindings[i] instanceof Macro) {
         bindings[i] = new Disabled();
         notes.push(`${layer}button ${i + 1} had a macro, which can't be shared, so it was disabled`);
