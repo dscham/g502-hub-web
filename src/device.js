@@ -337,10 +337,23 @@ export class G502Device {
   }
 
   static async connect(hidDevice, options = {}) {
+    const signal = options.signal ?? null;
+    if (signal?.aborted) {
+      const err = new Error("Connection cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
     const transport = new HidppTransport(hidDevice, options);
+    const onAbort = () => {
+      transport.close().catch(() => {});
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     await transport.open();
     try {
-      const probe = await probeDeviceIndex(transport, { timeout: options.probeTimeout ?? 350 });
+      const probe = await probeDeviceIndex(transport, {
+        timeout: options.probeTimeout ?? 350,
+        signal,
+      });
       const dev = new G502Device(transport, {
         index: probe.index,
         protocol: probe.protocol,
@@ -349,7 +362,14 @@ export class G502Device {
       return dev;
     } catch (err) {
       await transport.close();
+      if (signal?.aborted && err?.name !== "AbortError") {
+        const abortErr = new Error("Connection cancelled");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
       throw err;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 

@@ -507,21 +507,31 @@ export class HidppTransport {
  *   (since WebHID doesn't expose Linux HID_PHYS), with 0xFF as last fallback.
  * - Corded mouse: try 0xFF first, then 1..6 as fallback.
  */
-export async function probeDeviceIndex(transport, { timeout = 300 } = {}) {
+export async function probeDeviceIndex(transport, { timeout = 300, signal = null } = {}) {
   const pid = transport.productId;
   const isKnownModelPid = MODELS_BY_PID.has(pid);
   const isKnownReceiver = RECEIVER_PIDS.has(pid);
   const isWirelessNode = WIRELESS_NODE_PIDS.has(pid);
   const isReceiverOrUnlisted = isKnownReceiver || !isKnownModelPid;
 
+  const checkAborted = () => {
+    if (signal?.aborted) {
+      const err = new Error("Connection cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
+  };
+
   if (isReceiverOrUnlisted) {
     const knownNames = RECEIVERS.get(pid);
     const probeOrder = isKnownReceiver ? [1, 2, 3, 4, 5, 6] : [1, 2, 3, 4, 5, 6, CORDED];
     const nonG502Names = [];
     for (const idx of probeOrder) {
+      checkAborted();
       transport.setDeviceIndex(idx);
       try {
         const ver = await transport.protocolVersion({ timeout, retries: 0 });
+        checkAborted();
         if (ver.major < 2) continue;
         let name = null;
         try {
@@ -529,6 +539,7 @@ export async function probeDeviceIndex(transport, { timeout = 300 } = {}) {
         } catch {
           name = null;
         }
+        checkAborted();
         const matchesKnown =
           Boolean(name) &&
           Boolean(knownNames) &&
@@ -539,7 +550,8 @@ export async function probeDeviceIndex(transport, { timeout = 300 } = {}) {
         if (name) {
           nonG502Names.push(name);
         }
-      } catch {
+      } catch (err) {
+        if (err?.name === "AbortError" || signal?.aborted) throw err;
         continue;
       }
     }
@@ -555,9 +567,11 @@ export async function probeDeviceIndex(transport, { timeout = 300 } = {}) {
 
   const order = isWirelessNode ? [1, 2, 3, 4, 5, 6, CORDED] : [CORDED, 1, 2, 3, 4, 5, 6];
   for (const idx of order) {
+    checkAborted();
     transport.setDeviceIndex(idx);
     try {
       const ver = await transport.protocolVersion({ timeout, retries: 0 });
+      checkAborted();
       if (ver.major >= 2) {
         let name = null;
         try {
@@ -565,9 +579,11 @@ export async function probeDeviceIndex(transport, { timeout = 300 } = {}) {
         } catch {
           name = transport.productName || null;
         }
+        checkAborted();
         return { index: idx, protocol: ver, name, wireless: idx !== CORDED };
       }
-    } catch {
+    } catch (err) {
+      if (err?.name === "AbortError" || signal?.aborted) throw err;
       continue;
     }
   }

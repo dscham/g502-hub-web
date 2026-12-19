@@ -571,3 +571,35 @@ test("renderMouseSvg uses Logitech product photos and maps all 11 hotspots clean
   assert.match(heroLight, /LOGO/);
   assert.equal([...heroLight.matchAll(/class="mouse-hotspot/g)].length, 0);
 });
+
+test("G502Device.connect aborts promptly via AbortSignal and closes transport", async () => {
+  let closed = false;
+  const silentHid = {
+    vendorId: 0x046d,
+    productId: 0xc547,
+    productName: "USB Receiver",
+    opened: false,
+    collections: [{ usagePage: 0xff00, outputReports: [{ reportId: 0x10 }, { reportId: 0x11 }] }],
+    async open() {
+      this.opened = true;
+    },
+    async close() {
+      this.opened = false;
+      closed = true;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    async sendReport() {},
+  };
+
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 30);
+  const start = Date.now();
+  await assert.rejects(
+    () => G502Device.connect(silentHid, { probeTimeout: 500, signal: ac.signal }),
+    (err) => err?.name === "AbortError"
+  );
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed < 400, `Expected fast abort (< 400ms), got ${elapsed}ms`);
+  assert.equal(closed, true);
+});

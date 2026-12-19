@@ -81,6 +81,7 @@ const initialUrlView = parseUrlViewParams(typeof location !== "undefined" ? loca
 const initialUserSettings = loadUserSettings();
 const sound = createSoundEngine({ enabled: initialUserSettings.soundEnabled });
 const AUTO_SAVE_DEBOUNCE_MS = 700;
+const AUTO_CONNECT_TIMEOUT_MS = 5000;
 const STAGE_COLORS = ["#38bdf8", "#06d6f0", "#10b981", "#f59e0b", "#f43f5e"];
 const COLOR_SWATCHES = ["#06d6f0", "#0088ff", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#ffffff", "#ff6b00"];
 const TAB_META = Object.freeze({
@@ -294,6 +295,11 @@ const state = {
   ludicrousDpi: false,
 
   // Connection & simulator state
+  connecting: null,              // null | "auto" | "manual"
+  connectingPhase: "",
+  autoConnectNote: null,
+  _connectSeq: 0,
+  _connectAbort: null,
   simulatedPresetId: null,
   selectedSimPresetId: SIMULATOR_PRESETS[0].id,
   _virtualHidDevice: null,
@@ -1087,14 +1093,108 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   renderAll();
 }
 
-async function connectFirstResponding(hidDevices, { silent = false } = {}) {
-  let lastErr = null;
-  for (const hidDevice of hidDevices) {
+function cancelPendingConnection() {
+  state._connectSeq += 1;
+  if (state._connectAbort) {
     try {
-      const dev = await G502Device.connect(hidDevice);
+      state._connectAbort.abort();
+    } catch {
+      // ignore
+    }
+    state._connectAbort = null;
+  }
+  state.connecting = null;
+  state.connectingPhase = "";
+  syncConnectingUi();
+}
+
+function setConnectingState(mode, phase = "") {
+  state.connecting = mode;
+  state.connectingPhase = phase;
+  if (mode) state.autoConnectNote = null;
+  syncConnectingUi();
+}
+
+function syncConnectingUi() {
+  const shell = $("#app");
+  if (shell) {
+    shell.classList.toggle("is-connecting", Boolean(state.connecting));
+  }
+
+  const strip = $("#welcome-connect-status");
+  if (strip) {
+    if (state.connected) {
+      strip.hidden = true;
+      strip.innerHTML = "";
+    } else if (state.connecting) {
+      strip.hidden = false;
+      strip.className = "connect-status-strip";
+      const label =
+        state.connectingPhase ||
+        (state.connecting === "auto" ? "Auto-connecting to remembered mouse…" : "Connecting to mouse over WebHID…");
+      strip.innerHTML = `
+        <span class="connect-status-main">${ACTIVITY_BARS_HTML}<span>${esc(label)}</span></span>
+        ${state.connecting === "auto" ? `<button type="button" class="connect-status-cancel" id="btn-cancel-autoconnect">Cancel</button>` : ""}
+      `;
+      const cancelBtn = $("#btn-cancel-autoconnect", strip);
+      if (cancelBtn) {
+        cancelBtn.onclick = () => {
+          state.autoConnectNote = null;
+          cancelPendingConnection();
+        };
+      }
+    } else if (state.autoConnectNote) {
+      strip.hidden = false;
+      strip.className = "connect-status-strip is-muted";
+      strip.innerHTML = `<span class="connect-status-main"><span>${esc(state.autoConnectNote)}</span></span>`;
+    } else {
+      strip.hidden = true;
+      strip.innerHTML = "";
+    }
+  }
+
+  const welcomeBtn = $("#welcome-connect");
+  if (welcomeBtn) {
+    if (state.connecting === "manual") {
+      welcomeBtn.disabled = true;
+      welcomeBtn.innerHTML = `${ACTIVITY_BARS_HTML} Connecting…`;
+    } else {
+      welcomeBtn.disabled = false;
+      welcomeBtn.textContent = "Connect G502 via WebHID";
+    }
+  }
+
+  renderHeader();
+}
+
+async function connectFirstResponding(
+  hidDevices,
+  { silent = false, signal = null, seq = null, deadlineMs = null, onPhase = null } = {}
+) {
+  let lastErr = null;
+  for (let i = 0; i < hidDevices.length; i++) {
+    if (signal?.aborted || (seq !== null && seq !== state._connectSeq)) {
+      return null;
+    }
+    if (deadlineMs !== null && Date.now() >= deadlineMs) {
+      break;
+    }
+    const hidDevice = hidDevices[i];
+    const probeTimeout =
+      deadlineMs !== null ? Math.max(120, Math.min(350, deadlineMs - Date.now())) : 350;
+    try {
+      const dev = await G502Device.connect(hidDevice, { probeTimeout, signal });
+      if (signal?.aborted || (seq !== null && seq !== state._connectSeq)) {
+        await dev.close().catch(() => {});
+        return null;
+      }
+      if (onPhase) onPhase(`Found ${dev.model} — reading onboard profiles…`);
       await loadDeviceState(dev, { isPageLoad: true });
       return dev;
     } catch (err) {
+      if (err?.name === "AbortError" || signal?.aborted || (seq !== null && seq !== state._connectSeq)) {
+        return null;
+      }
       lastErr = err;
     }
   }
@@ -1106,35 +1206,96 @@ async function connectFirstResponding(hidDevices, { silent = false } = {}) {
 
 async function connectWebHid({ includeAllLogitech = false } = {}) {
   try {
+    cancelPendingConnection();
     const hidDevices = await requestWebHidDevices({ includeAllLogitech });
     if (!hidDevices.length) return; // user cancelled chooser
+    const seq = ++state._connectSeq;
+    const ac = new AbortController();
+    state._connectAbort = ac;
     if (state.dev) await disconnectDevice(true);
-    toast("Connecting to mouse over WebHID…", "info", 2200);
-    const dev = await connectFirstResponding(hidDevices);
+    setConnectingState("manual", "Connecting to mouse over WebHID…");
+    const dev = await connectFirstResponding(hidDevices, {
+      signal: ac.signal,
+      seq,
+      onPhase: (msg) => {
+        if (seq === state._connectSeq) setConnectingState("manual", msg);
+      },
+    });
+    if (seq === state._connectSeq) {
+      state._connectAbort = null;
+      setConnectingState(null);
+    }
     if (dev) {
       toast(`Connected to ${dev.model} (HID++ ${dev.protocol.major}.${dev.protocol.minor})`, "success");
     }
   } catch (err) {
+    state._connectAbort = null;
+    setConnectingState(null);
     toast(err.message || String(err), "error", 6500);
   }
 }
 
 async function tryAutoConnectWebHid() {
-  if (!isWebHidSupported() || state.connected) return;
+  if (!isWebHidSupported() || state.connected || state.connecting) return;
+  let permitted = [];
   try {
-    const permitted = await getPermittedWebHidDevices();
-    if (!permitted.length) return;
-    const dev = await connectFirstResponding(permitted, { silent: true });
+    permitted = await getPermittedWebHidDevices();
+  } catch {
+    return;
+  }
+  if (!permitted.length || state.connected || state.connecting) return;
+
+  const seq = ++state._connectSeq;
+  const ac = new AbortController();
+  state._connectAbort = ac;
+  let timedOut = false;
+  const deadlineMs = Date.now() + AUTO_CONNECT_TIMEOUT_MS;
+  const timer = setTimeout(() => {
+    if (seq === state._connectSeq && state.connecting === "auto") {
+      timedOut = true;
+      ac.abort();
+    }
+  }, AUTO_CONNECT_TIMEOUT_MS);
+
+  setConnectingState("auto", "Auto-connecting to remembered mouse…");
+
+  try {
+    const dev = await connectFirstResponding(permitted, {
+      silent: true,
+      signal: ac.signal,
+      seq,
+      deadlineMs,
+      onPhase: (msg) => {
+        // Mouse answered — stop the probe timeout so profile reading completes cleanly
+        clearTimeout(timer);
+        if (seq === state._connectSeq) setConnectingState("auto", msg);
+      },
+    });
+    if (seq !== state._connectSeq) return;
     if (dev) {
+      state.autoConnectNote = null;
       toast(`Auto-connected to ${dev.model} (HID++ ${dev.protocol.major}.${dev.protocol.minor})`, "success");
+    } else if (timedOut || !ac.signal.aborted) {
+      state.autoConnectNote = "Remembered mouse didn't answer — move it to wake up or connect manually.";
     }
   } catch {
-    // stay on welcome screen if remembered device is asleep or unplugged
+    if (seq === state._connectSeq && !ac.signal.aborted) {
+      state.autoConnectNote = "Remembered mouse didn't answer — move it to wake up or connect manually.";
+    }
+  } finally {
+    clearTimeout(timer);
+    if (seq === state._connectSeq) {
+      state._connectAbort = null;
+      state.connecting = null;
+      state.connectingPhase = "";
+      syncConnectingUi();
+    }
   }
 }
 
 async function disconnectDevice(silent = false) {
   clearAutoSaveTimers();
+  state.autoConnectNote = null;
   if (state._unsubTrace) {
     state._unsubTrace();
     state._unsubTrace = null;
@@ -1867,17 +2028,30 @@ function renderHeader() {
 
   const statusHelp = $("#device-status-help");
   if (!state.connected) {
-    pill.className = "device-pill is-disconnected";
+    if (state.connecting) {
+      pill.className = "device-pill is-connecting";
+      label.innerHTML = `${ACTIVITY_BARS_HTML} ${esc(
+        state.connecting === "auto" ? "Auto-connecting…" : "Connecting…"
+      )}`;
+    } else {
+      pill.className = "device-pill is-disconnected";
+      label.textContent = "No mouse connected";
+    }
     pill.removeAttribute("data-help");
     if (statusHelp) {
       statusHelp.hidden = true;
       statusHelp.removeAttribute("data-help");
     }
-    label.textContent = "No mouse connected";
     profileBar.hidden = true;
     btnDisconnect.hidden = true;
     if (btnConnect) {
-      btnConnect.textContent = "Connect Mouse";
+      if (state.connecting === "manual") {
+        btnConnect.disabled = true;
+        btnConnect.innerHTML = `${ACTIVITY_BARS_HTML} Connecting…`;
+      } else {
+        btnConnect.disabled = false;
+        btnConnect.textContent = "Connect Mouse";
+      }
       btnConnect.className = "btn btn-primary sidebar-action-btn";
     }
     if (autoSaveBox) autoSaveBox.hidden = true;
