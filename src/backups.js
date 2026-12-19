@@ -15,6 +15,7 @@
  */
 
 import { HERO_POSITIONS, X_POSITIONS, buttonMetaForSlot, resolveModel } from "./constants.js";
+import { summarizeMacroSector } from "./macros.js";
 import {
   DirEntry,
   Directory,
@@ -35,6 +36,7 @@ export const VALID_TABS = Object.freeze([
   "about",
   "sensitivity",
   "assignments",
+  "macros",
   "lighting",
   "profiles",
   "changes",
@@ -424,10 +426,12 @@ export function computeDetailedChanges(baselineDoc, currentDoc, { deviceId = nul
       }
     }
 
-    // 2. User Profile Sectors (1..N)
+    // 2. User Profile Sectors (1..N) & Auxiliary / Macro Sectors (N+1..sectorCount-1)
     const dirForSlots = dirB ?? dirA;
     const seenSectors = new Set([0x0000]);
     const slotList = [];
+    const macroSectorList = [];
+    const fallbackProfileCount = b.sectorSize === 256 ? 3 : 5;
     if (dirForSlots) {
       dirForSlots.entries.forEach((e, i) => {
         if (e.sector > 0 && e.sector < 0x0100 && !seenSectors.has(e.sector)) {
@@ -439,8 +443,35 @@ export function computeDetailedChanges(baselineDoc, currentDoc, { deviceId = nul
     for (const sec of [...userKeys].sort((x, y) => x - y)) {
       if (!seenSectors.has(sec)) {
         seenSectors.add(sec);
-        slotList.push({ slot: sec, sector: sec });
+        if (!dirForSlots && sec <= fallbackProfileCount) {
+          slotList.push({ slot: sec, sector: sec });
+        } else {
+          macroSectorList.push(sec);
+        }
       }
+    }
+
+    for (const sector of macroSectorList) {
+      const rawA = a.sectors.get(sector);
+      const rawB = b.sectors.get(sector);
+      if (!rawA && !rawB) continue;
+      if (rawA && rawB && bytesEqual(rawA, rawB)) continue;
+      changedSectorCount += 1;
+      const beforeText = summarizeMacroSector(rawA);
+      const afterText = summarizeMacroSector(rawB);
+      items.push({
+        id: `sec:${sector}:macro`,
+        sector,
+        slot: null,
+        scopeLabel: `Macro Sector ${sector}`,
+        category: "Macros",
+        fieldLabel: "Onboard Macro",
+        beforeText,
+        afterText,
+        description: `Macro Sector ${sector}: ${beforeText} → ${afterText}`,
+        kind: "macro_sector",
+        index: null,
+      });
     }
 
     for (const { slot, sector } of slotList) {
@@ -946,8 +977,8 @@ export function computeSelectiveRevertSectors(baselineDoc, currentDoc, selectedI
       continue;
     }
 
-    // Profile sector (1..N)
-    if (items.some((it) => it.kind === "profile_init" || it.kind === "profile_cleared")) {
+    // Profile or Macro sector (1..N+)
+    if (items.some((it) => it.kind === "profile_init" || it.kind === "profile_cleared" || it.kind === "macro_sector")) {
       const out = new Uint8Array(baseBytes);
       if (!bytesEqual(out, curBytes)) {
         profileWrites.push({ sector, data: out, allowBadCrc: !crcOk(out) });

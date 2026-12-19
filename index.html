@@ -74,13 +74,19 @@
             <span class="nav-icon" aria-hidden="true">⊞</span>
             <span class="nav-label">Assignments</span>
           </button>
-          <button type="button" class="tab-btn nav-item" role="tab" data-tab="lighting" id="tab-btn-lighting" aria-selected="false">
+          <button type="button" class="tab-btn nav-item" role="tab" data-tab="macros" id="tab-btn-macros" aria-selected="false">
             <span class="nav-index">03</span>
+            <span class="nav-icon" aria-hidden="true">⟐</span>
+            <span class="nav-label">Macros</span>
+            <span class="tab-count" id="macros-tab-count" hidden>0</span>
+          </button>
+          <button type="button" class="tab-btn nav-item" role="tab" data-tab="lighting" id="tab-btn-lighting" aria-selected="false">
+            <span class="nav-index">04</span>
             <span class="nav-icon" aria-hidden="true">✦</span>
             <span class="nav-label">Lighting</span>
           </button>
           <button type="button" class="tab-btn nav-item" role="tab" data-tab="profiles" aria-selected="false">
-            <span class="nav-index">04</span>
+            <span class="nav-index">05</span>
             <span class="nav-icon" aria-hidden="true">▤</span>
             <span class="nav-label">Profiles</span>
           </button>
@@ -89,19 +95,19 @@
         <div class="sidebar-nav-group sidebar-nav-group-dashed">
           <div class="sidebar-section-label">// STATE &amp; SYSTEM</div>
           <button type="button" class="tab-btn nav-item" role="tab" data-tab="changes" id="tab-btn-changes" aria-selected="false">
-            <span class="nav-index">05</span>
+            <span class="nav-index">06</span>
             <span class="nav-icon" aria-hidden="true">±</span>
             <span class="nav-label">Changes</span>
             <span class="tab-count is-changes" id="changes-tab-count" hidden>0</span>
           </button>
           <button type="button" class="tab-btn nav-item" role="tab" data-tab="backups" id="tab-btn-backups" aria-selected="false">
-            <span class="nav-index">06</span>
+            <span class="nav-index">07</span>
             <span class="nav-icon" aria-hidden="true">⛁</span>
             <span class="nav-label">Backups</span>
             <span class="tab-count" id="backups-tab-count" hidden>0</span>
           </button>
           <button type="button" class="tab-btn nav-item" role="tab" data-tab="diagnostics" aria-selected="false">
-            <span class="nav-index">07</span>
+            <span class="nav-index">08</span>
             <span class="nav-icon" aria-hidden="true">⌘</span>
             <span class="nav-label">Diagnostics</span>
           </button>
@@ -119,7 +125,7 @@
           </button>
         </div>
         <div class="sidebar-colophon">
-          <span>HID++ 2.0 · LOCAL ONLY</span>
+          <span>HID++ 2.0 · <a id="app-version-link" href="https://github.com/dscham/g502-hub-web/releases" target="_blank" rel="noopener noreferrer">v1.0.0</a></span>
           <a href="https://github.com/Ahmedxsaad/g502-hub" target="_blank" rel="noopener noreferrer">G502-HUB ↗</a>
         </div>
       </div>
@@ -213,8 +219,8 @@
                 A WebHID browser rewrite of
                 <a href="https://github.com/Ahmedxsaad/g502-hub" target="_blank" rel="noopener noreferrer" class="link-btn">Ahmedxsaad/g502-hub</a>.
                 Read and write onboard flash profiles directly over HID++ 2.0 with byte-exact
-                read-modify-write, CRC-16 verification, full G-Shift layers, page-load backups, and
-                granular selective revert — 100% compatible with desktop <code>g502-hub</code>.
+                read-modify-write, CRC-16 verification, onboard hardware macros, full G-Shift layers,
+                page-load backups, and granular selective revert — 100% compatible with desktop <code>g502-hub</code>.
               </p>
 
               <div id="webhid-warning" class="alert alert-warn" hidden>
@@ -322,11 +328,11 @@
           <div class="page-masthead hud-frame">
             <div class="page-masthead-watermark" aria-hidden="true">BACKUPS</div>
             <div class="page-masthead-copy">
-              <div class="eyebrow">// 06 · OFFLINE ARCHIVE</div>
+              <div class="eyebrow">// 07 · OFFLINE ARCHIVE</div>
               <h2 class="page-masthead-title">Backups <span class="page-masthead-glyph" aria-hidden="true">⛁</span></h2>
             </div>
             <div class="page-masthead-meta">
-              <button id="btn-offline-back" class="btn btn-ghost btn-sm" type="button">← Overview</button>
+              <button id="btn-offline-back" class="btn btn-ghost btn-sm" type="button">← About</button>
               <button id="btn-offline-connect" class="btn btn-primary btn-sm" type="button">Connect Mouse</button>
             </div>
           </div>

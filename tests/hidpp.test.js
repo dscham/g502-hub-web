@@ -3,13 +3,16 @@ import assert from "node:assert/strict";
 
 import {
   CORDED,
+  DJ,
   ERR_BUSY,
   FREE_SW_IDS,
   HidppError,
+  HidppTimeoutError,
   HidppTransport,
   LONG,
   SHORT,
   buildRequestFrame,
+  isLinkOfflineError,
   isSupportedG502HidDevice,
   parseInputReport,
   probeDeviceIndex,
@@ -374,4 +377,64 @@ test("probeDeviceIndex skips paired non-G502 keyboards on 2:1 receivers and supp
   assert.equal(p3.name, "G502 X LIGHTSPEED");
   assert.equal(p3.wireless, true);
   await t3.close();
+});
+
+test("parseInputReport decodes HID++ 1.0 (0x41/0x40/0x4B) and DJ (0x20 0x42) wireless link notifications and quiet pings", async () => {
+  // HID++ 1.0 0x41 DEVICE_CONNECTION: flags bit 6 (0x40) = LINK_NOT_ESTABLISHED (mouse turned off)
+  const linkLost = parseInputReport(SHORT, new Uint8Array([0x01, 0x41, 0x0e, 0x60, 0x9f, 0x40]));
+  assert.equal(linkLost.kind, "link");
+  assert.equal(linkLost.deviceIndex, 1);
+  assert.equal(linkLost.connected, false);
+  assert.equal(linkLost.reason, "link_lost");
+
+  // HID++ 1.0 0x41 DEVICE_CONNECTION: flags bit 6 clear = link established (mouse turned back on)
+  const linkUp = parseInputReport(SHORT, new Uint8Array([0x01, 0x41, 0x0e, 0x20, 0x9f, 0x40]));
+  assert.equal(linkUp.kind, "link");
+  assert.equal(linkUp.connected, true);
+  assert.equal(linkUp.reason, "reconnected");
+
+  // DJ 0x20 0x42 CONNECTED: byte2 bit 0 set = disconnected, clear = connected
+  const djOff = parseInputReport(DJ, new Uint8Array([0x01, 0x42, 0x01, 0x00, 0x00, 0x00]));
+  assert.equal(djOff.kind, "link");
+  assert.equal(djOff.connected, false);
+  const djOn = parseInputReport(DJ, new Uint8Array([0x01, 0x42, 0x00, 0x00, 0x00, 0x00]));
+  assert.equal(djOn.kind, "link");
+  assert.equal(djOn.connected, true);
+
+  // isLinkOfflineError classifies timeouts, receiver unreachable errors, wrapped causes, and offline flags
+  assert.equal(isLinkOfflineError(new HidppTimeoutError(0, 1)), true);
+  assert.equal(isLinkOfflineError(new HidppError(0x09, 0, 1, true)), true); // receiver resource error
+  assert.equal(isLinkOfflineError(new HidppError(0x08, 0, 1, true)), true); // receiver unknown device
+  assert.equal(isLinkOfflineError(new Error("wrapped", { cause: new HidppTimeoutError(12, 7) })), true);
+  assert.equal(isLinkOfflineError(new Error("HID++ error 0x09 (resource error, from the receiver) on feature index 12 function 7")), true);
+  assert.equal(isLinkOfflineError(Object.assign(new Error("custom"), { offline: true })), true);
+  assert.equal(isLinkOfflineError(new HidppError(0x02, 12, 5, false)), false); // normal invalid arg
+  assert.equal(isLinkOfflineError(new Error("Sector data must be 255 bytes")), false);
+
+  // Transport forwards link events and suppresses trace frames for quiet background pings
+  const traces = [];
+  const linkEvents = [];
+  const mock = new MockWebHidDevice({
+    productId: 0xc547,
+    onSend: (_reportId, payload, dev) => {
+      const reply = new Uint8Array(19);
+      reply.set([payload[0], payload[1], payload[2], 4, 2, payload[5] ?? 0], 0);
+      queueMicrotask(() => dev.emitInput(LONG, reply));
+    },
+  });
+  const transport = new HidppTransport(mock, {
+    index: 1,
+    onTrace: (t) => traces.push(t),
+    onEvent: (e) => linkEvents.push(e),
+  });
+  await transport.open();
+
+  await transport.protocolVersion({ timeout: 100, retries: 0, quiet: true });
+  assert.equal(traces.length, 0);
+
+  mock.emitInput(SHORT, new Uint8Array([0x01, 0x41, 0x0e, 0x60, 0x9f, 0x40]));
+  assert.equal(linkEvents.length, 1);
+  assert.equal(linkEvents[0].kind, "link");
+  assert.equal(linkEvents[0].connected, false);
+  await transport.close();
 });

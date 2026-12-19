@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
-import { DEV_MODE, isDevMode } from "../src/config.js";
+import { APP_VERSION, DEV_MODE, isDevMode } from "../src/config.js";
 import { FEATURES, HERO_POSITIONS, LED_1300_MODES, X_POSITIONS } from "../src/constants.js";
 import {
   G502Device,
@@ -12,6 +13,7 @@ import {
   parseBatteryVoltageReply,
   voltageMvToPercent,
 } from "../src/device.js";
+import { SHORT, isLinkOfflineError } from "../src/hidpp.js";
 import { Binding, LedEffect, Profile, bytesEqual, crcOk } from "../src/onboard.js";
 import { SIMULATOR_PRESETS, createSimulatedDevice } from "../src/simulator.js";
 import { MOUSE_PHOTOS, renderMouseSvg } from "../src/svg-mouse.js";
@@ -602,4 +604,59 @@ test("G502Device.connect aborts promptly via AbortSignal and closes transport", 
   const elapsed = Date.now() - start;
   assert.ok(elapsed < 400, `Expected fast abort (< 400ms), got ${elapsed}ms`);
   assert.equal(closed, true);
+});
+
+test("writeSector skips futile rollback and flags offline=true when mouse drops offline mid-write, then resumes cleanly", async () => {
+  const virtual = createVirtualG502X();
+  const dev = await G502Device.connect(virtual);
+
+  const p = await dev.readProfile(1);
+  p.dpi[0] = 650;
+
+  let goOffline = true;
+  let addrWriteCalls = 0;
+  let chunkCalls = 0;
+  const origSend = virtual.sendReport.bind(virtual);
+  virtual.sendReport = async (reportId, payload) => {
+    const feat = virtual.featureList[payload[1] - 1];
+    const fn = (payload[2] >> 4) & 0x0f;
+    if (feat?.id === FEATURES.ONBOARD_PROFILES && fn === 6) {
+      addrWriteCalls += 1;
+    }
+    if (goOffline && feat?.id === FEATURES.ONBOARD_PROFILES && fn === 7) {
+      chunkCalls += 1;
+      if (chunkCalls === 3) {
+        // Simulate mouse turned off mid-sector: receiver returns 0x8F 0x09 (resource error)
+        const errFrame = new Uint8Array([payload[0], 0x8f, payload[1], payload[2], 0x09, 0x00]);
+        virtual._dispatchInput(SHORT, errFrame);
+        return;
+      }
+    }
+    return origSend(reportId, payload);
+  };
+
+  await assert.rejects(
+    () => dev.writeProfile(1, p),
+    (err) => {
+      assert.equal(err.offline, true);
+      assert.equal(isLinkOfflineError(err), true);
+      return true;
+    }
+  );
+  // Must NOT attempt a rollback memoryAddrWrite (fn 6) to an offline mouse!
+  assert.equal(addrWriteCalls, 1);
+
+  // Mouse turns back on -> resuming the same write completes cleanly with verified CRC-16 read-back
+  goOffline = false;
+  await dev.writeProfile(1, p);
+  assert.equal((await dev.readProfile(1)).dpi[0], 650);
+  await dev.close();
+});
+
+test("APP_VERSION in src/config.js matches package.json and index.html fallback", () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(APP_VERSION, /^\d+\.\d+\.\d+$/);
+  assert.equal(APP_VERSION, pkg.version);
+  assert.ok(html.includes(`>v${APP_VERSION}</a>`), `index.html version fallback must match v${APP_VERSION}`);
 });

@@ -120,9 +120,18 @@ Unplug and replug the mouse or receiver after reloading udev rules.
   - **`0x8070` ColorLedEffects** (G502 HERO, LIGHTSPEED, Proteus Spectrum): 2-zone RGB (DPI Lights + G Logo) with sync toggle, Off / Fixed / Breathing / Color Cycle, and volatile RAM live preview.
   - **`0x8071` RgbEffects + Onboard Format 5** (G502 X PLUS): Built-in onboard 8-LED strip effects saved directly to flash (Off, Fixed, Breathing, Color Cycle, Color Wave Horizontal / Reverse, Pulsar Point), inactivity lighting (Dim Active, Neutron Null, Breathing, Off) + dim/sleep timers (bytes `28–31`), and device-wide `0x8071` NvConfig startup animation toggle — persisting over LIGHTSPEED with zero background software while preserving any stored custom animation slots (`0x0C`).
   - **`0x1300` LedControl** (G502 Proteus Core): Monochrome blue LED control (DPI Indicator & G Logo: Off, On, Breathing) that immediately restores hardware indicator ownership after each write.
-- **Real-Time Hardware Listener & Auto-Save**:
+- **Onboard Hardware Macros (`src/macros.js`, `macroFormat 1`)**:
+  - Dedicated **Macros** tab compiles keys, modifiers, ASCII text, delays, mouse clicks, vertical/horizontal scroll, pointer moves, and media keys into Logitech `macroFormat 1` bytecode stored in spare onboard flash sectors (e.g., `S6–S15`, CRC-16 sealed, up to `253 B` on 255-byte sectors) so macros execute directly from mouse firmware on any OS with zero background software.
+  - Includes a live keystroke recorder (with optional timing capture), starter templates, visual flash pool map (strictly preserving unknown non-blank auxiliary sectors), bytecode/hex inspector, one-click button assignment (with safe flash-before-pointer and unbind-before-erase ordering), and granular **Changes** diff & selective revert support.
+- **Connection Resilience, Auto-Connect & Auto-Resume**:
+  - Auto-connect status strip with `Cancel` control, 5 s probe timeout, wireless wake-up hints, and a passive `inputreport` wake-reconnect listener for sleeping wireless mice.
+  - Live wireless **Connection Lost** detection via HID++ 1.0 (`0x41`/`0x40`/`0x4B`) & DJ (`0x20 0x42`) notifications plus a quiet foreground watchdog. Disconnect/reconnect notifications appear immediately as lightweight toasts; the full warning banner waits `3.5 s` so brief drops never shift the layout.
+  - **Operation Interrupted & Automatic Resume**: any flash write or device action interrupted mid-flight (or queued while offline) is tracked cleanly and automatically resumed with full CRC-16 + read-back verification as soon as the mouse reconnects.
+- **Real-Time Hardware Listener, Battery Telemetry, Audio & Auto-Save**:
   - Always-on HID++ 2.0 event listener updates the active profile, live DPI stage, and battery indicator immediately whenever you press hardware DPI or profile-cycle buttons on the mouse.
+  - Accurate battery telemetry across both `0x1004` UnifiedBattery and `0x1001` BatteryVoltage (13-point non-linear Li-Po discharge curve with raw `mV` telemetry).
   - Debounced Auto-Save (enabled by default, toggleable) writes verified edits straight to onboard flash; `Ctrl+Z` / `⌘+Z` (and the topbar Undo button) step back across up to 25 session flash writes.
+  - Optional Web Audio API synthesized tactile click & stepped DPI rail sound effects with a persisted topbar `SFX` / `MUTE` toggle.
 - **Flash Safety, Page-Load Backups & Granular Revert (`src/backups.js`)**:
   - Strict denylist blocks all hidden engineering & DFU features (`0x00C0–0x00C3`, `0x00D0`, `0x18xx`, `0x1Exx`).
   - Byte-exact read-modify-write preserves all unknown/firmware bytes verbatim.
@@ -140,15 +149,16 @@ Unplug and replug the mouse or receiver after reloading udev rules.
 | Install footprint | Zero install (static files in browser) | Python + PySide6 desktop app |
 | Sensitivity, horizontal slider-sorted DPI stages (up to 44K), Polling, Angle Snapping, LOD | Yes | Yes |
 | 11-button Normal & G-Shift remapping on real mouse product photos | Yes | Yes |
+| Onboard hardware macros (`macroFormat 1`, single-shot, zero background software) | Yes | Yes |
 | `0x8070` 2-Zone RGB Lighting (HERO / LIGHTSPEED / Proteus Spectrum) | Yes | Yes |
 | `0x8071` Onboard RGB Strip + Idle Timers & Startup Toggle (G502 X PLUS) | Yes (format 5 onboard) | Pending ([#30](https://github.com/Ahmedxsaad/g502-hub/issues/30)) |
 | `0x1300` Monochrome Blue LED Control (G502 Proteus Core) | Yes (Off / On / Breathing) | Not yet supported |
-| Always-on hardware event sync (DPI / profile / battery) & debounced Auto-Save | Yes | Yes |
+| Always-on hardware event sync, wireless link-loss detection & auto-resume | Yes | Hardware event sync |
 | Page-load `localStorage` backups, **Changes** selective revert, `Ctrl+Z` Undo & offline backup manager | Yes (100% `g502-hub` JSON compatible) | Disk backups (`g502hub restore`) |
 | Profile slots, factory ROM init/reset, `.g502profile` sharing | Yes (100% compatible) | Yes |
 | Live HID++ traffic trace (`> TX` / `< RX`) | Yes (built-in) | Yes (`G502HUB_TRACE=1`) |
 | Background per-app auto-profile switching (KWin/X11) | No (browser sandbox) | Yes |
-| Host-mode software macros (`uinput`) & screen/audio LightSync | No (browser sandbox) | Yes |
+| Host-mode repeat/toggle software macros (`uinput`) & screen/audio LightSync | No (browser sandbox) | Yes |
 
 ## Running Automated Tests & Dev Mode Simulator
 

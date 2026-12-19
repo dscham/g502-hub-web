@@ -27,6 +27,7 @@ import { bytesToHex } from "./onboard.js";
 
 export const SHORT = 0x10;
 export const LONG = 0x11;
+export const DJ = 0x20;
 // WebHID payload lengths EXCLUDING the reportId byte
 export const PAYLOAD_SIZES = Object.freeze({
   [SHORT]: 6,
@@ -72,6 +73,23 @@ export const RECEIVER_ERRORS = Object.freeze({
 });
 
 export const UNREACHABLE_RECEIVER_CODES = new Set([0x04, 0x08, 0x09]);
+
+export function isLinkOfflineError(err, _depth = 0) {
+  if (!err || _depth > 4) return false;
+  if (err.offline === true) return true;
+  if (err instanceof HidppTimeoutError) return true;
+  if (err instanceof HidppError && err.receiver && UNREACHABLE_RECEIVER_CODES.has(err.code)) return true;
+  const msg = String(err.message || "");
+  if (
+    /not allowed|invalid state|disconnected|device.*closed|failed to write|transfer error|timeout waiting for hid\+\+|timed out|resource error, from the receiver|unknown device, from the receiver|connect fail, from the receiver/i.test(
+      msg
+    )
+  ) {
+    return true;
+  }
+  if (err.cause) return isLinkOfflineError(err.cause, _depth + 1);
+  return false;
+}
 
 export class HidppError extends Error {
   constructor(code, featureIndex, fn, receiver = false) {
@@ -140,7 +158,7 @@ export function buildRequestFrame(deviceIndex, featureIndex, fn, swId, params = 
  * Returns null if the report is not a valid HID++ 0x10/0x11 frame.
  */
 export function parseInputReport(reportId, data) {
-  if (!(reportId in PAYLOAD_SIZES)) return null;
+  if (!(reportId in PAYLOAD_SIZES) && reportId !== DJ) return null;
   let bytes;
   if (data instanceof Uint8Array) {
     bytes = data;
@@ -156,6 +174,22 @@ export function parseInputReport(reportId, data) {
   const byte2 = bytes[2];
   const byte3 = bytes[3];
 
+  // Logitech DJ report (0x20): subId 0x42 = device RF link connected / lost
+  if (reportId === DJ) {
+    if (subId === 0x42) {
+      const connected = (byte2 & 0x01) === 0;
+      return {
+        kind: "link",
+        reportId,
+        deviceIndex,
+        connected,
+        reason: connected ? "reconnected" : "link_lost",
+        raw: bytes,
+      };
+    }
+    return null;
+  }
+
   if (subId === 0xff || subId === 0x8f) {
     return {
       kind: "error",
@@ -165,6 +199,41 @@ export function parseInputReport(reportId, data) {
       reqFeatureIndex: byte2,
       reqFuncSw: byte3,
       errorCode: bytes[4] ?? 0,
+      raw: bytes,
+    };
+  }
+
+  // HID++ 1.0 receiver notifications (subId 0x40..0x4F) arrive on SHORT (0x10)
+  // and carry protocol/flags in byte2..byte3 rather than HID++ 2.0 (fn << 4 | swId).
+  if (reportId === SHORT && subId === 0x41) {
+    // DEVICE_CONNECTION: bit 6 (0x40) of flags (byte3) = LINK_NOT_ESTABLISHED
+    const connected = byte2 === 0x02 ? true : (byte3 & 0x40) === 0;
+    return {
+      kind: "link",
+      reportId,
+      deviceIndex,
+      connected,
+      reason: connected ? "reconnected" : "link_lost",
+      raw: bytes,
+    };
+  }
+  if (reportId === SHORT && subId === 0x40 && byte2 === 0x02) {
+    return {
+      kind: "link",
+      reportId,
+      deviceIndex,
+      connected: false,
+      reason: "unpaired",
+      raw: bytes,
+    };
+  }
+  if (reportId === SHORT && subId === 0x4b && byte2 === 0x01) {
+    return {
+      kind: "link",
+      reportId,
+      deviceIndex,
+      connected: true,
+      reason: "powered_on",
       raw: bytes,
     };
   }
@@ -327,17 +396,49 @@ export class HidppTransport {
 
   _handleInputReport(event) {
     const reportId = event.reportId;
-    if (!(reportId in PAYLOAD_SIZES)) return;
+    if (!(reportId in PAYLOAD_SIZES) && reportId !== DJ) return;
     const raw =
       event.data instanceof Uint8Array
         ? event.data
         : new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength);
 
-    this._emitTrace("<", reportId, raw);
-
     const parsed = parseInputReport(reportId, raw);
+    const suppressTrace =
+      Boolean(this._pending?.quiet) &&
+      parsed &&
+      parsed.deviceIndex === this.index &&
+      ((parsed.kind === "reply" &&
+        parsed.featureIndex === this._pending.featureIndex &&
+        parsed.funcSw === this._pending.funcSw) ||
+        (parsed.kind === "error" &&
+          parsed.reqFeatureIndex === this._pending.featureIndex &&
+          parsed.reqFuncSw === this._pending.funcSw));
+
+    if (!suppressTrace) {
+      this._emitTrace("<", reportId, raw);
+    }
+
     if (!parsed) return;
     if (parsed.deviceIndex !== this.index) return;
+
+    if (parsed.kind === "link") {
+      const ev = {
+        kind: "link",
+        deviceIndex: parsed.deviceIndex,
+        connected: parsed.connected,
+        reason: parsed.reason,
+        timestamp: Date.now(),
+        raw: parsed.raw,
+      };
+      for (const fn of this._eventListeners) {
+        try {
+          fn(ev);
+        } catch {
+          // ignore listener errors
+        }
+      }
+      return;
+    }
 
     if (this._pending) {
       const p = this._pending;
@@ -379,14 +480,14 @@ export class HidppTransport {
    * Send one HID++ 2.0 request and return the 16 parameter bytes of the reply.
    * Requests are serialized in FIFO order; SW ID rotates per request and stays constant across retries.
    */
-  request(featureIndex, fn, params = [], { timeout = 1000, retries = 2, retryDelayMs = 15 } = {}) {
-    const run = () => this._executeRequest(featureIndex, fn, params, { timeout, retries, retryDelayMs });
+  request(featureIndex, fn, params = [], { timeout = 1000, retries = 2, retryDelayMs = 15, quiet = false } = {}) {
+    const run = () => this._executeRequest(featureIndex, fn, params, { timeout, retries, retryDelayMs, quiet });
     const next = this._queue.then(run, run);
     this._queue = next.catch(() => {});
     return next;
   }
 
-  async _executeRequest(featureIndex, fn, params, { timeout, retries, retryDelayMs }) {
+  async _executeRequest(featureIndex, fn, params, { timeout, retries, retryDelayMs, quiet }) {
     if (this._closed) throw new Error("HID++ transport is closed");
     const swId = FREE_SW_IDS[this._swIndex];
     this._swIndex = (this._swIndex + 1) % FREE_SW_IDS.length;
@@ -402,7 +503,7 @@ export class HidppTransport {
 
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
-        return await this._sendAndWait(reportId, payload, featureIndex, fn, funcSw, timeout);
+        return await this._sendAndWait(reportId, payload, featureIndex, fn, funcSw, timeout, quiet);
       } catch (err) {
         const retryable =
           err instanceof HidppTimeoutError || (err instanceof HidppError && err.means(ERR_BUSY));
@@ -415,7 +516,7 @@ export class HidppTransport {
     throw new HidppTimeoutError(featureIndex, fn);
   }
 
-  _sendAndWait(reportId, payload, featureIndex, fn, funcSw, timeoutMs) {
+  _sendAndWait(reportId, payload, featureIndex, fn, funcSw, timeoutMs, quiet = false) {
     return new Promise((resolve, reject) => {
       let timer = null;
       const cleanup = () => {
@@ -429,6 +530,7 @@ export class HidppTransport {
         featureIndex,
         fn,
         funcSw,
+        quiet: Boolean(quiet),
         resolve: (data) => {
           cleanup();
           resolve(data);
@@ -446,7 +548,9 @@ export class HidppTransport {
         reject(new HidppTimeoutError(featureIndex, fn));
       }, timeoutMs);
 
-      this._emitTrace(">", reportId, payload);
+      if (!quiet) {
+        this._emitTrace(">", reportId, payload);
+      }
       Promise.resolve()
         .then(() => this.hidDevice.sendReport(reportId, payload))
         .catch((err) => {

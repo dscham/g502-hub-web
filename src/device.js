@@ -29,6 +29,7 @@ import {
   HidppError,
   HidppTimeoutError,
   HidppTransport,
+  isLinkOfflineError,
   probeDeviceIndex,
 } from "./hidpp.js";
 import {
@@ -460,11 +461,32 @@ export class G502Device {
   }
 
   /**
-   * Subscribe to unsolicited HID++ 2.0 notifications (swId === 0) decoded into typed events:
-   * profileChanged, dpiIndexChanged, batteryChanged, wirelessStatus.
+   * Lightweight wireless/wired reachability ping (quiet by default so keepalives don't clutter traces).
+   */
+  async ping({ timeout = 450, quiet = true } = {}) {
+    try {
+      const protocol = await this.transport.protocolVersion({ timeout, retries: 0, quiet });
+      return { ok: true, protocol, offline: false, error: null };
+    } catch (err) {
+      return { ok: false, protocol: null, offline: isLinkOfflineError(err), error: err };
+    }
+  }
+
+  /**
+   * Subscribe to unsolicited HID++ notifications decoded into typed events:
+   * linkChanged (HID++ 1.0 0x41 / DJ 0x42), profileChanged, dpiIndexChanged, batteryChanged, wirelessStatus.
    */
   onDeviceEvent(listener) {
     return this.transport.onEvent((ev) => {
+      if (ev?.kind === "link") {
+        listener({
+          type: "linkChanged",
+          connected: Boolean(ev.connected),
+          reason: ev.reason || (ev.connected ? "reconnected" : "link_lost"),
+          raw: ev,
+        });
+        return;
+      }
       const featureId = this.featureIdForIndex(ev.featureIndex);
       const decoded = decodeDeviceEvent(featureId, ev.eventId, ev.params);
       if (!decoded) return;
@@ -648,14 +670,21 @@ export class G502Device {
       try {
         await this._writeVerified(sector, data);
       } catch (err) {
+        if (isLinkOfflineError(err)) {
+          err.offline = true;
+          throw err;
+        }
         try {
           await this._writeVerified(sector, old);
-        } catch {
-          throw new Error(
-            `${err.message}. Restoring the old sector contents failed too — restore your session backup JSON.`
+        } catch (rollbackErr) {
+          const wrapped = new Error(
+            `${err.message}. Restoring the old sector contents failed too — restore your session backup JSON.`,
+            { cause: isLinkOfflineError(rollbackErr) ? rollbackErr : err }
           );
+          if (isLinkOfflineError(rollbackErr)) wrapped.offline = true;
+          throw wrapped;
         }
-        throw new Error(`${err.message}. Nothing changed: the old contents are back.`);
+        throw new Error(`${err.message}. Nothing changed: the old contents are back.`, { cause: err });
       }
     });
   }

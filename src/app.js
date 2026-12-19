@@ -20,7 +20,7 @@ import {
   generateUdevRules,
 } from "./constants.js";
 import { G502Device, MODE_ONBOARD, ROM } from "./device.js";
-import { getPermittedWebHidDevices, isWebHidSupported, requestWebHidDevices } from "./hidpp.js";
+import { DJ, getPermittedWebHidDevices, isLinkOfflineError, isWebHidSupported, requestWebHidDevices } from "./hidpp.js";
 import {
   Consumer,
   DirEntry,
@@ -52,7 +52,7 @@ import {
   stepForDpi,
 } from "./onboard.js";
 import { renderMouseSvg } from "./svg-mouse.js";
-import { isDevMode } from "./config.js";
+import { APP_VERSION, isDevMode } from "./config.js";
 import { createSoundEngine } from "./sound.js";
 import { SIMULATOR_PRESETS, createSimulatedDevice } from "./simulator.js";
 import {
@@ -76,23 +76,42 @@ import {
   saveBackupEntry,
   saveUserSettings,
 } from "./backups.js";
+import {
+  MOUSE_BUTTON_LIST,
+  allocateMacroSector,
+  blankSector,
+  compileMacroBytecode,
+  describeRawOp,
+  describeStep,
+  encodeMacroSector,
+  inspectMacroPool,
+  isBlankSector,
+  loadMacroLibrary,
+  macroPoolRange,
+  macroReferences,
+  makeMacroId,
+  saveMacroLibrary,
+  stepsFromRecording,
+} from "./macros.js";
 
 const initialUrlView = parseUrlViewParams(typeof location !== "undefined" ? location.search : "");
 const initialUserSettings = loadUserSettings();
 const sound = createSoundEngine({ enabled: initialUserSettings.soundEnabled });
 const AUTO_SAVE_DEBOUNCE_MS = 700;
 const AUTO_CONNECT_TIMEOUT_MS = 5000;
+const OFFLINE_BANNER_DELAY_MS = 3500;
 const STAGE_COLORS = ["#38bdf8", "#06d6f0", "#10b981", "#f59e0b", "#f43f5e"];
 const COLOR_SWATCHES = ["#06d6f0", "#0088ff", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#ffffff", "#ff6b00"];
 const TAB_META = Object.freeze({
   about: { index: "00", title: "About", eyebrow: "// 00 · OVERVIEW & PROTOCOL", glyph: "◈", watermark: "ABOUT" },
   sensitivity: { index: "01", title: "Sensitivity", eyebrow: "// 01 · SENSOR & DPI CURVE", glyph: "◎", watermark: "SENSITIVITY" },
   assignments: { index: "02", title: "Assignments", eyebrow: "// 02 · BUTTON MATRIX & G-SHIFT", glyph: "⊞", watermark: "ASSIGNMENTS" },
-  lighting: { index: "03", title: "Lighting", eyebrow: "// 03 · OPTICAL & RGB TELEMETRY", glyph: "✦", watermark: "LIGHTING" },
-  profiles: { index: "04", title: "Profiles", eyebrow: "// 04 · ONBOARD MEMORY SLOTS", glyph: "▤", watermark: "PROFILES" },
-  changes: { index: "05", title: "Changes", eyebrow: "// 05 · LIVE DIFF & SELECTIVE REVERT", glyph: "±", watermark: "CHANGES" },
-  backups: { index: "06", title: "Backups", eyebrow: "// 06 · FLASH SNAPSHOT ARCHIVE", glyph: "⛁", watermark: "BACKUPS" },
-  diagnostics: { index: "07", title: "Diagnostics", eyebrow: "// 07 · HID++ PROTOCOL & MATRIX", glyph: "⌘", watermark: "DIAGNOSTICS" },
+  macros: { index: "03", title: "Macros", eyebrow: "// 03 · ONBOARD MACRO BYTECODE", glyph: "⟐", watermark: "MACROS" },
+  lighting: { index: "04", title: "Lighting", eyebrow: "// 04 · OPTICAL & RGB TELEMETRY", glyph: "✦", watermark: "LIGHTING" },
+  profiles: { index: "05", title: "Profiles", eyebrow: "// 05 · ONBOARD MEMORY SLOTS", glyph: "▤", watermark: "PROFILES" },
+  changes: { index: "06", title: "Changes", eyebrow: "// 06 · LIVE DIFF & SELECTIVE REVERT", glyph: "±", watermark: "CHANGES" },
+  backups: { index: "07", title: "Backups", eyebrow: "// 07 · FLASH SNAPSHOT ARCHIVE", glyph: "⛁", watermark: "BACKUPS" },
+  diagnostics: { index: "08", title: "Diagnostics", eyebrow: "// 08 · HID++ PROTOCOL & MATRIX", glyph: "⌘", watermark: "DIAGNOSTICS" },
 });
 
 const FW_PREFIX_HELP = Object.freeze({
@@ -253,6 +272,13 @@ const state = {
   originalProfileBytes: new Map(), // slot (1..N) -> Uint8Array
   emptySlots: new Set(),         // slots with erased/bad-CRC user flash
   romProfiles: [],               // factory ROM Profile[]
+  macroSectors: new Map(),       // sector -> Uint8Array (spare flash sectors N+1..sectorCount-1)
+  macroLibrary: loadMacroLibrary(),
+  selectedMacroId: null,
+  recordingMacro: false,
+  macroCaptureDelays: true,
+  _macroRecEvents: [],
+  _macroRecCleanup: null,
 
   // Page-load backup tracking, browser backups, session Undo stack, & Changes view state
   pageLoadBackedUpDevices: new Set(),
@@ -281,6 +307,7 @@ const state = {
   autoSaveTimer: null,
   savedBadgeTimer: null,
   saveStatus: "idle",            // "idle" | "pending" | "saving" | "saved" | "error"
+  savedLabel: "",
   lastEditReason: null,
 
   // UI view state
@@ -300,11 +327,22 @@ const state = {
   connecting: null,              // null | "auto" | "manual"
   connectingPhase: "",
   autoConnectNote: null,
+  linkLost: false,
+  linkLostReason: "",
+  offlineBannerVisible: false,
+  _offlineBannerTimer: null,
+  interruptedOps: [],            // [{ key, label, phase: "interrupted"|"queued", interruptedAt, run }]
+  resumingOp: null,              // null | { label, index, total, showBanner }
+  _resumeInFlight: false,
+  suppressAutoSaveOnReconnect: false,
   wakeListening: false,
   _connectSeq: 0,
   _connectAbort: null,
   _wakeCleanups: [],
   _wakeStopPromise: Promise.resolve(),
+  _linkWatchdogTimer: null,
+  _linkPingInFlight: false,
+  _linkMisses: 0,
   simulatedPresetId: null,
   selectedSimPresetId: SIMULATOR_PRESETS[0].id,
   _virtualHidDevice: null,
@@ -489,6 +527,17 @@ function getLiveChangesState() {
 }
 
 function updateTabBadges() {
+  const macrosBadge = $("#macros-tab-count");
+  if (macrosBadge) {
+    const devId = currentMacroDeviceKey();
+    const onboardCount = state.connected
+      ? inspectMacroPool(state.macroSectors, state.profiles, state.macroLibrary, devId).filter((s) => s.kind === "macro")
+          .length
+      : 0;
+    macrosBadge.textContent = String(onboardCount);
+    macrosBadge.hidden = onboardCount === 0;
+  }
+
   const backupsBadge = $("#backups-tab-count");
   if (backupsBadge) {
     const count = state.savedBackups.length;
@@ -552,6 +601,7 @@ function syncUrlParams({ push = false } = {}) {
 }
 
 function setActiveTab(tab, { pushHistory = true } = {}) {
+  stopMacroRecording({ discard: true, rerender: false });
   state.activeTab = tab;
   if (tab && tab !== "about") state.lastConnectedTab = tab;
   state.recordingKey = false;
@@ -642,31 +692,48 @@ function renderSaveStatusPill() {
   if (!pill) return;
   if (!state.connected) {
     pill.hidden = true;
+    pill.removeAttribute("title");
     return;
   }
-  if (state.busy || state.saveStatus === "saving") {
+  if (state.resumingOp) {
     pill.hidden = false;
     pill.className = "save-status-pill is-saving";
+    pill.title = `Automatically resuming: ${state.resumingOp.label}`;
+    pill.innerHTML = `${ACTIVITY_BARS_HTML}<span>Resuming…</span>`;
+  } else if (state.busy || state.saveStatus === "saving") {
+    pill.hidden = false;
+    pill.className = "save-status-pill is-saving";
+    pill.removeAttribute("title");
     pill.innerHTML = `${ACTIVITY_BARS_HTML}<span>${esc(state.busyLabel || "Saving…")}</span>`;
+  } else if (state.linkLost && state.interruptedOps.length > 0) {
+    const hasInterrupted = state.interruptedOps.some((o) => o.phase === "interrupted");
+    pill.hidden = false;
+    pill.className = "save-status-pill is-pending";
+    pill.title = state.interruptedOps.map((o) => o.label).join(" · ");
+    pill.textContent = hasInterrupted ? "Interrupted · Waiting" : "Queued · Offline";
   } else if (state.saveStatus === "pending" && state.autoSave && !state.usingRom) {
     pill.hidden = false;
     pill.className = "save-status-pill is-pending";
+    pill.removeAttribute("title");
     pill.textContent = state.isDraggingDpi ? "Release to save…" : "Pending save…";
   } else if (state.saveStatus === "saved") {
     pill.hidden = false;
     pill.className = "save-status-pill is-saved";
-    pill.textContent = "✓ Saved to mouse";
+    pill.removeAttribute("title");
+    pill.textContent = state.savedLabel || "✓ Saved to mouse";
   } else if (state.saveStatus === "error") {
     pill.hidden = false;
     pill.className = "save-status-pill is-error";
+    pill.removeAttribute("title");
     pill.textContent = "Save failed";
   } else {
     pill.hidden = true;
+    pill.removeAttribute("title");
   }
 }
 
 function scheduleAutoSave(delayMs = AUTO_SAVE_DEBOUNCE_MS) {
-  if (!state.connected || !state.autoSave || state.usingRom || state.isDraggingDpi || !hasUnsavedChanges()) {
+  if (!state.connected || !state.autoSave || state.usingRom || state.linkLost || state.isDraggingDpi || !hasUnsavedChanges()) {
     return;
   }
   if (state.autoSaveTimer) clearTimeout(state.autoSaveTimer);
@@ -686,14 +753,19 @@ function scheduleAutoSave(delayMs = AUTO_SAVE_DEBOUNCE_MS) {
 
 function updateDirtyHeader({ edited = true, reason = null } = {}) {
   const dirty = hasUnsavedChanges();
+  if (edited) {
+    state.suppressAutoSaveOnReconnect = false;
+  }
   if (edited && reason) {
     state.lastEditReason = reason;
   }
   if (edited && dirty && (state.saveStatus === "saved" || state.saveStatus === "error")) {
     state.saveStatus = "idle";
+    state.savedLabel = "";
   }
 
-  const showManualControls = state.connected && dirty && (!state.autoSave || state.saveStatus === "error" || state.usingRom);
+  const showManualControls =
+    state.connected && dirty && (!state.autoSave || state.saveStatus === "error" || state.usingRom || state.suppressAutoSaveOnReconnect);
   $("#dirty-controls").hidden = !showManualControls;
   if (showManualControls) {
     const count = dirtySlots().length + (isDirectoryDirty() ? 1 : 0);
@@ -717,15 +789,22 @@ function updateDirtyHeader({ edited = true, reason = null } = {}) {
         state.autoSaveTimer = null;
       }
       state.saveStatus = "pending";
+    } else if (state.linkLost) {
+      queuePendingAutoSaveWhileOffline();
     } else if (!state.busy) {
       scheduleAutoSave();
     }
-  } else if (!dirty && state.saveStatus === "pending") {
-    if (state.autoSaveTimer) {
-      clearTimeout(state.autoSaveTimer);
-      state.autoSaveTimer = null;
+  } else if (!dirty) {
+    if (state.saveStatus === "pending") {
+      if (state.autoSaveTimer) {
+        clearTimeout(state.autoSaveTimer);
+        state.autoSaveTimer = null;
+      }
+      state.saveStatus = "idle";
     }
-    state.saveStatus = "idle";
+    if (state.interruptedOps.some((o) => o.key === "save")) {
+      removeInterruptedOpByKey("save");
+    }
   }
 
   renderSaveStatusPill();
@@ -846,7 +925,7 @@ async function syncLiveDeviceStatus({ followProfile = true } = {}) {
       if (slot && slot !== state.activeSlot) {
         state.activeSlot = slot;
         profileChanged = true;
-        if (followProfile && !isSlotDirty(state.editingSlot) && !state.recordingKey && !state.isDraggingDpi && !isEditingTextInput()) {
+        if (followProfile && !isSlotDirty(state.editingSlot) && !state.recordingKey && !state.recordingMacro && !state.isDraggingDpi && !isEditingTextInput()) {
           state.editingSlot = slot;
         }
       }
@@ -874,8 +953,349 @@ async function syncLiveDeviceStatus({ followProfile = true } = {}) {
   }
 }
 
+function clearOfflineBannerTimer() {
+  if (state._offlineBannerTimer !== null) {
+    clearTimeout(state._offlineBannerTimer);
+    state._offlineBannerTimer = null;
+  }
+}
+
+function scheduleOfflineBanner() {
+  if (state.offlineBannerVisible || state._offlineBannerTimer !== null) return;
+  state._offlineBannerTimer = setTimeout(() => {
+    state._offlineBannerTimer = null;
+    if (!state.connected || !state.linkLost) return;
+    state.offlineBannerVisible = true;
+    renderBanners();
+  }, OFFLINE_BANNER_DELAY_MS);
+}
+
+function removeInterruptedOpByKey(key) {
+  const before = state.interruptedOps.length;
+  state.interruptedOps = state.interruptedOps.filter((o) => o.key !== key);
+  if (state.interruptedOps.length !== before) {
+    renderBanners();
+    renderSaveStatusPill();
+  }
+}
+
+function clearInterruptedOps({ cancelled = false } = {}) {
+  const count = state.interruptedOps.length;
+  const hadSave = state.interruptedOps.some((o) => o.key === "save");
+  state.interruptedOps = [];
+  if (cancelled && hadSave && hasUnsavedChanges()) {
+    state.suppressAutoSaveOnReconnect = true;
+  }
+  if (cancelled && count > 0) {
+    toast(
+      count === 1 ? "Cancelled pending operation." : `Cancelled ${count} pending operations.`,
+      "info",
+      2800
+    );
+  }
+  renderHeader();
+  renderBanners();
+  updateDirtyHeader({ edited: false });
+}
+
+function upsertInterruptedOp({ key, label, phase = "interrupted", run }) {
+  const idx = state.interruptedOps.findIndex((o) => o.key === key);
+  const entry = {
+    key,
+    label,
+    phase,
+    interruptedAt: Date.now(),
+    run,
+  };
+  if (idx >= 0) {
+    if (state.interruptedOps[idx].phase === "interrupted") {
+      entry.phase = "interrupted";
+    }
+    state.interruptedOps[idx] = entry;
+    return { existed: true, entry };
+  }
+  state.interruptedOps.push(entry);
+  return { existed: false, entry };
+}
+
+function requeueInterruptedOpsAtFront(ops) {
+  const existingKeys = new Set(state.interruptedOps.map((o) => o.key));
+  const toPrepend = [];
+  for (const op of ops) {
+    if (!existingKeys.has(op.key)) {
+      toPrepend.push({ ...op, phase: "interrupted", interruptedAt: Date.now() });
+      existingKeys.add(op.key);
+    }
+  }
+  if (toPrepend.length > 0) {
+    state.interruptedOps = [...toPrepend, ...state.interruptedOps];
+  }
+}
+
+function recordInterruptedOp({ key, label, phase = "interrupted", run, silentToast = false }) {
+  const wasOffline = state.linkLost;
+  const { existed } = upsertInterruptedOp({ key, label, phase, run });
+  if (!wasOffline) {
+    setLinkLost(true, "interrupted", { silentToast: true });
+  }
+  if (!silentToast && !(phase === "queued" && existed)) {
+    const model = state.dev?.model || "mouse";
+    const msg =
+      phase === "interrupted"
+        ? `Operation interrupted (${label}) — will resume automatically when ${model} reconnects.`
+        : `Mouse is offline — queued "${label}". Will run automatically when ${model} reconnects.`;
+    toast(msg, "info", 4800);
+  }
+  renderHeader();
+  renderBanners();
+  renderSaveStatusPill();
+}
+
+function queuePendingAutoSaveWhileOffline() {
+  if (!state.connected || !state.autoSave || state.usingRom || !state.linkLost || !hasUnsavedChanges()) return;
+  const slotsToWrite = dirtySlots();
+  const dirChanged = isDirectoryDirty();
+  if (slotsToWrite.length === 0 && !dirChanged) return;
+  const label = describeSavedChanges(slotsToWrite, dirChanged, state.lastEditReason);
+  recordInterruptedOp({
+    key: "save",
+    label: `Save: ${label}`,
+    phase: "queued",
+    run: (opts) => saveChangesToMouse({ auto: true, ...opts }),
+  });
+}
+
+async function resumeInterruptedOperations({ showBanner = false } = {}) {
+  if (!state.connected || !state.dev || state.linkLost || state._resumeInFlight) return;
+  if (state.interruptedOps.length === 0) return;
+
+  state._resumeInFlight = true;
+  const queue = state.interruptedOps.splice(0, state.interruptedOps.length);
+  const total = queue.length;
+  const completedLabels = [];
+  const model = state.dev?.model || "mouse";
+
+  toast(
+    total === 1
+      ? `Reconnected to ${model} — automatically resuming: ${queue[0].label}…`
+      : `Reconnected to ${model} — automatically resuming ${total} operations…`,
+    "info",
+    4000
+  );
+
+  try {
+    // Give wireless mouse MCU/flash a brief settle beat after radio link-up before writing sectors
+    if (state.dev?.wireless && !state.simulatedPresetId) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      if (!state.connected || !state.dev) return;
+      if (state.linkLost) {
+        requeueInterruptedOpsAtFront(queue);
+        return;
+      }
+    }
+
+    for (let i = 0; i < queue.length; i++) {
+      const op = queue[i];
+      if (!state.connected || !state.dev) return;
+      if (state.linkLost) {
+        requeueInterruptedOpsAtFront(queue.slice(i));
+        toast(
+          `Connection lost again — "${op.label}" interrupted. Will retry automatically when ${model} reconnects.`,
+          "info",
+          4800
+        );
+        return;
+      }
+      state.resumingOp = { label: op.label, index: i + 1, total, showBanner };
+      renderBanners();
+      renderSaveStatusPill();
+
+      let result = "failed";
+      try {
+        result = await op.run({ resuming: true });
+      } catch (err) {
+        if (isLinkOfflineError(err)) {
+          setLinkLost(true, "interrupted", { silentToast: true });
+          result = "offline";
+        } else {
+          toast(`Auto-resume failed (${op.label}): ${err.message}`, "error", 6500);
+          result = "failed";
+        }
+      }
+
+      if (result === "offline" || state.linkLost) {
+        requeueInterruptedOpsAtFront(queue.slice(i));
+        toast(
+          `Connection lost again — "${op.label}" interrupted. Will retry automatically when ${model} reconnects.`,
+          "info",
+          4800
+        );
+        return;
+      }
+      if (result === "ok") {
+        completedLabels.push(op.label);
+      }
+    }
+
+    if (completedLabels.length > 0 && state.connected && !state.linkLost) {
+      const summary =
+        completedLabels.length === 1
+          ? completedLabels[0]
+          : `${completedLabels.length} operations (${completedLabels.join(", ")})`;
+      toast(`Resumed & completed: ${summary}`, "success", 4200);
+
+      state.saveStatus = "saved";
+      state.savedLabel = "✓ Resumed";
+      if (state.savedBadgeTimer) clearTimeout(state.savedBadgeTimer);
+      state.savedBadgeTimer = setTimeout(() => {
+        state.savedBadgeTimer = null;
+        if (state.saveStatus === "saved") {
+          state.saveStatus = "idle";
+          state.savedLabel = "";
+          renderSaveStatusPill();
+        }
+      }, 2800);
+    }
+  } finally {
+    state.resumingOp = null;
+    state._resumeInFlight = false;
+    renderHeader();
+    renderBanners();
+    renderSaveStatusPill();
+    if (state.connected && !state.linkLost) {
+      syncLiveDeviceStatus();
+      if (state.autoSave && !state.usingRom && hasUnsavedChanges() && !state.busy && !state.suppressAutoSaveOnReconnect) {
+        scheduleAutoSave(300);
+      }
+    }
+  }
+}
+
+function stopLinkWatchdog() {
+  if (state._linkWatchdogTimer !== null) {
+    clearTimeout(state._linkWatchdogTimer);
+    state._linkWatchdogTimer = null;
+  }
+  state._linkPingInFlight = false;
+  state._linkMisses = 0;
+}
+
+function setLinkLost(lost, reason = "", { silentToast = false } = {}) {
+  const next = Boolean(lost);
+  const changed = next !== state.linkLost;
+  state.linkLost = next;
+  state.linkLostReason = next ? reason : "";
+  const shell = $("#app");
+  if (shell) shell.classList.toggle("is-offline", next);
+
+  if (!changed) return;
+
+  if (next) {
+    clearAutoSaveTimers();
+    if (state.saveStatus === "pending") state.saveStatus = "idle";
+    state.offlineBannerVisible = false;
+    clearOfflineBannerTimer();
+    scheduleOfflineBanner();
+    if (!silentToast) {
+      toast(
+        `${state.dev?.model || "Mouse"} connection lost — turn it back on or wiggle to wake. Waiting to reconnect…`,
+        "info",
+        4200
+      );
+    }
+    renderHeader();
+    renderBanners();
+    updateDirtyHeader({ edited: false });
+    scheduleLinkWatchdog(2500);
+  } else {
+    const hadVisibleBanner = state.offlineBannerVisible;
+    clearOfflineBannerTimer();
+    state.offlineBannerVisible = false;
+    state._linkMisses = 0;
+    renderHeader();
+    updateDirtyHeader({ edited: false });
+
+    if (state.interruptedOps.length > 0) {
+      renderBanners();
+      resumeInterruptedOperations({ showBanner: hadVisibleBanner });
+    } else {
+      renderBanners();
+      toast(`Reconnected to ${state.dev?.model || "mouse"}!`, "success", 3200);
+      syncLiveDeviceStatus();
+      if (state.autoSave && !state.usingRom && hasUnsavedChanges() && !state.busy && !state.suppressAutoSaveOnReconnect) {
+        scheduleAutoSave(250);
+      }
+    }
+    scheduleLinkWatchdog(5000);
+  }
+}
+
+async function checkDeviceLink({ manual = false } = {}) {
+  if (!state.connected || !state.dev || state.simulatedPresetId) return true;
+  if (state.busy || state.isDraggingDpi || state._linkPingInFlight || state._resumeInFlight) return !state.linkLost;
+  state._linkPingInFlight = true;
+  try {
+    const res = await state.dev.ping({ timeout: manual ? 600 : 450, quiet: !manual });
+    if (!state.connected || !state.dev) return false;
+    if (res.ok) {
+      state._linkMisses = 0;
+      if (state.linkLost) {
+        setLinkLost(false);
+      } else if (manual) {
+        toast(`${state.dev.model} link is active.`, "success", 2200);
+      }
+      return true;
+    }
+    const isReceiverOffline = Boolean(res.error?.receiver && (res.error.code === 0x04 || res.error.code === 0x08 || res.error.code === 0x09));
+    state._linkMisses += 1;
+    if (isReceiverOffline || state._linkMisses >= 2 || manual) {
+      if (!state.linkLost) {
+        setLinkLost(true, isReceiverOffline ? "off" : "timeout");
+      } else if (manual) {
+        toast("Mouse still didn't answer — make sure it's switched on and wiggle it to wake.", "info", 3800);
+      }
+    }
+    return false;
+  } finally {
+    state._linkPingInFlight = false;
+  }
+}
+
+function scheduleLinkWatchdog(delayMs = null) {
+  if (state._linkWatchdogTimer !== null) {
+    clearTimeout(state._linkWatchdogTimer);
+    state._linkWatchdogTimer = null;
+  }
+  if (!state.connected || !state.dev || (!state.dev.wireless && !state.linkLost) || state.simulatedPresetId) return;
+  const ms = delayMs ?? (state.linkLost ? 3000 : 5000);
+  state._linkWatchdogTimer = setTimeout(async () => {
+    state._linkWatchdogTimer = null;
+    if (!state.connected || !state.dev || (!state.dev.wireless && !state.linkLost) || state.simulatedPresetId) return;
+    if (typeof document === "undefined" || document.visibilityState === "visible") {
+      await checkDeviceLink({ manual: false });
+    }
+    scheduleLinkWatchdog();
+  }, ms);
+}
+
 function handleDeviceEvent(ev) {
   if (!state.connected || !state.dev) return;
+
+  if (ev.type === "linkChanged") {
+    if (!ev.connected) {
+      setLinkLost(true, ev.reason || "off", { silentToast: state.busy });
+    } else if (state.linkLost) {
+      setLinkLost(false);
+    } else {
+      syncLiveDeviceStatus();
+    }
+    return;
+  }
+
+  // Any live HID++ 2.0 event from the mouse confirms the wireless link is back online
+  if (state.linkLost) {
+    setLinkLost(false);
+  }
 
   if (ev.type === "profileChanged") {
     const newSlot = resolveSlotForSector(ev.sector);
@@ -883,7 +1303,7 @@ function handleDeviceEvent(ev) {
     const prevEditing = state.editingSlot;
     state.activeSlot = newSlot;
 
-    const canFollow = !isSlotDirty(state.editingSlot) && !state.busy && !state.recordingKey && !state.isDraggingDpi && !isEditingTextInput();
+    const canFollow = !isSlotDirty(state.editingSlot) && !state.busy && !state.recordingKey && !state.recordingMacro && !state.isDraggingDpi && !isEditingTextInput();
     if (canFollow) {
       state.editingSlot = newSlot;
     }
@@ -963,14 +1383,26 @@ function attachDeviceEventListener(dev) {
 
 async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   clearAutoSaveTimers();
+  clearOfflineBannerTimer();
+  stopLinkWatchdog();
   state.dev = dev;
   state.connected = true;
+  state.linkLost = false;
+  state.linkLostReason = "";
+  state.offlineBannerVisible = false;
+  const shell = $("#app");
+  if (shell) shell.classList.remove("is-offline");
   state.offlineBackupsOpen = false;
   if (isPageLoad) {
     state.latestBackupDoc = null;
     state.undoStack = [];
+    state.interruptedOps = [];
+    state.resumingOp = null;
+    state._resumeInFlight = false;
+    state.suppressAutoSaveOnReconnect = false;
   }
   state.saveStatus = "idle";
+  state.savedLabel = "";
   state.lastEditReason = null;
   state.traceLog = [];
   state.activeDpiIndex = null;
@@ -1076,6 +1508,20 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
     state.activeSlot = foundIdx >= 0 ? foundIdx + 1 : 1;
   }
 
+  // Read onboard macro flash pool (sectors after user profiles) and sync existing macros into library
+  state.macroLibrary = loadMacroLibrary(activeBackupStorage());
+  state.macroSectors = new Map();
+  const pool = macroPoolRange(info, state.directory);
+  for (const sec of pool.sectors) {
+    try {
+      const raw = await dev.readSector(sec);
+      state.macroSectors.set(sec, new Uint8Array(raw));
+    } catch {
+      // tolerate firmware with fewer readable auxiliary sectors
+    }
+  }
+  syncOnboardMacrosIntoLibrary();
+
   state.editingSlot = state.activeSlot;
   state.activeDpiIndex = currentDpiIdx ?? state.profiles.get(state.activeSlot)?.defaultDpiIndex ?? 0;
   if (state.ledZones.length === 0 && state.activeTab === "lighting") {
@@ -1097,6 +1543,7 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   }
 
   renderAll();
+  scheduleLinkWatchdog(5000);
 }
 
 function stopWakeReconnectListener() {
@@ -1139,7 +1586,7 @@ async function startWakeReconnectListener(hidDevices, expectedSeq) {
       let triggered = false;
       const onWakeReport = async (ev) => {
         if (triggered) return;
-        if (ev.reportId !== 0x10 && ev.reportId !== 0x11) return;
+        if (ev.reportId !== 0x10 && ev.reportId !== 0x11 && ev.reportId !== DJ) return;
         if (state.connected || state.connecting) return;
         triggered = true;
         await stopWakeReconnectListener();
@@ -1175,6 +1622,12 @@ function cancelPendingConnection() {
       // ignore
     }
     state._connectAbort = null;
+  }
+  if (state.connected && !state.info && state.dev) {
+    const partial = state.dev;
+    state.dev = null;
+    state.connected = false;
+    partial.close().catch(() => {});
   }
   state.connecting = null;
   state.connectingPhase = "";
@@ -1410,6 +1863,18 @@ async function tryAutoConnectWebHid() {
 
 async function disconnectDevice(silent = false) {
   clearAutoSaveTimers();
+  clearOfflineBannerTimer();
+  stopLinkWatchdog();
+  state.linkLost = false;
+  state.linkLostReason = "";
+  state.offlineBannerVisible = false;
+  state.interruptedOps = [];
+  state.resumingOp = null;
+  state._resumeInFlight = false;
+  state.suppressAutoSaveOnReconnect = false;
+  state.savedLabel = "";
+  const shell = $("#app");
+  if (shell) shell.classList.remove("is-offline");
   state.autoConnectNote = null;
   await stopWakeReconnectListener();
   if (state._unsubTrace) {
@@ -1442,6 +1907,8 @@ async function disconnectDevice(silent = false) {
   state.profiles.clear();
   state.originalProfileBytes.clear();
   state.emptySlots.clear();
+  state.macroSectors.clear();
+  stopMacroRecording({ discard: true, rerender: false });
   if (!silent) toast("Disconnected from mouse.", "info");
   renderAll();
 }
@@ -1501,6 +1968,9 @@ function buildCurrentLiveBackupDoc() {
       const sector = state.directory?.entries[slot - 1]?.sector ?? slot;
       patchMap.set(sector, bytes);
     }
+    for (const [sector, bytes] of state.macroSectors.entries()) {
+      patchMap.set(sector, bytes);
+    }
     return buildPatchedBackupDocument(state.latestBackupDoc, {
       updatedSectors: patchMap,
       currentProfile: activeSector,
@@ -1515,6 +1985,9 @@ function buildCurrentLiveBackupDoc() {
   }
   for (const [slot, bytes] of state.originalProfileBytes.entries()) {
     const sector = state.directory?.entries[slot - 1]?.sector ?? slot;
+    sectors["0x" + sector.toString(16).toUpperCase().padStart(4, "0")] = bytesToHex(bytes);
+  }
+  for (const [sector, bytes] of state.macroSectors.entries()) {
     sectors["0x" + sector.toString(16).toUpperCase().padStart(4, "0")] = bytesToHex(bytes);
   }
   return {
@@ -1536,8 +2009,22 @@ function pushUndoSnapshot(label) {
   updateTabBadges();
 }
 
-async function performUndo() {
-  if (!state.dev || !state.connected || state.busy || state.undoStack.length === 0) return;
+async function performUndo({ resuming = false } = {}) {
+  if (!state.dev || !state.connected || state.busy || state.undoStack.length === 0) return "skipped";
+  const nextStep = state.undoStack[state.undoStack.length - 1];
+  const opLabel = `Undo: ${nextStep.label}`;
+  if (state.linkLost) {
+    if (!resuming) {
+      recordInterruptedOp({
+        key: "undo",
+        label: opLabel,
+        phase: "queued",
+        run: (opts) => performUndo(opts),
+      });
+    }
+    return "offline";
+  }
+
   const step = state.undoStack.pop();
   clearAutoSaveTimers();
   setBusy(true, "Undoing…");
@@ -1545,14 +2032,31 @@ async function performUndo() {
   try {
     const written = await state.dev.restoreBackup(step.backupDoc);
     await loadDeviceState(state.dev, { isPageLoad: false });
-    toast(
-      written.length > 0 ? `Undid: ${step.label}` : "Mouse flash already matches previous state.",
-      "info",
-      2800
-    );
+    if (!resuming) {
+      toast(
+        written.length > 0 ? `Undid: ${step.label}` : "Mouse flash already matches previous state.",
+        "info",
+        2800
+      );
+    }
+    return "ok";
   } catch (err) {
     state.undoStack.push(step);
+    if (isLinkOfflineError(err)) {
+      if (resuming) {
+        setLinkLost(true, "interrupted", { silentToast: true });
+      } else {
+        recordInterruptedOp({
+          key: "undo",
+          label: opLabel,
+          phase: "interrupted",
+          run: (opts) => performUndo(opts),
+        });
+      }
+      return "offline";
+    }
     toast(`Undo failed: ${err.message}`, "error", 6000);
+    return "failed";
   } finally {
     setBusy(false);
     renderAll();
@@ -1613,46 +2117,94 @@ async function capturePageLoadBackup(dev) {
   }
 }
 
-async function initializeUserFlashFromRom() {
-  if (!state.dev || !state.usingRom || state.busy) return;
+async function initializeUserFlashFromRom({ resuming = false } = {}) {
+  if (!state.dev || !state.usingRom || state.busy) return "skipped";
+  const opLabel = "Initialize user flash from factory ROM";
+  if (state.linkLost) {
+    if (!resuming) {
+      recordInterruptedOp({
+        key: "init-rom",
+        label: opLabel,
+        phase: "queued",
+        run: (opts) => initializeUserFlashFromRom(opts),
+      });
+    }
+    return "offline";
+  }
   setBusy(true, "Initializing flash…");
   renderBanners();
+  let pushedUndo = false;
   try {
-    pushUndoSnapshot("Initialize user flash from factory ROM");
+    pushUndoSnapshot(opLabel);
+    pushedUndo = true;
     await state.dev.initUserProfiles();
     await loadDeviceState(state.dev, { isPageLoad: false });
-    toast("Factory ROM profiles copied to writable user flash!", "success", 5000);
+    if (!resuming) {
+      toast("Factory ROM profiles copied to writable user flash!", "success", 5000);
+    }
+    return "ok";
   } catch (err) {
+    if (pushedUndo) state.undoStack.pop();
+    if (isLinkOfflineError(err)) {
+      if (resuming) {
+        setLinkLost(true, "interrupted", { silentToast: true });
+      } else {
+        recordInterruptedOp({
+          key: "init-rom",
+          label: opLabel,
+          phase: "interrupted",
+          run: (opts) => initializeUserFlashFromRom(opts),
+        });
+      }
+      return "offline";
+    }
     toast(`Initialization failed: ${err.message}`, "error", 6000);
+    return "failed";
   } finally {
     setBusy(false);
     renderAll();
   }
 }
 
-async function saveChangesToMouse({ auto = false } = {}) {
-  if (!state.dev || state.busy) return;
+async function saveChangesToMouse({ auto = false, resuming = false } = {}) {
+  if (!state.dev || state.busy) return "skipped";
   if (state.autoSaveTimer) {
     clearTimeout(state.autoSaveTimer);
     state.autoSaveTimer = null;
   }
   if (state.usingRom) {
-    if (!auto) toast("Initialize writable user profiles first before saving.", "error");
-    return;
+    if (!auto && !resuming) toast("Initialize writable user profiles first before saving.", "error");
+    return "skipped";
   }
   const slotsToWrite = dirtySlots();
   const dirChanged = isDirectoryDirty();
   if (slotsToWrite.length === 0 && !dirChanged) {
-    if (!auto) toast("No unsaved changes.", "info");
-    return;
+    if (!auto && !resuming) toast("No unsaved changes.", "info");
+    return "skipped";
   }
 
   const editReason = state.lastEditReason;
-  state.lastEditReason = null;
   const changeLabel = describeSavedChanges(slotsToWrite, dirChanged, editReason);
+  const opLabel = `Save: ${changeLabel}`;
+
+  if (state.linkLost) {
+    if (!resuming) {
+      recordInterruptedOp({
+        key: "save",
+        label: opLabel,
+        phase: "queued",
+        run: (opts) => saveChangesToMouse({ auto: true, ...opts }),
+      });
+    }
+    return "offline";
+  }
+
+  state.lastEditReason = null;
+  state.suppressAutoSaveOnReconnect = false;
   pushUndoSnapshot(changeLabel);
 
   state.saveStatus = "saving";
+  state.savedLabel = "";
   setBusy(true, "Saving to mouse…");
   const saveBtn = $("#btn-save");
   if (saveBtn) {
@@ -1661,6 +2213,7 @@ async function saveChangesToMouse({ auto = false } = {}) {
   }
 
   let succeeded = false;
+  let result = "failed";
   try {
     const updatedSectors = new Map();
     for (const slot of slotsToWrite) {
@@ -1705,17 +2258,20 @@ async function saveChangesToMouse({ auto = false } = {}) {
     updateTabBadges();
 
     succeeded = true;
+    result = "ok";
     state.saveStatus = "saved";
+    state.savedLabel = resuming ? "✓ Resumed" : "✓ Saved to mouse";
     if (state.savedBadgeTimer) clearTimeout(state.savedBadgeTimer);
     state.savedBadgeTimer = setTimeout(() => {
       state.savedBadgeTimer = null;
       if (state.saveStatus === "saved") {
         state.saveStatus = "idle";
+        state.savedLabel = "";
         renderSaveStatusPill();
       }
     }, 2600);
 
-    if (!auto) {
+    if (!auto && !resuming) {
       const totalSectors = slotsToWrite.length + (dirChanged ? 1 : 0);
       toast(
         `Saved ${totalSectors} ${totalSectors === 1 ? "sector" : "sectors"} to onboard flash!`,
@@ -1725,8 +2281,25 @@ async function saveChangesToMouse({ auto = false } = {}) {
     }
   } catch (err) {
     state.undoStack.pop();
-    state.saveStatus = "error";
-    toast(`Save failed: ${err.message}`, "error", 7500);
+    if (isLinkOfflineError(err)) {
+      result = "offline";
+      state.lastEditReason = editReason;
+      state.saveStatus = "idle";
+      if (resuming) {
+        setLinkLost(true, "interrupted", { silentToast: true });
+      } else {
+        recordInterruptedOp({
+          key: "save",
+          label: opLabel,
+          phase: "interrupted",
+          run: (opts) => saveChangesToMouse({ auto: true, ...opts }),
+        });
+      }
+    } else {
+      result = "failed";
+      state.saveStatus = "error";
+      toast(`Save failed: ${err.message}`, "error", 7500);
+    }
   } finally {
     setBusy(false);
     if (saveBtn) {
@@ -1745,32 +2318,46 @@ async function saveChangesToMouse({ auto = false } = {}) {
       }
     }
     // Flush any edits made while the previous write was in flight
-    if (succeeded && state.autoSave && !state.usingRom && hasUnsavedChanges()) {
+    if (succeeded && state.autoSave && !state.usingRom && !state.linkLost && hasUnsavedChanges()) {
       scheduleAutoSave();
     }
   }
+  return result;
 }
 
-async function applySelectiveRevertItems(baselineEntry, items, { label = null } = {}) {
-  if (!state.dev || !state.info || !baselineEntry || !items || items.length === 0) return;
+async function applySelectiveRevertItems(baselineEntry, items, { label = null, resuming = false } = {}) {
+  if (!state.dev || !state.info || !baselineEntry || !items || items.length === 0 || state.busy) return "skipped";
   const liveDoc = buildCurrentLiveBackupDoc();
-  if (!liveDoc) return;
+  if (!liveDoc) return "skipped";
 
   let plan;
   try {
     plan = computeSelectiveRevertSectors(baselineEntry.backup, liveDoc, items);
   } catch (err) {
     toast(err.message, "error", 6500);
-    return;
+    return "failed";
   }
 
   if (plan.sectorsToWrite.length === 0) {
-    toast("Selected items already match the latest backup.", "info", 2600);
-    return;
+    if (!resuming) toast("Selected items already match the latest backup.", "info", 2600);
+    return "skipped";
   }
 
   const undoLabel =
     label || (items.length === 1 ? `Revert ${items[0].description}` : `Revert ${items.length} changes`);
+
+  if (state.linkLost) {
+    if (!resuming) {
+      recordInterruptedOp({
+        key: "revert",
+        label: undoLabel,
+        phase: "queued",
+        run: (opts) => applySelectiveRevertItems(baselineEntry, items, { label, ...opts }),
+      });
+    }
+    return "offline";
+  }
+
   pushUndoSnapshot(undoLabel);
 
   clearAutoSaveTimers();
@@ -1801,16 +2388,33 @@ async function applySelectiveRevertItems(baselineEntry, items, { label = null } 
       state.selectedChangeIds.delete(it.id);
     }
     await loadDeviceState(state.dev, { isPageLoad: false });
-    toast(
-      items.length === 1
-        ? `Reverted ${items[0].scopeLabel} · ${items[0].fieldLabel} → ${items[0].beforeText}`
-        : `Reverted ${items.length} changes back to "${baselineEntry.name}"!`,
-      "success",
-      3600
-    );
+    if (!resuming) {
+      toast(
+        items.length === 1
+          ? `Reverted ${items[0].scopeLabel} · ${items[0].fieldLabel} → ${items[0].beforeText}`
+          : `Reverted ${items.length} changes back to "${baselineEntry.name}"!`,
+        "success",
+        3600
+      );
+    }
+    return "ok";
   } catch (err) {
     state.undoStack.pop();
+    if (isLinkOfflineError(err)) {
+      if (resuming) {
+        setLinkLost(true, "interrupted", { silentToast: true });
+      } else {
+        recordInterruptedOp({
+          key: "revert",
+          label: undoLabel,
+          phase: "interrupted",
+          run: (opts) => applySelectiveRevertItems(baselineEntry, items, { label, ...opts }),
+        });
+      }
+      return "offline";
+    }
     toast(`Revert failed: ${err.message}`, "error", 6500);
+    return "failed";
   } finally {
     setBusy(false);
     renderAll();
@@ -1821,7 +2425,10 @@ function revertChanges() {
   if (!state.info) return;
   clearAutoSaveTimers();
   state.saveStatus = "idle";
+  state.savedLabel = "";
   state.lastEditReason = null;
+  state.suppressAutoSaveOnReconnect = false;
+  removeInterruptedOpByKey("save");
   if (state.originalDirectoryBytes) {
     const dir = Directory.decode(state.originalDirectoryBytes);
     if (dir) state.directory = dir;
@@ -1839,6 +2446,61 @@ function revertChanges() {
   }
   toast("Reverted unsaved edits.", "info");
   renderAll();
+}
+
+async function applyBackupToMouse(backupDoc, { title = "Apply Backup to Mouse", label = "backup", resuming = false } = {}) {
+  if (!state.dev || !state.info || state.busy) return "skipped";
+  const opLabel = `Apply backup "${label}"`;
+  if (state.linkLost) {
+    if (!resuming) {
+      recordInterruptedOp({
+        key: "backup-apply",
+        label: opLabel,
+        phase: "queued",
+        run: (opts) => applyBackupToMouse(backupDoc, { title, label, ...opts }),
+      });
+    }
+    return "offline";
+  }
+
+  clearAutoSaveTimers();
+  pushUndoSnapshot(`${title}: ${label}`);
+  setBusy(true, "Applying backup…");
+  try {
+    const written = await state.dev.restoreBackup(backupDoc);
+    await loadDeviceState(state.dev, { isPageLoad: false });
+    state.selectedChangeIds.clear();
+    if (!resuming) {
+      toast(
+        written.length > 0
+          ? `Applied (${written.length} ${written.length === 1 ? "sector" : "sectors"} updated & verified)!`
+          : "Mouse onboard memory already matches this backup.",
+        "success",
+        4500
+      );
+    }
+    return "ok";
+  } catch (err) {
+    state.undoStack.pop();
+    if (isLinkOfflineError(err)) {
+      if (resuming) {
+        setLinkLost(true, "interrupted", { silentToast: true });
+      } else {
+        recordInterruptedOp({
+          key: "backup-apply",
+          label: opLabel,
+          phase: "interrupted",
+          run: (opts) => applyBackupToMouse(backupDoc, { title, label, ...opts }),
+        });
+      }
+      return "offline";
+    }
+    toast(`Apply failed: ${err.message}`, "error", 7000);
+    return "failed";
+  } finally {
+    setBusy(false);
+    renderAll();
+  }
 }
 
 function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", label = "backup", confirmLabel = "Apply to Mouse" } = {}) {
@@ -1897,29 +2559,13 @@ function confirmAndApplyBackup(backupDoc, { title = "Apply Backup to Mouse", lab
       $("#modal-confirm", dialog).onclick = async () => {
         $("#modal-confirm", dialog).disabled = true;
         $("#modal-confirm", dialog).innerHTML = `${ACTIVITY_BARS_HTML} Applying &amp; verifying…`;
-        clearAutoSaveTimers();
-        pushUndoSnapshot(`${title}: ${label}`);
-        setBusy(true, "Applying backup…");
-        try {
-          const written = await state.dev.restoreBackup(backupDoc);
+        if (state.linkLost) {
           close();
-          await loadDeviceState(state.dev, { isPageLoad: false });
-          state.selectedChangeIds.clear();
-          toast(
-            written.length > 0
-              ? `Applied (${written.length} ${written.length === 1 ? "sector" : "sectors"} updated & verified)!`
-              : "Mouse onboard memory already matches this backup.",
-            "success",
-            4500
-          );
-        } catch (err) {
-          state.undoStack.pop();
-          close();
-          toast(`Apply failed: ${err.message}`, "error", 7000);
-        } finally {
-          setBusy(false);
-          renderAll();
+          await applyBackupToMouse(backupDoc, { title, label });
+          return;
         }
+        await applyBackupToMouse(backupDoc, { title, label });
+        close();
       };
     }
   );
@@ -2037,7 +2683,7 @@ function updateTopbarAndMasthead({ showOfflineBackups, showAbout }) {
   const crumbTitle = $("#topbar-crumb-title");
 
   if (!state.connected) {
-    if (crumbIndex) crumbIndex.textContent = showOfflineBackups ? "// 06" : "// 00";
+    if (crumbIndex) crumbIndex.textContent = showOfflineBackups ? "// 07" : "// 00";
     if (crumbTitle) crumbTitle.textContent = showOfflineBackups ? "Backups · Offline" : "About";
     return;
   }
@@ -2172,7 +2818,7 @@ function renderHeader() {
   if (autoSaveLabel) autoSaveLabel.classList.toggle("is-default", state.autoSave);
 
   const statusHelp = $("#device-status-help");
-  if (!state.connected) {
+  if (!state.connected || !state.info) {
     if (state.connecting) {
       pill.className = "device-pill is-connecting";
       label.innerHTML = `${ACTIVITY_BARS_HTML} ${esc(
@@ -2213,18 +2859,35 @@ function renderHeader() {
   }
 
   const connTag = state.dev.wireless ? `Wireless #${state.dev.index}` : "USB Wired";
-  pill.className = "device-pill is-connected";
-  pill.removeAttribute("data-help");
-  if (statusHelp) {
-    statusHelp.hidden = false;
-    statusHelp.setAttribute(
-      "data-help",
-      state.dev.wireless
-        ? `Connected over LIGHTSPEED wireless receiver at HID++ device slot #${state.dev.index} (receivers address paired devices at slots 1–6).`
-        : "Connected directly over USB cable (HID++ corded device index 0xFF)."
-    );
+  if (state.linkLost) {
+    pill.className = "device-pill is-offline";
+    pill.removeAttribute("data-help");
+    if (statusHelp) {
+      statusHelp.hidden = false;
+      const pendingNote =
+        state.interruptedOps.length > 0
+          ? ` Pending auto-resume: ${state.interruptedOps.map((o) => o.label).join("; ")}.`
+          : "";
+      statusHelp.setAttribute(
+        "data-help",
+        `${state.dev.model} stopped answering over ${connTag} (turned off, asleep, or out of range). Turn the mouse on or wiggle it to reconnect automatically.${pendingNote}`
+      );
+    }
+    label.textContent = `Connection lost · ${state.dev.model}`;
+  } else {
+    pill.className = "device-pill is-connected";
+    pill.removeAttribute("data-help");
+    if (statusHelp) {
+      statusHelp.hidden = false;
+      statusHelp.setAttribute(
+        "data-help",
+        state.dev.wireless
+          ? `Connected over LIGHTSPEED wireless receiver at HID++ device slot #${state.dev.index} (receivers address paired devices at slots 1–6).`
+          : "Connected directly over USB cable (HID++ corded device index 0xFF)."
+      );
+    }
+    label.textContent = `${state.dev.model} · ${connTag}`;
   }
-  label.textContent = `${state.dev.model} · ${connTag}`;
   profileBar.hidden = false;
   btnDisconnect.hidden = false;
 
@@ -2281,6 +2944,68 @@ function renderBanners() {
   const area = $("#banner-area");
   const items = [];
 
+  if (state.connected && state.resumingOp?.showBanner) {
+    const r = state.resumingOp;
+    const stepTag = r.total > 1 ? ` (${r.index}/${r.total})` : "";
+    items.push(`
+      <div class="banner banner-resuming" role="status">
+        <div class="banner-resuming-body">
+          ${ACTIVITY_BARS_HTML}
+          <div>
+            <strong>Reconnected to ${esc(state.dev?.model || "Mouse")} — Automatically Resuming${stepTag}</strong>
+            <div class="banner-op-detail">${esc(r.label)}</div>
+          </div>
+        </div>
+      </div>
+    `);
+  } else if (state.connected && state.linkLost && state.offlineBannerVisible) {
+    const ops = state.interruptedOps;
+    const hasOps = ops.length > 0;
+    const hasInterrupted = ops.some((o) => o.phase === "interrupted");
+    const heading = hasOps
+      ? hasInterrupted
+        ? `Operation Interrupted — ${state.dev?.model || "Mouse"} is offline.`
+        : `Connection Lost — ${ops.length === 1 ? "1 Operation Queued" : `${ops.length} Operations Queued`}.`
+      : `Connection Lost — ${state.dev?.model || "Mouse"} is offline or asleep.`;
+    const opListHtml = hasOps
+      ? `<div class="banner-op-list">${ops
+          .map(
+            (o, idx) =>
+              `<div class="banner-op-item"><span class="banner-op-tag">${
+                o.phase === "interrupted" ? "INTERRUPTED" : "QUEUED"
+              }</span><span>${ops.length > 1 ? `${idx + 1}. ` : ""}${esc(o.label)}</span></div>`
+          )
+          .join("")}</div>`
+      : "";
+    const subtext = hasOps
+      ? "Turn the mouse back on or wiggle it to wake up — G502 Hub Web will reconnect and resume automatically."
+      : "Turn the mouse back on or wiggle it to wake up — G502 Hub Web will reconnect automatically. Hardware writes will queue until the link returns.";
+
+    items.push(`
+      <div class="banner banner-offline" role="alert">
+        <div class="banner-offline-main">
+          <strong>${esc(heading)}</strong> ${esc(subtext)}
+          ${opListHtml}
+        </div>
+        <div class="btn-row" style="flex:none">
+          <button type="button" class="btn btn-primary btn-sm" data-action="check-link">
+            ${hasOps ? "Reconnect &amp; Resume" : "Reconnect Now"}
+          </button>
+          ${
+            hasOps
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-action="cancel-interrupted">
+                  ${ops.length === 1 ? "Cancel Operation" : "Cancel Operations"}
+                </button>`
+              : ""
+          }
+          <button type="button" class="btn btn-ghost btn-sm" data-action="disconnect-offline">
+            Disconnect
+          </button>
+        </div>
+      </div>
+    `);
+  }
+
   if (state.connected && state.usingRom) {
     items.push(`
       <div class="banner banner-warn">
@@ -2297,8 +3022,14 @@ function renderBanners() {
   }
 
   area.innerHTML = items.join("");
+  const checkBtn = $('[data-action="check-link"]', area);
+  if (checkBtn) checkBtn.onclick = () => checkDeviceLink({ manual: true });
+  const cancelOpsBtn = $('[data-action="cancel-interrupted"]', area);
+  if (cancelOpsBtn) cancelOpsBtn.onclick = () => clearInterruptedOps({ cancelled: true });
+  const discBtn = $('[data-action="disconnect-offline"]', area);
+  if (discBtn) discBtn.onclick = () => disconnectDevice(false);
   const initBtn = $('[data-action="init-rom"]', area);
-  if (initBtn) initBtn.onclick = initializeUserFlashFromRom;
+  if (initBtn) initBtn.onclick = () => initializeUserFlashFromRom();
 }
 
 function renderWelcomePreview() {
@@ -2325,6 +3056,9 @@ function renderActiveTab() {
       break;
     case "assignments":
       renderAssignmentsTab(panel);
+      break;
+    case "macros":
+      renderMacrosTab(panel);
       break;
     case "lighting":
       renderLightingTab(panel);
@@ -3037,19 +3771,40 @@ function renderSensitivityTab(panel) {
         toast(`Slot ${state.editingSlot} is not active on the mouse — activate it in Profiles first to switch live DPI stages.`, "info", 3800);
         return;
       }
-      try {
-        await state.dev.setCurrentDpiIndex(idx);
-        state.activeDpiIndex = idx;
-        if (state.dpiInfo) {
-          state.dpiInfo.dpiX = dpi;
-          state.dpiInfo.dpiY = dpi;
+      const opLabel = `Switch active DPI → Stage ${idx + 1} (${dpi} DPI)`;
+      const runSwitch = async ({ resuming = false } = {}) => {
+        if (!state.dev || state.busy) return "skipped";
+        if (state.linkLost) {
+          if (!resuming) {
+            recordInterruptedOp({ key: "dpi-stage", label: opLabel, phase: "queued", run: runSwitch });
+          }
+          return "offline";
         }
-        renderLiveDpiPill({ pulse: true });
-        syncSensitivityLiveIndicators();
-        toast(`Active DPI → Stage ${idx + 1} (${dpi} DPI)`, "info", 2000);
-      } catch (err) {
-        toast(`Could not switch DPI stage: ${err.message}`, "error", 4500);
-      }
+        try {
+          await state.dev.setCurrentDpiIndex(idx);
+          state.activeDpiIndex = idx;
+          if (state.dpiInfo) {
+            state.dpiInfo.dpiX = dpi;
+            state.dpiInfo.dpiY = dpi;
+          }
+          renderLiveDpiPill({ pulse: true });
+          syncSensitivityLiveIndicators();
+          if (!resuming) toast(`Active DPI → Stage ${idx + 1} (${dpi} DPI)`, "info", 2000);
+          return "ok";
+        } catch (err) {
+          if (isLinkOfflineError(err)) {
+            if (resuming) {
+              setLinkLost(true, "interrupted", { silentToast: true });
+            } else {
+              recordInterruptedOp({ key: "dpi-stage", label: opLabel, phase: "interrupted", run: runSwitch });
+            }
+            return "offline";
+          }
+          toast(`Could not switch DPI stage: ${err.message}`, "error", 4500);
+          return "failed";
+        }
+      };
+      await runSwitch();
     };
   }
 
@@ -3080,14 +3835,36 @@ function renderSensitivityTab(panel) {
   for (const btn of $$("[data-lod]", panel)) {
     btn.onclick = async () => {
       const newLod = Number(btn.dataset.lod);
-      try {
-        await state.dev.setLiveDpi(state.dpiInfo.dpiX, { dpiY: state.dpiInfo.dpiY, lod: newLod });
-        state.dpiInfo.lod = newLod;
-        renderSensitivityTab(panel);
-        toast(`Lift-Off Distance set to ${btn.textContent}`, "success", 2200);
-      } catch (err) {
-        toast(`Failed to set LOD: ${err.message}`, "error");
-      }
+      const lodLabel = btn.textContent;
+      const opLabel = `Set Lift-Off Distance → ${lodLabel}`;
+      const runLod = async ({ resuming = false } = {}) => {
+        if (!state.dev || !state.dpiInfo || state.busy) return "skipped";
+        if (state.linkLost) {
+          if (!resuming) {
+            recordInterruptedOp({ key: "lod", label: opLabel, phase: "queued", run: runLod });
+          }
+          return "offline";
+        }
+        try {
+          await state.dev.setLiveDpi(state.dpiInfo.dpiX, { dpiY: state.dpiInfo.dpiY, lod: newLod });
+          state.dpiInfo.lod = newLod;
+          if (state.activeTab === "sensitivity") renderSensitivityTab($("#tab-panel"));
+          if (!resuming) toast(`Lift-Off Distance set to ${lodLabel}`, "success", 2200);
+          return "ok";
+        } catch (err) {
+          if (isLinkOfflineError(err)) {
+            if (resuming) {
+              setLinkLost(true, "interrupted", { silentToast: true });
+            } else {
+              recordInterruptedOp({ key: "lod", label: opLabel, phase: "interrupted", run: runLod });
+            }
+            return "offline";
+          }
+          toast(`Failed to set LOD: ${err.message}`, "error");
+          return "failed";
+        }
+      };
+      await runLod();
     };
   }
 }
@@ -3100,7 +3877,17 @@ function categoryForBinding(b) {
   if (b.type === "key") return "key";
   if (b.type === "consumer") return "media";
   if (b.type === "special") return "special";
+  if (b.type === "macro") return "macro";
   return "disabled";
+}
+
+function friendlyBindingLabel(b) {
+  if (!b) return "Not set";
+  if (b instanceof Macro) {
+    const m = findMacroBySector(b.page);
+    return m ? `Macro: ${m.name}` : `Macro (Sec ${b.page})`;
+  }
+  return b.humanLabel();
 }
 
 function renderAssignmentsTab(panel) {
@@ -3126,7 +3913,7 @@ function renderAssignmentsTab(panel) {
         <div class="button-row ${isSelected ? "is-selected" : ""} ${state.gshiftLayer ? "is-gshift" : ""}" data-row-slot="${slot}" title="${esc(tip)}">
           <span class="btn-badge">${esc(meta.badge)}</span>
           <span class="button-row-name">${esc(compactName)}</span>
-          <span class="binding-pill kind-${b?.type ?? "unassigned"}">${esc(b?.humanLabel() ?? "Not set")}</span>
+          <span class="binding-pill kind-${b?.type ?? "unassigned"}">${esc(friendlyBindingLabel(b))}</span>
         </div>
       `;
     })
@@ -3191,11 +3978,12 @@ function renderAssignmentsTab(panel) {
 
 function renderBindingEditorHtml(meta, binding) {
   const cat = state.editorCategory;
+  const boundMacro = binding instanceof Macro ? findMacroBySector(binding.page) : null;
   const macroNotice =
-    binding instanceof Macro
-      ? `<div class="alert alert-warn" style="margin-top:0">
-           This button points to an onboard flash <strong>${esc(binding.describe())}</strong>.
-           Leaving it alone preserves it verbatim; selecting a new action below replaces it.
+    binding instanceof Macro && cat !== "macro"
+      ? `<div class="alert alert-warn" style="margin-top:0;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+           <span>This button runs onboard <strong>${esc(boundMacro ? boundMacro.name : binding.describe())}</strong> (sector ${binding.page}).</span>
+           <button type="button" class="btn btn-secondary btn-sm" data-open-macro-id="${esc(boundMacro?.id ?? "")}" data-open-macro-sec="${binding.page}">Edit Macro →</button>
          </div>`
       : "";
 
@@ -3342,6 +4130,51 @@ function renderBindingEditorHtml(meta, binding) {
         </div>
       </div>
     `;
+  } else if (cat === "macro") {
+    const devId = currentMacroDeviceKey();
+    const owned = devId ? state.macroLibrary.sectorMap[devId] ?? {} : {};
+    const list = state.macroLibrary.macros;
+    const rows =
+      list.length > 0
+        ? list
+            .map((m) => {
+              const sec = owned[m.id] !== undefined ? Number(owned[m.id]) : null;
+              const isAssignedHere = binding instanceof Macro && sec !== null && binding.page === sec;
+              let byteSummary = "";
+              try {
+                const { bytes } = compileMacroBytecode(m);
+                byteSummary = `${m.steps.length} step${m.steps.length === 1 ? "" : "s"} · ${bytes.length} B`;
+              } catch {
+                byteSummary = `${m.steps.length} steps`;
+              }
+              return `
+                <div class="macro-picker-row ${isAssignedHere ? "is-active" : ""}">
+                  <div style="min-width:0">
+                    <div style="font-weight:600;font-size:13px;color:var(--text-0)">${esc(m.name)}</div>
+                    <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-2)">
+                      ${esc(byteSummary)} · ${sec !== null ? `Onboard Sector ${sec}` : "Draft (flashes on assign)"}
+                    </div>
+                  </div>
+                  <div class="btn-row">
+                    <button type="button" class="btn btn-sm ${isAssignedHere ? "btn-primary" : "btn-secondary"}" data-bind-macro-id="${esc(m.id)}" ${
+                      state.usingRom || state.busy || m.steps.length === 0 ? "disabled" : ""
+                    }>
+                      ${isAssignedHere ? "Assigned ✓" : sec !== null ? "Assign" : "Flash & Assign"}
+                    </button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-open-macro-id="${esc(m.id)}">Edit</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")
+        : `<p style="font-size:12px;color:var(--text-2);margin:0 0 12px">No onboard macros yet. Create and record hardware macros in the <strong>Macros</strong> tab — they run directly in mouse flash with no background software.</p>`;
+
+    bodyHtml = `
+      <div class="macro-picker-list">${rows}</div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-macros">Open Macro Editor →</button>
+      </div>
+    `;
   } else {
     bodyHtml = `
       <div class="btn-row">
@@ -3368,7 +4201,7 @@ function renderBindingEditorHtml(meta, binding) {
       <div class="card-head" style="margin-bottom:12px">
         <div>
           <h3>Edit ${esc(meta.name)} <span style="color:var(--text-2);font-weight:500">(${state.gshiftLayer ? "G-Shift" : "Normal"})</span></h3>
-          <p class="card-sub">Current: <strong>${esc(binding?.humanLabel() ?? "Not set")}</strong> · Raw: <code>${bytesToHex(
+          <p class="card-sub">Current: <strong>${esc(friendlyBindingLabel(binding))}</strong> · Raw: <code>${bytesToHex(
             binding?.encode() ?? [0xff, 0xff, 0xff, 0xff],
             " "
           )}</code>${helpIcon(describeRawBindingHelp(binding), "About raw binding bytes")}</p>
@@ -3381,6 +4214,7 @@ function renderBindingEditorHtml(meta, binding) {
           ["key", "Keyboard"],
           ["media", "Media"],
           ["special", "Logitech Special"],
+          ["macro", "Macro"],
           ["disabled", "Disable / Clear"],
         ]
           .map(
@@ -3566,9 +4400,1175 @@ function bindAssignmentsEvents(panel) {
       setSelectedButtonBinding(new Key(mods, usage));
     };
   }
+
+  for (const btn of $$("[data-bind-macro-id]", panel)) {
+    btn.onclick = () => {
+      assignMacroToButton(btn.dataset.bindMacroId, state.editingSlot, state.gshiftLayer ? 1 : 0, state.selectedSlot);
+    };
+  }
+
+  for (const btn of $$("[data-open-macro-id]", panel)) {
+    btn.onclick = () => {
+      const mid = btn.dataset.openMacroId || findMacroBySector(Number(btn.dataset.openMacroSec))?.id || null;
+      if (mid) state.selectedMacroId = mid;
+      setActiveTab("macros", { pushHistory: true });
+    };
+  }
+
+  const gotoMacrosBtn = $("#btn-goto-macros", panel);
+  if (gotoMacrosBtn) {
+    gotoMacrosBtn.onclick = () => setActiveTab("macros", { pushHistory: true });
+  }
 }
 
-// ---------------------------------------------------------------- TAB 3: LIGHTING (0x8070 / 0x8071 / 0x1300)
+// ---------------------------------------------------------------- TAB 3: ONBOARD MACROS (macroFormat 1)
+
+function currentMacroDeviceKey() {
+  return state.dev?.deviceId || null;
+}
+
+function persistMacroLibrary() {
+  saveMacroLibrary(state.macroLibrary, activeBackupStorage());
+}
+
+function getMacroSectorForId(macroId) {
+  const devId = currentMacroDeviceKey();
+  if (!devId) return null;
+  const map = state.macroLibrary.sectorMap[devId];
+  if (!map || map[macroId] === undefined) return null;
+  const sec = Number(map[macroId]);
+  return state.macroSectors.has(sec) ? sec : null;
+}
+
+function findMacroBySector(sector) {
+  const devId = currentMacroDeviceKey();
+  if (devId && state.macroLibrary.sectorMap[devId]) {
+    for (const [mid, sec] of Object.entries(state.macroLibrary.sectorMap[devId])) {
+      if (Number(sec) === sector) {
+        const found = state.macroLibrary.macros.find((m) => m.id === mid);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
+
+function isMacroSyncedWithFlash(macro) {
+  const sec = getMacroSectorForId(macro.id);
+  if (sec === null) return false;
+  const flashBytes = state.macroSectors.get(sec);
+  if (!flashBytes || isBlankSector(flashBytes)) return false;
+  try {
+    const { sectorBytes } = encodeMacroSector(macro, state.info?.sectorSize ?? 255);
+    return bytesEqual(sectorBytes, flashBytes);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Inspect live mouse flash sectors N+1..sectorCount-1 and synchronize any existing
+ * onboard macros (e.g. written by G HUB, desktop g502-hub, or a prior session) into
+ * the local library so the user can view, edit, assign, or erase them cleanly.
+ */
+function syncOnboardMacrosIntoLibrary() {
+  const devId = currentMacroDeviceKey();
+  if (!devId) return;
+  if (!state.macroLibrary.sectorMap[devId]) {
+    state.macroLibrary.sectorMap[devId] = {};
+  }
+  const owned = state.macroLibrary.sectorMap[devId];
+  let changed = false;
+
+  // Prune stale mappings pointing at now-blank or deleted macros
+  for (const [mid, sec] of Object.entries(owned)) {
+    const bytes = state.macroSectors.get(Number(sec));
+    const existsInLib = state.macroLibrary.macros.some((m) => m.id === mid);
+    if (!existsInLib || !bytes || isBlankSector(bytes)) {
+      delete owned[mid];
+      changed = true;
+    }
+  }
+
+  // Discover any flashed onboard macro sector not yet tracked in our local library
+  const pool = inspectMacroPool(state.macroSectors, state.profiles, state.macroLibrary, devId);
+  for (const item of pool) {
+    if (item.kind !== "macro" || !item.decoded) continue;
+    if (item.ownedMacroId && state.macroLibrary.macros.some((m) => m.id === item.ownedMacroId)) {
+      continue;
+    }
+    const id = makeMacroId();
+    state.macroLibrary.macros.push({
+      id,
+      name: `Onboard Macro (Sector ${item.sector})`,
+      gapMs: 0,
+      steps: item.decoded.steps,
+      updatedAt: new Date().toISOString(),
+    });
+    owned[id] = item.sector;
+    changed = true;
+  }
+
+  if (!state.selectedMacroId || !state.macroLibrary.macros.some((m) => m.id === state.selectedMacroId)) {
+    state.selectedMacroId = state.macroLibrary.macros[0]?.id ?? null;
+  }
+  if (changed) persistMacroLibrary();
+}
+
+function stopMacroRecording({ discard = false, rerender = true } = {}) {
+  if (state._macroRecCleanup) {
+    try {
+      state._macroRecCleanup();
+    } catch {
+      // ignore
+    }
+    state._macroRecCleanup = null;
+  }
+  const wasRecording = state.recordingMacro;
+  state.recordingMacro = false;
+  const captured = state._macroRecEvents.splice(0, state._macroRecEvents.length);
+
+  if (wasRecording && !discard && captured.length > 0 && state.selectedMacroId) {
+    const macro = state.macroLibrary.macros.find((m) => m.id === state.selectedMacroId);
+    if (macro) {
+      const recordedSteps = stepsFromRecording(captured, {
+        captureDelays: state.macroCaptureDelays,
+      });
+      if (recordedSteps.length > 0) {
+        macro.steps.push(...recordedSteps);
+        macro.updatedAt = new Date().toISOString();
+        persistMacroLibrary();
+        toast(`Recorded ${recordedSteps.length} step${recordedSteps.length === 1 ? "" : "s"}`, "success", 2400);
+      }
+    }
+  }
+  if (wasRecording && rerender && state.activeTab === "macros") {
+    renderMacrosTab($("#tab-panel"));
+  }
+}
+
+function startMacroRecording() {
+  stopMacroRecording({ discard: true, rerender: false });
+  if (!state.selectedMacroId) return;
+  state.recordingMacro = true;
+  state._macroRecEvents = [];
+
+  const updateCounter = () => {
+    const el = $("#macro-rec-counter");
+    if (el) {
+      const n = state._macroRecEvents.length;
+      el.textContent = n === 0 ? "Listening — press keys (Esc to finish)…" : `Captured ${n} event${n === 1 ? "" : "s"} (Esc to finish)`;
+    }
+  };
+
+  const handleKey = (down) => (e) => {
+    if (e.repeat) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (down && e.code === "Escape" && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+      stopMacroRecording({ discard: false, rerender: true });
+      return;
+    }
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (e.code in DOM_MODIFIER_CODES) {
+      state._macroRecEvents.push({
+        timeMs: nowMs,
+        kind: "key",
+        usage: 0,
+        modifiers: DOM_MODIFIER_CODES[e.code],
+        down,
+      });
+      updateCounter();
+      return;
+    }
+    const usage = DOM_CODE_TO_HID[e.code];
+    if (!usage) return;
+    let mods = 0;
+    if (e.ctrlKey) mods |= MODIFIERS.ctrl;
+    if (e.shiftKey) mods |= MODIFIERS.shift;
+    if (e.altKey) mods |= MODIFIERS.alt;
+    if (e.metaKey) mods |= MODIFIERS.super;
+    state._macroRecEvents.push({
+      timeMs: nowMs,
+      kind: "key",
+      usage,
+      modifiers: mods,
+      down,
+    });
+    updateCounter();
+  };
+
+  const onDown = handleKey(true);
+  const onUp = handleKey(false);
+  window.addEventListener("keydown", onDown, true);
+  window.addEventListener("keyup", onUp, true);
+  state._macroRecCleanup = () => {
+    window.removeEventListener("keydown", onDown, true);
+    window.removeEventListener("keyup", onUp, true);
+  };
+
+  if (state.activeTab === "macros") renderMacrosTab($("#tab-panel"));
+}
+
+async function flashMacroToMouse(macroId, { silent = false, resuming = false, deferInterrupted = false } = {}) {
+  if (!state.dev || state.busy) return null;
+  if (state.usingRom) {
+    if (!resuming) toast("Initialize writable user profiles first before flashing onboard macros.", "error", 5000);
+    return null;
+  }
+  const macro = state.macroLibrary.macros.find((m) => m.id === macroId);
+  if (!macro) return null;
+  if (!macro.steps || macro.steps.length === 0) {
+    if (!resuming) toast("Add at least one step before flashing this macro to the mouse.", "error", 4000);
+    return null;
+  }
+
+  let compiled;
+  try {
+    compiled = encodeMacroSector(macro, state.info.sectorSize);
+  } catch (err) {
+    toast(err.message, "error", 5500);
+    return null;
+  }
+
+  const devId = currentMacroDeviceKey();
+  if (!state.macroLibrary.sectorMap[devId]) state.macroLibrary.sectorMap[devId] = {};
+  const ownedMap = state.macroLibrary.sectorMap[devId];
+
+  let sector;
+  try {
+    sector = allocateMacroSector({
+      sectorMap: state.macroSectors,
+      profilesMap: state.profiles,
+      ownedMap,
+      macroId: macro.id,
+    });
+  } catch (err) {
+    toast(err.message, "error", 5500);
+    return null;
+  }
+
+  // Skip flash write if identical bytes are already verified in that sector
+  const existing = state.macroSectors.get(sector);
+  if (existing && bytesEqual(existing, compiled.sectorBytes) && Number(ownedMap[macro.id]) === sector) {
+    if (!silent && !resuming) toast(`"${macro.name}" is already up to date in Sector ${sector}.`, "info", 2400);
+    return sector;
+  }
+
+  const opLabel = `Flash macro "${macro.name}" to Sector ${sector}`;
+  const resumeRunner = async (opts) => {
+    const sec = await flashMacroToMouse(macroId, { silent: true, ...opts });
+    if (sec !== null) return "ok";
+    return state.linkLost ? "offline" : "failed";
+  };
+
+  if (state.linkLost) {
+    if (!deferInterrupted && !resuming) {
+      recordInterruptedOp({
+        key: `macro-flash:${macroId}`,
+        label: opLabel,
+        phase: "queued",
+        run: resumeRunner,
+      });
+    }
+    return null;
+  }
+
+  pushUndoSnapshot(opLabel);
+  setBusy(true, `Flashing macro to Sector ${sector}…`);
+  try {
+    await state.dev.writeSector(sector, compiled.sectorBytes);
+    state.macroSectors.set(sector, new Uint8Array(compiled.sectorBytes));
+    ownedMap[macro.id] = sector;
+    persistMacroLibrary();
+    updateLiveBackupDocWithSectors(new Map([[sector, compiled.sectorBytes]]));
+
+    // If the currently active profile references this macro sector, reload so updated steps take effect immediately
+    const refs = macroReferences(state.profiles, sector);
+    if (refs.some((r) => r.slot === state.activeSlot) && state.mode === MODE_ONBOARD) {
+      await state.dev.reloadCurrentProfile();
+    }
+
+    if (!silent && !resuming) {
+      toast(`Flashed "${macro.name}" (${compiled.bytecode.length} B) to onboard Sector ${sector}!`, "success", 3600);
+    }
+    return sector;
+  } catch (err) {
+    state.undoStack.pop();
+    if (isLinkOfflineError(err)) {
+      if (deferInterrupted || resuming) {
+        setLinkLost(true, "interrupted", { silentToast: true });
+      } else {
+        recordInterruptedOp({
+          key: `macro-flash:${macroId}`,
+          label: opLabel,
+          phase: "interrupted",
+          run: resumeRunner,
+        });
+      }
+    } else {
+      toast(`Macro flash failed: ${err.message}`, "error", 6500);
+    }
+    return null;
+  } finally {
+    setBusy(false);
+    updateTabBadges();
+    renderAll();
+  }
+}
+
+async function eraseMacroFromMouse(macroId, { deleteFromLibrary = false, resuming = false } = {}) {
+  const macro = state.macroLibrary.macros.find((m) => m.id === macroId);
+  if (!macro) return "skipped";
+
+  const devId = currentMacroDeviceKey();
+  const ownedMap = devId ? state.macroLibrary.sectorMap[devId] : null;
+  const sector = getMacroSectorForId(macroId);
+
+  if (sector === null || !state.dev || state.usingRom) {
+    if (deleteFromLibrary) {
+      state.macroLibrary.macros = state.macroLibrary.macros.filter((m) => m.id !== macroId);
+      if (ownedMap) delete ownedMap[macroId];
+      if (state.selectedMacroId === macroId) {
+        state.selectedMacroId = state.macroLibrary.macros[0]?.id ?? null;
+      }
+      persistMacroLibrary();
+      if (!resuming) toast(`Deleted macro "${macro.name}".`, "info", 2600);
+      renderAll();
+      return "ok";
+    }
+    return "skipped";
+  }
+
+  if (state.busy) return "skipped";
+  const opLabel = deleteFromLibrary
+    ? `Delete macro "${macro.name}" (Sector ${sector})`
+    : `Clear macro "${macro.name}" from Sector ${sector}`;
+
+  if (state.linkLost) {
+    if (!resuming) {
+      recordInterruptedOp({
+        key: `macro-erase:${macroId}`,
+        label: opLabel,
+        phase: "queued",
+        run: (opts) => eraseMacroFromMouse(macroId, { deleteFromLibrary, ...opts }),
+      });
+    }
+    return "offline";
+  }
+
+  const refs = macroReferences(state.profiles, sector);
+  pushUndoSnapshot(opLabel);
+  setBusy(true, `Clearing macro Sector ${sector}…`);
+
+  const touchedSlots = new Set();
+  const writtenSlots = new Set();
+  try {
+    const updatedSectors = new Map();
+
+    // Safety-first order: unbind referencing profile slots FIRST, then erase macro sector
+    for (const ref of refs) {
+      const p = state.profiles.get(ref.slot);
+      if (!p) continue;
+      if (ref.layer === 1) p.gshift[ref.buttonIdx] = new Unassigned();
+      else p.buttons[ref.buttonIdx] = new Unassigned();
+      touchedSlots.add(ref.slot);
+    }
+
+    for (const slot of touchedSlots) {
+      const entry = state.directory?.entries[slot - 1];
+      const pSec = entry?.sector ?? slot;
+      const p = state.profiles.get(slot);
+      const encoded = p.encode();
+      await state.dev.writeProfile(pSec, p);
+      state.originalProfileBytes.set(slot, encoded);
+      updatedSectors.set(pSec, encoded);
+      writtenSlots.add(slot);
+    }
+
+    const blank = blankSector(state.info.sectorSize);
+    await state.dev.writeSector(sector, blank, { allowBadCrc: true });
+    state.macroSectors.set(sector, blank);
+    updatedSectors.set(sector, blank);
+
+    if (ownedMap) delete ownedMap[macroId];
+    if (deleteFromLibrary) {
+      state.macroLibrary.macros = state.macroLibrary.macros.filter((m) => m.id !== macroId);
+      if (state.selectedMacroId === macroId) {
+        state.selectedMacroId = state.macroLibrary.macros[0]?.id ?? null;
+      }
+    }
+    persistMacroLibrary();
+    updateLiveBackupDocWithSectors(updatedSectors);
+
+    if (touchedSlots.has(state.activeSlot) && state.mode === MODE_ONBOARD) {
+      await state.dev.reloadCurrentProfile();
+    }
+
+    if (!resuming) {
+      toast(
+        deleteFromLibrary
+          ? `Deleted "${macro.name}" and erased onboard Sector ${sector}.`
+          : `Cleared "${macro.name}" from onboard Sector ${sector} (kept as draft).`,
+        "success",
+        3600
+      );
+    }
+    return "ok";
+  } catch (err) {
+    state.undoStack.pop();
+    // Restore in-memory profiles for any slot whose flash write did not complete so retry stays safe
+    for (const slot of touchedSlots) {
+      if (writtenSlots.has(slot)) continue;
+      const orig = state.originalProfileBytes.get(slot);
+      if (orig && crcOk(orig)) {
+        state.profiles.set(slot, decodeProfile(orig));
+      }
+    }
+    if (isLinkOfflineError(err)) {
+      if (resuming) {
+        setLinkLost(true, "interrupted", { silentToast: true });
+      } else {
+        recordInterruptedOp({
+          key: `macro-erase:${macroId}`,
+          label: opLabel,
+          phase: "interrupted",
+          run: (opts) => eraseMacroFromMouse(macroId, { deleteFromLibrary, ...opts }),
+        });
+      }
+      return "offline";
+    }
+    toast(`Failed to clear macro sector: ${err.message}`, "error", 6500);
+    return "failed";
+  } finally {
+    setBusy(false);
+    updateTabBadges();
+    renderAll();
+  }
+}
+
+async function assignMacroToButton(macroId, slot, layer, buttonIdx, { resuming = false } = {}) {
+  if (!state.dev || state.usingRom || state.busy) return "skipped";
+  const macro = state.macroLibrary.macros.find((m) => m.id === macroId);
+  if (!macro) return "skipped";
+
+  const btnMeta = buttonMetaForSlot(buttonIdx, state.dev.modelInfo.positions);
+  const opLabel = `Assign macro "${macro.name}" → ${btnMeta.short}${layer === 1 ? " (G-Shift)" : ""} on ${slotDisplayName(slot)}`;
+  const opKey = `macro-assign:${slot}:${layer}:${buttonIdx}`;
+
+  // Always flash (or sync) the macro sector FIRST so the button pointer never targets blank/stale flash
+  let sector = getMacroSectorForId(macroId);
+  const needsFlash = sector === null || !isMacroSyncedWithFlash(macro);
+  if (needsFlash) {
+    if (state.linkLost) {
+      if (!resuming) {
+        recordInterruptedOp({
+          key: opKey,
+          label: opLabel,
+          phase: "queued",
+          run: (opts) => assignMacroToButton(macroId, slot, layer, buttonIdx, opts),
+        });
+      }
+      return "offline";
+    }
+    sector = await flashMacroToMouse(macroId, { silent: true, resuming, deferInterrupted: true });
+    if (sector === null) {
+      if (state.linkLost) {
+        if (!resuming) {
+          recordInterruptedOp({
+            key: opKey,
+            label: opLabel,
+            phase: "interrupted",
+            run: (opts) => assignMacroToButton(macroId, slot, layer, buttonIdx, opts),
+          });
+        }
+        return "offline";
+      }
+      return "failed";
+    }
+  }
+
+  ensureSlotSeeded(slot);
+  const p = state.profiles.get(slot);
+  if (!p) return "failed";
+  const binding = new Macro(sector, 0);
+  if (layer === 1) p.gshift[buttonIdx] = binding;
+  else p.buttons[buttonIdx] = binding;
+
+  updateDirtyHeader({
+    edited: true,
+    reason: `${btnMeta.short}${layer === 1 ? " (G-Shift)" : ""} → Macro "${macro.name}" (Sec ${sector}) on ${slotDisplayName(slot)}`,
+  });
+  if (resuming && state.autoSave && !state.usingRom) {
+    return await saveChangesToMouse({ auto: true, resuming: true });
+  }
+  if (!resuming) {
+    toast(`Assigned "${macro.name}" (Sector ${sector}) to ${btnMeta.short}${layer === 1 ? " · G-Shift" : ""}`, "success", 3000);
+  }
+  renderAll();
+  return "ok";
+}
+
+function createMacroFromTemplate(templateKey) {
+  const templates = {
+    blank: { name: "New Macro", gapMs: 25, steps: [{ kind: "key", modifiers: 0, usage: KEYS.a, holdMs: 0 }] },
+    copypaste: {
+      name: "Copy & Paste",
+      gapMs: 30,
+      steps: [
+        { kind: "key", modifiers: MODIFIERS.ctrl, usage: KEYS.c, holdMs: 0 },
+        { kind: "delay", ms: 60 },
+        { kind: "key", modifiers: MODIFIERS.ctrl, usage: KEYS.v, holdMs: 0 },
+      ],
+    },
+    doubleclick: {
+      name: "Double Click",
+      gapMs: 0,
+      steps: [
+        { kind: "click", button: 1, holdMs: 25 },
+        { kind: "delay", ms: 40 },
+        { kind: "click", button: 1, holdMs: 25 },
+      ],
+    },
+    text: {
+      name: "Quick Text",
+      gapMs: 15,
+      steps: [{ kind: "text", text: "gg" }, { kind: "key", modifiers: 0, usage: KEYS.enter, holdMs: 0 }],
+    },
+  };
+  const tpl = templates[templateKey] ?? templates.blank;
+  const created = {
+    id: makeMacroId(),
+    name: tpl.name,
+    gapMs: tpl.gapMs,
+    steps: tpl.steps.map((s) => ({ ...s })),
+    updatedAt: new Date().toISOString(),
+  };
+  state.macroLibrary.macros.unshift(created);
+  state.selectedMacroId = created.id;
+  persistMacroLibrary();
+  renderMacrosTab($("#tab-panel"));
+}
+
+function renderMacrosTab(panel) {
+  const devId = currentMacroDeviceKey();
+  const sectorSize = state.info?.sectorSize ?? 255;
+  const capacity = sectorSize - 2;
+  const pool = inspectMacroPool(state.macroSectors, state.profiles, state.macroLibrary, devId);
+  const usedMacros = pool.filter((p) => p.kind === "macro").length;
+  const unknownCount = pool.filter((p) => p.kind === "unknown").length;
+  const freeCount = pool.filter((p) => p.kind === "free").length;
+  const selected = state.macroLibrary.macros.find((m) => m.id === state.selectedMacroId) ?? null;
+  const selectedSector = selected ? getMacroSectorForId(selected.id) : null;
+
+  const poolCellsHtml = pool
+    .map((cell) => {
+      const owner = cell.ownedMacroId ? state.macroLibrary.macros.find((m) => m.id === cell.ownedMacroId) : null;
+      const isSel = selectedSector !== null && cell.sector === selectedSector;
+      const cls =
+        cell.kind === "macro"
+          ? `macro-sector-cell is-macro ${isSel ? "is-selected" : ""}`
+          : cell.kind === "unknown"
+          ? "macro-sector-cell is-unknown"
+          : "macro-sector-cell";
+      const tip =
+        cell.kind === "macro"
+          ? `Sector ${cell.sector}: ${owner ? owner.name : "Onboard macro"} (${cell.byteLength}/${capacity} B)`
+          : cell.kind === "unknown"
+          ? `Sector ${cell.sector}: Non-blank auxiliary flash data (preserved untouched)`
+          : `Sector ${cell.sector}: Blank (free — ${capacity} B available)`;
+      return `<button type="button" class="${cls}" ${cell.ownedMacroId ? `data-select-macro="${esc(cell.ownedMacroId)}"` : "disabled"} title="${esc(tip)}">S${cell.sector}</button>`;
+    })
+    .join("");
+
+  const listHtml =
+    state.macroLibrary.macros.length > 0
+      ? state.macroLibrary.macros
+          .map((m) => {
+            const sec = getMacroSectorForId(m.id);
+            const synced = sec !== null ? isMacroSyncedWithFlash(m) : false;
+            const refs = sec !== null ? macroReferences(state.profiles, sec) : [];
+            let bytesInfo = `${m.steps.length} step${m.steps.length === 1 ? "" : "s"}`;
+            try {
+              const { bytes } = compileMacroBytecode(m);
+              bytesInfo = `${m.steps.length} step${m.steps.length === 1 ? "" : "s"} · ${bytes.length} B`;
+            } catch {
+              // invalid step handled in editor
+            }
+            const statusBadge =
+              sec !== null
+                ? synced
+                  ? `<span class="macro-badge is-onboard">SEC ${sec}</span>`
+                  : `<span class="macro-badge is-unsynced">SEC ${sec} · EDITED</span>`
+                : `<span class="macro-badge">DRAFT</span>`;
+            const refBadge =
+              refs.length > 0
+                ? `<span class="macro-badge is-assigned">${refs.length} BTN${refs.length === 1 ? "" : "S"}</span>`
+                : "";
+            return `
+              <button type="button" class="macro-list-item ${m.id === state.selectedMacroId ? "is-selected" : ""}" data-select-macro="${esc(m.id)}">
+                <div class="macro-list-item-head">
+                  <span class="macro-list-name">${esc(m.name)}</span>
+                  ${statusBadge}
+                </div>
+                <div class="macro-list-meta">
+                  <span>${esc(bytesInfo)}</span>
+                  ${refBadge}
+                </div>
+              </button>
+            `;
+          })
+          .join("")
+      : `<div style="font-size:12px;color:var(--text-2);padding:8px 2px">No macros yet. Click <strong>+ New Macro</strong> or pick a starter template on the right.</div>`;
+
+  // Build right-column editor
+  let editorHtml = "";
+  if (!selected) {
+    editorHtml = `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>Onboard Hardware Macros</h3>
+            <p class="card-sub">
+              Compiled to Logitech <code>macroFormat 1</code> bytecode and flashed directly into spare mouse sectors (<code>S${pool[0]?.sector ?? 6}–S${pool[pool.length - 1]?.sector ?? 15}</code>) with CRC-16 verification. Runs on any OS with zero background software.
+            </p>
+          </div>
+        </div>
+        <div class="btn-row" style="margin-bottom:14px">
+          <button type="button" class="btn btn-primary" data-create-template="blank">+ New Blank Macro</button>
+          <button type="button" class="btn btn-secondary" data-create-template="copypaste">Template: Copy &amp; Paste</button>
+          <button type="button" class="btn btn-secondary" data-create-template="doubleclick">Template: Double Click</button>
+          <button type="button" class="btn btn-secondary" data-create-template="text">Template: Quick Text</button>
+        </div>
+        <p style="font-size:12px;color:var(--text-2);margin:0">
+          Onboard macros play once per press (matching G HUB &amp; desktop <code>g502-hub</code>), support keys, modifiers, ASCII text, mouse clicks, scroll/tilt, pointer moves, media keys, and delays up to ${capacity} bytes per macro.
+        </p>
+      </div>
+    `;
+  } else {
+    let compileError = null;
+    let compiledBytes = new Uint8Array(0);
+    let compiledOps = [];
+    try {
+      const res = compileMacroBytecode(selected);
+      compiledBytes = res.bytes;
+      compiledOps = res.rawSteps;
+    } catch (err) {
+      compileError = err.message;
+    }
+    const byteCount = compiledBytes.length;
+    const pct = Math.min(100, Math.round((byteCount / capacity) * 100));
+    const overCap = byteCount > capacity;
+    const synced = selectedSector !== null && isMacroSyncedWithFlash(selected);
+    const refs = selectedSector !== null ? macroReferences(state.profiles, selectedSector) : [];
+
+    const keyEntries = Object.entries(KEYS).sort((a, b) => a[1] - b[1]);
+    const consumerEntries = Object.entries(CONSUMER);
+    const modPairs = [
+      ["Ctrl", MODIFIERS.ctrl],
+      ["Shift", MODIFIERS.shift],
+      ["Alt", MODIFIERS.alt],
+      ["Super", MODIFIERS.super],
+    ];
+
+    const stepsRowsHtml =
+      selected.steps.length > 0
+        ? selected.steps
+            .map((step, idx) => {
+              const num = String(idx + 1).padStart(2, "0");
+              let badgeCls = "kind-key";
+              let badgeTxt = step.kind;
+              let ctrlHtml = "";
+
+              if (step.kind === "key" || step.kind === "key-down" || step.kind === "key-up") {
+                badgeCls = "kind-key";
+                badgeTxt = step.kind === "key" ? "KEY" : step.kind === "key-down" ? "DOWN" : "UP";
+                ctrlHtml = `
+                  <select class="field-select" data-step-idx="${idx}" data-step-field="kind" style="width:82px">
+                    <option value="key" ${step.kind === "key" ? "selected" : ""}>Tap</option>
+                    <option value="key-down" ${step.kind === "key-down" ? "selected" : ""}>Hold</option>
+                    <option value="key-up" ${step.kind === "key-up" ? "selected" : ""}>Release</option>
+                  </select>
+                  ${modPairs
+                    .map(
+                      ([lbl, bit]) =>
+                        `<button type="button" class="macro-mod-mini ${step.modifiers & bit ? "is-on" : ""}" data-step-idx="${idx}" data-step-mod="${bit}">${lbl}</button>`
+                    )
+                    .join("")}
+                  <select class="field-select" data-step-idx="${idx}" data-step-field="usage" style="min-width:92px;flex:1">
+                    <option value="0">(Mod only)</option>
+                    ${keyEntries
+                      .map(([k, u]) => `<option value="${u}" ${step.usage === u ? "selected" : ""}>${esc(k.toUpperCase())}</option>`)
+                      .join("")}
+                  </select>
+                  ${
+                    step.kind === "key"
+                      ? `<span class="macro-inline-unit"><input type="number" class="field-input" data-step-idx="${idx}" data-step-field="holdMs" value="${step.holdMs || 0}" min="0" max="60000" step="5" style="width:62px" title="Hold duration (ms, 0 = instant tap)" /><span>ms</span></span>`
+                      : ""
+                  }
+                `;
+              } else if (step.kind === "text") {
+                badgeCls = "kind-text";
+                badgeTxt = "TEXT";
+                ctrlHtml = `<input type="text" class="field-input" data-step-idx="${idx}" data-step-field="text" value="${esc(step.text)}" placeholder="ASCII text to type…" style="flex:1;min-width:160px" />`;
+              } else if (step.kind === "delay") {
+                badgeCls = "kind-delay";
+                badgeTxt = "WAIT";
+                ctrlHtml = `
+                  <input type="number" class="field-input" data-step-idx="${idx}" data-step-field="ms" value="${step.ms}" min="1" max="600000" step="10" style="width:104px" />
+                  <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-2)">ms</span>
+                `;
+              } else if (step.kind === "click" || step.kind === "button-down" || step.kind === "button-up") {
+                badgeCls = "kind-click";
+                badgeTxt = "MOUSE";
+                ctrlHtml = `
+                  <select class="field-select" data-step-idx="${idx}" data-step-field="kind" style="width:94px">
+                    <option value="click" ${step.kind === "click" ? "selected" : ""}>Click</option>
+                    <option value="button-down" ${step.kind === "button-down" ? "selected" : ""}>Hold</option>
+                    <option value="button-up" ${step.kind === "button-up" ? "selected" : ""}>Release</option>
+                  </select>
+                  <select class="field-select" data-step-idx="${idx}" data-step-field="button" style="flex:1;min-width:130px">
+                    ${MOUSE_BUTTON_LIST.map((b) => `<option value="${b.num}" ${step.button === b.num ? "selected" : ""}>${esc(b.label)}</option>`).join("")}
+                  </select>
+                  ${
+                    step.kind === "click"
+                      ? `<span class="macro-inline-unit"><input type="number" class="field-input" data-step-idx="${idx}" data-step-field="holdMs" value="${step.holdMs || 0}" min="0" max="60000" step="5" style="width:62px" title="Hold duration (ms)" /><span>ms</span></span>`
+                      : ""
+                  }
+                `;
+              } else if (step.kind === "scroll" || step.kind === "hscroll") {
+                badgeCls = "kind-scroll";
+                badgeTxt = "SCROLL";
+                ctrlHtml = `
+                  <select class="field-select" data-step-idx="${idx}" data-step-field="kind" style="width:110px">
+                    <option value="scroll" ${step.kind === "scroll" ? "selected" : ""}>Vertical</option>
+                    <option value="hscroll" ${step.kind === "hscroll" ? "selected" : ""}>Horizontal</option>
+                  </select>
+                  <input type="number" class="field-input" data-step-idx="${idx}" data-step-field="amount" value="${step.amount}" min="-1000" max="1000" step="1" style="width:92px" />
+                  <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-2)">clicks (+ up/right, − down/left)</span>
+                `;
+              } else if (step.kind === "move") {
+                badgeCls = "kind-scroll";
+                badgeTxt = "MOVE";
+                ctrlHtml = `
+                  <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-2)">dX</span>
+                  <input type="number" class="field-input" data-step-idx="${idx}" data-step-field="dx" value="${step.dx}" min="-32767" max="32767" style="width:84px" />
+                  <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-2)">dY</span>
+                  <input type="number" class="field-input" data-step-idx="${idx}" data-step-field="dy" value="${step.dy}" min="-32767" max="32767" style="width:84px" />
+                `;
+              } else if (step.kind === "media") {
+                badgeCls = "kind-media";
+                badgeTxt = "MEDIA";
+                ctrlHtml = `
+                  <select class="field-select" data-step-idx="${idx}" data-step-field="usage" style="flex:1;min-width:160px">
+                    ${consumerEntries
+                      .map(
+                        ([k, u]) => `<option value="${u}" ${step.usage === u ? "selected" : ""}>${esc(CONSUMER_LABELS[k] ?? k)}</option>`
+                      )
+                      .join("")}
+                  </select>
+                `;
+              }
+
+              return `
+                <div class="macro-step-row">
+                  <span class="macro-step-index">${num}</span>
+                  <span class="macro-step-kind ${badgeCls}">${badgeTxt}</span>
+                  <div class="macro-step-controls">${ctrlHtml}</div>
+                  <div class="macro-step-actions">
+                    <button type="button" class="btn-icon-mini" data-step-move="${idx}" data-move-dir="-1" ${idx === 0 ? "disabled" : ""} title="Move up">↑</button>
+                    <button type="button" class="btn-icon-mini" data-step-move="${idx}" data-move-dir="1" ${idx === selected.steps.length - 1 ? "disabled" : ""} title="Move down">↓</button>
+                    <button type="button" class="btn-icon-mini" data-step-remove="${idx}" title="Remove step">×</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")
+        : `<div style="padding:18px 12px;border:1px dashed var(--border);text-align:center;font-size:12px;color:var(--text-2)">No steps yet — click <strong>Record Keys</strong> or add a step above.</div>`;
+
+    const positions = state.dev.modelInfo.positions;
+    const orderedButtons = HERO_BUTTONS.map((hb) => {
+      const hwSlot = positions.indexOf(hb.heroSlot);
+      return { hwSlot: hwSlot >= 0 ? hwSlot : hb.heroSlot, heroSlot: hb.heroSlot, label: hb.name };
+    });
+    const defaultAssignHero = 4; // G5 · Forward (safer default than Left Click)
+
+    const refsChipsHtml =
+      refs.length > 0
+        ? refs
+            .map((r) => {
+              const meta = buttonMetaForSlot(r.buttonIdx, positions);
+              return `
+                <span class="macro-ref-chip">
+                  ${esc(slotDisplayName(r.slot))} · ${esc(meta.short)}${r.layer === 1 ? " (G-Shift)" : ""}
+                  <button type="button" data-unbind-ref="${r.slot}:${r.layer}:${r.buttonIdx}" title="Unbind this button">×</button>
+                </span>
+              `;
+            })
+            .join("")
+        : `<span style="font-size:12px;color:var(--text-2)">Not bound to any button yet.</span>`;
+
+    const flashBtnLabel =
+      selectedSector !== null
+        ? synced
+          ? `Flashed · Sector ${selectedSector} ✓`
+          : `Update Sector ${selectedSector}`
+        : "Flash to Mouse";
+
+    editorHtml = `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>Edit Macro${selectedSector !== null ? ` — Sector ${selectedSector}` : " (Draft)"}</h3>
+            <p class="card-sub">
+              Onboard <code>macroFormat 1</code> · plays once per button press with zero background software.${helpIcon("Logitech HID++ 0x8100 macroFormat 1 bytecode: compiled into a CRC-16 sealed flash sector (253 B max on 255-byte sectors) and triggered directly by mouse firmware.", "About Onboard Macro Format 1")}
+            </p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-macro-flash" ${
+              state.usingRom || state.busy || overCap || Boolean(compileError) || selected.steps.length === 0 ? "disabled" : ""
+            }>
+              ${esc(flashBtnLabel)}
+            </button>
+            ${
+              selectedSector !== null
+                ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-macro-erase" ${state.usingRom || state.busy ? "disabled" : ""} title="Unbind any buttons and erase this macro sector from mouse flash (keeps local draft)">Clear Flash</button>`
+                : ""
+            }
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-macro-dup">Duplicate</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-macro-delete" ${state.busy ? "disabled" : ""}>Delete</button>
+          </div>
+        </div>
+
+        <div class="macro-editor-head">
+          <div>
+            <label class="macro-field-label" for="inp-macro-name">Macro Name</label>
+            <input type="text" id="inp-macro-name" class="field-input" value="${esc(selected.name)}" maxlength="48" placeholder="Macro name" />
+          </div>
+          <div>
+            <label class="macro-field-label" for="inp-macro-gap">Step Gap (ms)${helpIcon("Automatic delay inserted between consecutive steps (and typed characters). 15–30 ms helps prevent dropped keys in games.", "About Step Gap")}</label>
+            <input type="number" id="inp-macro-gap" class="field-input" value="${selected.gapMs || 0}" min="0" max="10000" step="5" />
+          </div>
+        </div>
+
+        <div class="macro-meter">
+          <div class="macro-meter-head ${overCap || compileError ? "is-over" : ""}">
+            <span>${compileError ? `Error: ${esc(compileError)}` : `ONBOARD SIZE: ${byteCount} / ${capacity} BYTES (${pct}%) · CRC-16 SEALED`}</span>
+            <span>${compiledOps.length} op${compiledOps.length === 1 ? "" : "s"} + END</span>
+          </div>
+          <div class="macro-meter-bar">
+            <div class="macro-meter-fill ${overCap ? "is-over" : pct > 80 ? "is-warn" : ""}" style="width:${pct}%"></div>
+          </div>
+        </div>
+
+        <div class="macro-recorder-strip ${state.recordingMacro ? "is-recording" : ""}">
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm ${state.recordingMacro ? "btn-primary" : "btn-secondary"}" id="btn-macro-record">
+              ${state.recordingMacro ? `<span class="macro-rec-dot"></span> Stop Recording (Esc)` : "● Record Keys"}
+            </button>
+            <label class="chip-toggle" style="user-select:none">
+              <input type="checkbox" id="chk-macro-delays" ${state.macroCaptureDelays ? "checked" : ""} style="accent-color:var(--accent)" />
+              Capture timing
+            </label>
+            <span id="macro-rec-counter" style="font-family:var(--font-mono);font-size:11px;color:var(--text-2)">
+              ${state.recordingMacro ? "Listening — press keys (Esc to finish)…" : "Record live keystrokes & modifiers into steps"}
+            </span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-macro-clear-steps" ${selected.steps.length === 0 ? "disabled" : ""}>Clear Steps</button>
+        </div>
+
+        <div class="macro-add-bar">
+          <button type="button" class="btn btn-secondary btn-sm" data-add-step="key">+ Key</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-add-step="text">+ Type Text</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-add-step="delay">+ Delay</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-add-step="click">+ Mouse Click</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-add-step="scroll">+ Scroll</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-add-step="move">+ Pointer Move</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-add-step="media">+ Media Key</button>
+        </div>
+
+        <div class="macro-steps-list">${stepsRowsHtml}</div>
+
+        <div class="macro-assign-box">
+          <div class="macro-field-label" style="margin-bottom:6px">Assigned Buttons</div>
+          <div class="btn-row" style="margin-bottom:8px">${refsChipsHtml}</div>
+          <div class="macro-assign-row">
+            <select id="sel-macro-assign-btn" class="field-select" style="flex:1;min-width:170px" ${state.usingRom ? "disabled" : ""}>
+              ${orderedButtons.map((b) => `<option value="${b.hwSlot}" ${b.heroSlot === defaultAssignHero ? "selected" : ""}>${esc(b.label)}</option>`).join("")}
+            </select>
+            <select id="sel-macro-assign-layer" class="field-select" style="width:130px" ${state.usingRom ? "disabled" : ""}>
+              <option value="0">Normal Layer</option>
+              ${state.info.hasGshift ? `<option value="1">G-Shift Layer</option>` : ""}
+            </select>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-macro-assign-now" ${
+              state.usingRom || state.busy || overCap || Boolean(compileError) || selected.steps.length === 0 ? "disabled" : ""
+            }>
+              Assign on ${esc(slotDisplayName(state.editingSlot))}
+            </button>
+          </div>
+        </div>
+
+        ${
+          !compileError && compiledBytes.length > 0
+            ? `
+              <details class="macro-bytecode-details">
+                <summary>Inspect compiled macroFormat 1 bytecode (${byteCount} bytes)</summary>
+                <div class="macro-bytecode-ops">${esc([...compiledOps.map(describeRawOp), "END"].join("  ·  "))}</div>
+                <div class="macro-bytecode-hex">${esc(bytesToHex(compiledBytes, " "))}</div>
+              </details>
+            `
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  panel.innerHTML = `
+    <div class="macros-layout">
+      <div class="card">
+        <div class="card-head" style="margin-bottom:12px">
+          <div>
+            <h3>Macro Library</h3>
+            <p class="card-sub">${usedMacros} onboard · ${freeCount} free slot${freeCount === 1 ? "" : "s"}</p>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-macro-new">+ New</button>
+        </div>
+
+        <div class="macro-pool-box">
+          <div class="macro-pool-head">
+            <span>Onboard Flash Pool (${pool.length} sectors)</span>
+            ${helpIcon(`Spare flash sectors after user profiles (S${pool[0]?.sector ?? 6}–S${pool[pool.length - 1]?.sector ?? 15}). Each sector holds one CRC-16-sealed macro up to ${capacity} bytes. Non-blank unknown sectors${unknownCount ? ` (${unknownCount} detected)` : ""} are strictly preserved untouched.`, "About Onboard Macro Flash Pool")}
+          </div>
+          <div class="macro-pool-grid">${poolCellsHtml}</div>
+        </div>
+
+        <div class="macro-list">${listHtml}</div>
+      </div>
+
+      <div>${editorHtml}</div>
+    </div>
+  `;
+
+  bindMacrosEvents(panel, selected);
+}
+
+function bindMacrosEvents(panel, selected) {
+  const newBtn = $("#btn-macro-new", panel);
+  if (newBtn) {
+    newBtn.onclick = () => {
+      stopMacroRecording({ discard: true, rerender: false });
+      createMacroFromTemplate("blank");
+    };
+  }
+
+  for (const btn of $$("[data-create-template]", panel)) {
+    btn.onclick = () => createMacroFromTemplate(btn.dataset.createTemplate);
+  }
+
+  for (const btn of $$("[data-select-macro]", panel)) {
+    btn.onclick = () => {
+      stopMacroRecording({ discard: true, rerender: false });
+      state.selectedMacroId = btn.dataset.selectMacro;
+      renderMacrosTab(panel);
+    };
+  }
+
+  if (!selected) return;
+
+  const nameInp = $("#inp-macro-name", panel);
+  if (nameInp) {
+    nameInp.oninput = () => {
+      selected.name = nameInp.value.trim() || "Untitled Macro";
+      selected.updatedAt = new Date().toISOString();
+      persistMacroLibrary();
+      const row = $(`[data-select-macro="${CSS.escape(selected.id)}"] .macro-list-name`, panel);
+      if (row) row.textContent = selected.name;
+    };
+  }
+
+  const gapInp = $("#inp-macro-gap", panel);
+  if (gapInp) {
+    gapInp.onchange = () => {
+      selected.gapMs = Math.max(0, Math.min(10000, Math.round(Number(gapInp.value) || 0)));
+      selected.updatedAt = new Date().toISOString();
+      persistMacroLibrary();
+      renderMacrosTab(panel);
+    };
+  }
+
+  const recBtn = $("#btn-macro-record", panel);
+  if (recBtn) {
+    recBtn.onclick = () => {
+      if (state.recordingMacro) stopMacroRecording({ discard: false, rerender: true });
+      else startMacroRecording();
+    };
+  }
+
+  const delayChk = $("#chk-macro-delays", panel);
+  if (delayChk) {
+    delayChk.onchange = () => {
+      state.macroCaptureDelays = delayChk.checked;
+    };
+  }
+
+  const clearStepsBtn = $("#btn-macro-clear-steps", panel);
+  if (clearStepsBtn) {
+    clearStepsBtn.onclick = () => {
+      stopMacroRecording({ discard: true, rerender: false });
+      selected.steps = [];
+      selected.updatedAt = new Date().toISOString();
+      persistMacroLibrary();
+      renderMacrosTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-add-step]", panel)) {
+    btn.onclick = () => {
+      stopMacroRecording({ discard: true, rerender: false });
+      const kind = btn.dataset.addStep;
+      if (kind === "key") selected.steps.push({ kind: "key", modifiers: 0, usage: KEYS.a, holdMs: 0 });
+      else if (kind === "text") selected.steps.push({ kind: "text", text: "hello" });
+      else if (kind === "delay") selected.steps.push({ kind: "delay", ms: 50 });
+      else if (kind === "click") selected.steps.push({ kind: "click", button: 1, holdMs: 25 });
+      else if (kind === "scroll") selected.steps.push({ kind: "scroll", amount: 3 });
+      else if (kind === "move") selected.steps.push({ kind: "move", dx: 10, dy: 0 });
+      else if (kind === "media") selected.steps.push({ kind: "media", usage: CONSUMER["play-pause"] });
+      selected.updatedAt = new Date().toISOString();
+      persistMacroLibrary();
+      renderMacrosTab(panel);
+    };
+  }
+
+  for (const el of $$("[data-step-field]", panel)) {
+    const idx = Number(el.dataset.stepIdx);
+    const field = el.dataset.stepField;
+    el.onchange = () => {
+      const step = selected.steps[idx];
+      if (!step) return;
+      if (field === "kind") {
+        step.kind = el.value;
+        if (step.kind === "key" && step.holdMs === undefined) step.holdMs = 0;
+        if (step.kind === "click" && step.holdMs === undefined) step.holdMs = 0;
+      } else if (field === "text") {
+        step.text = el.value;
+      } else {
+        step[field] = Number(el.value) || 0;
+      }
+      selected.updatedAt = new Date().toISOString();
+      persistMacroLibrary();
+      renderMacrosTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-step-mod]", panel)) {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.stepIdx);
+      const bit = Number(btn.dataset.stepMod);
+      const step = selected.steps[idx];
+      if (!step) return;
+      step.modifiers = (step.modifiers || 0) ^ bit;
+      selected.updatedAt = new Date().toISOString();
+      persistMacroLibrary();
+      renderMacrosTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-step-move]", panel)) {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.stepMove);
+      const dir = Number(btn.dataset.moveDir);
+      const target = idx + dir;
+      if (target < 0 || target >= selected.steps.length) return;
+      const [item] = selected.steps.splice(idx, 1);
+      selected.steps.splice(target, 0, item);
+      selected.updatedAt = new Date().toISOString();
+      persistMacroLibrary();
+      renderMacrosTab(panel);
+    };
+  }
+
+  for (const btn of $$("[data-step-remove]", panel)) {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.stepRemove);
+      selected.steps.splice(idx, 1);
+      selected.updatedAt = new Date().toISOString();
+      persistMacroLibrary();
+      renderMacrosTab(panel);
+    };
+  }
+
+  const flashBtn = $("#btn-macro-flash", panel);
+  if (flashBtn) {
+    flashBtn.onclick = () => {
+      stopMacroRecording({ discard: false, rerender: false });
+      flashMacroToMouse(selected.id);
+    };
+  }
+
+  const eraseBtn = $("#btn-macro-erase", panel);
+  if (eraseBtn) {
+    eraseBtn.onclick = () => {
+      stopMacroRecording({ discard: true, rerender: false });
+      eraseMacroFromMouse(selected.id, { deleteFromLibrary: false });
+    };
+  }
+
+  const dupBtn = $("#btn-macro-dup", panel);
+  if (dupBtn) {
+    dupBtn.onclick = () => {
+      stopMacroRecording({ discard: true, rerender: false });
+      const clone = {
+        id: makeMacroId(),
+        name: `${selected.name} (Copy)`,
+        gapMs: selected.gapMs,
+        steps: selected.steps.map((s) => ({ ...s })),
+        updatedAt: new Date().toISOString(),
+      };
+      state.macroLibrary.macros.unshift(clone);
+      state.selectedMacroId = clone.id;
+      persistMacroLibrary();
+      renderMacrosTab(panel);
+    };
+  }
+
+  const delBtn = $("#btn-macro-delete", panel);
+  if (delBtn) {
+    delBtn.onclick = () => {
+      stopMacroRecording({ discard: true, rerender: false });
+      eraseMacroFromMouse(selected.id, { deleteFromLibrary: true });
+    };
+  }
+
+  const assignBtn = $("#btn-macro-assign-now", panel);
+  if (assignBtn) {
+    assignBtn.onclick = () => {
+      stopMacroRecording({ discard: false, rerender: false });
+      const hwSlot = Number($("#sel-macro-assign-btn", panel).value);
+      const layer = Number($("#sel-macro-assign-layer", panel).value);
+      assignMacroToButton(selected.id, state.editingSlot, layer, hwSlot);
+    };
+  }
+
+  for (const btn of $$("[data-unbind-ref]", panel)) {
+    btn.onclick = () => {
+      if (state.usingRom || state.busy) return;
+      const [slot, layer, buttonIdx] = btn.dataset.unbindRef.split(":").map(Number);
+      ensureSlotSeeded(slot);
+      const p = state.profiles.get(slot);
+      if (!p) return;
+      if (layer === 1) p.gshift[buttonIdx] = new Unassigned();
+      else p.buttons[buttonIdx] = new Unassigned();
+      const meta = buttonMetaForSlot(buttonIdx, state.dev.modelInfo.positions);
+      updateDirtyHeader({
+        edited: true,
+        reason: `Unbound ${meta.short}${layer === 1 ? " (G-Shift)" : ""} macro on ${slotDisplayName(slot)}`,
+      });
+      renderAll();
+    };
+  }
+}
+
+// ---------------------------------------------------------------- TAB 4: LIGHTING (0x8070 / 0x8071 / 0x1300)
 
 function parseHexRgb(h) {
   const clean = String(h ?? "").replace("#", "").trim();
@@ -4073,17 +6073,39 @@ function renderLighting8071Tab(panel) {
   if (chkStartup) {
     chkStartup.onchange = async () => {
       const want = chkStartup.checked;
-      chkStartup.disabled = true;
-      try {
-        const res = await state.dev.setStartupEffect8071(want);
-        state.startupEffect8071 = { ...state.startupEffect8071, enabled: res.enabled };
-        toast(`Startup animation ${res.enabled ? "enabled" : "disabled"} on device.`, "success");
-      } catch (err) {
-        chkStartup.checked = !want;
-        toast(`Could not update startup animation: ${err.message}`, "error");
-      } finally {
-        chkStartup.disabled = false;
-      }
+      const opLabel = `${want ? "Enable" : "Disable"} startup animation`;
+      const runStartup = async ({ resuming = false } = {}) => {
+        if (!state.dev || state.busy) return "skipped";
+        if (state.linkLost) {
+          if (!resuming) {
+            recordInterruptedOp({ key: "startup-anim", label: opLabel, phase: "queued", run: runStartup });
+          }
+          return "offline";
+        }
+        chkStartup.disabled = true;
+        try {
+          const res = await state.dev.setStartupEffect8071(want);
+          state.startupEffect8071 = { ...state.startupEffect8071, enabled: res.enabled };
+          if (state.activeTab === "lighting") renderLightingTab($("#tab-panel"));
+          if (!resuming) toast(`Startup animation ${res.enabled ? "enabled" : "disabled"} on device.`, "success");
+          return "ok";
+        } catch (err) {
+          if (isLinkOfflineError(err)) {
+            if (resuming) {
+              setLinkLost(true, "interrupted", { silentToast: true });
+            } else {
+              recordInterruptedOp({ key: "startup-anim", label: opLabel, phase: "interrupted", run: runStartup });
+            }
+            return "offline";
+          }
+          chkStartup.checked = !want;
+          toast(`Could not update startup animation: ${err.message}`, "error");
+          return "failed";
+        } finally {
+          chkStartup.disabled = false;
+        }
+      };
+      await runStartup();
     };
   }
 }
@@ -4186,13 +6208,34 @@ function renderLighting1300Tab(panel) {
   `;
 
   const apply1300 = async (nextState) => {
-    try {
-      await state.dev.setLed1300State(zone.index, nextState);
-      toast(`${zone.label} updated.`, "success");
-      renderLightingTab(panel);
-    } catch (err) {
-      toast(`Failed to update ${zone.label}: ${err.message}`, "error");
-    }
+    const opLabel = `Update ${zone.label}`;
+    const runLed = async ({ resuming = false } = {}) => {
+      if (!state.dev || state.busy) return "skipped";
+      if (state.linkLost) {
+        if (!resuming) {
+          recordInterruptedOp({ key: `led1300:${zone.index}`, label: opLabel, phase: "queued", run: runLed });
+        }
+        return "offline";
+      }
+      try {
+        await state.dev.setLed1300State(zone.index, nextState);
+        if (!resuming) toast(`${zone.label} updated.`, "success");
+        if (state.activeTab === "lighting") renderLightingTab($("#tab-panel"));
+        return "ok";
+      } catch (err) {
+        if (isLinkOfflineError(err)) {
+          if (resuming) {
+            setLinkLost(true, "interrupted", { silentToast: true });
+          } else {
+            recordInterruptedOp({ key: `led1300:${zone.index}`, label: opLabel, phase: "interrupted", run: runLed });
+          }
+          return "offline";
+        }
+        toast(`Failed to update ${zone.label}: ${err.message}`, "error");
+        return "failed";
+      }
+    };
+    await runLed();
   };
 
   for (const btn of $$("[data-led1300-zone]", panel)) {
@@ -4583,49 +6626,79 @@ function renderProfilesTab(panel) {
   for (const btn of $$("[data-activate-slot]", panel)) {
     btn.onclick = async () => {
       const slot = Number(btn.dataset.activateSlot);
-      try {
-        // Ensure slot exists in flash & is enabled before activating
-        const entry = state.directory.entries[slot - 1];
-        const updatedSectors = new Map();
-        const needsWrite = state.emptySlots.has(slot) || (entry && !entry.enabled);
-        if (needsWrite) {
-          pushUndoSnapshot(`Activate ${slotDisplayName(slot)}`);
-        }
-        if (state.emptySlots.has(slot)) {
-          ensureSlotSeeded(slot);
-          const p = state.profiles.get(slot);
-          const encoded = p.encode();
-          await state.dev.writeProfile(entry.sector, p);
-          state.originalProfileBytes.set(slot, encoded);
-          updatedSectors.set(entry.sector, encoded);
-        }
-        if (entry && !entry.enabled) {
-          entry.enabled = true;
-          const dirBytes = state.directory.encode(state.info.sectorSize);
-          await state.dev.writeSector(0x0000, dirBytes);
-          state.originalDirectoryBytes = dirBytes;
-          updatedSectors.set(0x0000, dirBytes);
-        }
-        await state.dev.setCurrentProfile(entry?.sector ?? slot);
-        state.activeSlot = slot;
-        state.editingSlot = slot;
-        try {
-          const idx = await state.dev.getCurrentDpiIndex();
-          if (Number.isInteger(idx) && idx >= 0 && idx <= 4) {
-            state.activeDpiIndex = idx;
+      const opLabel = `Activate ${slotDisplayName(slot)}`;
+      const runActivate = async ({ resuming = false } = {}) => {
+        if (!state.dev || !state.directory || state.busy) return "skipped";
+        if (state.linkLost) {
+          if (!resuming) {
+            recordInterruptedOp({ key: "activate-slot", label: opLabel, phase: "queued", run: runActivate });
           }
-        } catch {
-          // ignore
+          return "offline";
         }
-        if (updatedSectors.size > 0) {
-          updateLiveBackupDocWithSectors(updatedSectors);
-          updateTabBadges();
+        const entry = state.directory.entries[slot - 1];
+        const prevEnabled = entry ? entry.enabled : true;
+        const needsWrite = state.emptySlots.has(slot) || (entry && !entry.enabled);
+        let pushedUndo = false;
+        let wroteDir = false;
+        setBusy(true, `Activating ${slotDisplayName(slot)}…`);
+        try {
+          const updatedSectors = new Map();
+          if (needsWrite) {
+            pushUndoSnapshot(opLabel);
+            pushedUndo = true;
+          }
+          if (state.emptySlots.has(slot)) {
+            ensureSlotSeeded(slot);
+            const p = state.profiles.get(slot);
+            const encoded = p.encode();
+            await state.dev.writeProfile(entry.sector, p);
+            state.originalProfileBytes.set(slot, encoded);
+            updatedSectors.set(entry.sector, encoded);
+          }
+          if (entry && !entry.enabled) {
+            entry.enabled = true;
+            const dirBytes = state.directory.encode(state.info.sectorSize);
+            await state.dev.writeSector(0x0000, dirBytes);
+            state.originalDirectoryBytes = dirBytes;
+            updatedSectors.set(0x0000, dirBytes);
+            wroteDir = true;
+          }
+          await state.dev.setCurrentProfile(entry?.sector ?? slot);
+          state.activeSlot = slot;
+          state.editingSlot = slot;
+          try {
+            const idx = await state.dev.getCurrentDpiIndex();
+            if (Number.isInteger(idx) && idx >= 0 && idx <= 4) {
+              state.activeDpiIndex = idx;
+            }
+          } catch {
+            // ignore
+          }
+          if (updatedSectors.size > 0) {
+            updateLiveBackupDocWithSectors(updatedSectors);
+            updateTabBadges();
+          }
+          if (!resuming) toast(`Activated ${slotDisplayName(slot)} on mouse`, "success");
+          return "ok";
+        } catch (err) {
+          if (pushedUndo) state.undoStack.pop();
+          if (entry && !wroteDir) entry.enabled = prevEnabled;
+          if (isLinkOfflineError(err)) {
+            if (resuming) {
+              setLinkLost(true, "interrupted", { silentToast: true });
+            } else {
+              recordInterruptedOp({ key: "activate-slot", label: opLabel, phase: "interrupted", run: runActivate });
+            }
+            return "offline";
+          }
+          toast(`Failed to activate slot ${slot}: ${err.message}`, "error");
+          return "failed";
+        } finally {
+          setBusy(false);
+          renderAll();
         }
-        toast(`Activated ${slotDisplayName(slot)} on mouse`, "success");
-        renderAll();
-      } catch (err) {
-        toast(`Failed to activate slot ${slot}: ${err.message}`, "error");
-      }
+      };
+      await runActivate();
     };
   }
 
@@ -4813,34 +6886,60 @@ function openSnapshotNowModal({ onSaved = null } = {}) {
     initialValue: defaultLabel,
     confirmLabel: "Snapshot Now",
     onSubmit: async (val, close) => {
-      setBusy(true, "Snapshotting…");
-      try {
-        const doc = await state.dev.dumpBackup();
-        state.latestBackupDoc = doc;
-        const { entry, entries } = saveBackupEntry(
-          {
-            backup: doc,
-            deviceId: state.dev.deviceId,
-            deviceName: state.name || state.dev.model || doc.name,
-            source: "manual",
-            name: val || defaultLabel,
-            dedupeWithLatest: false,
-          },
-          activeBackupStorage()
-        );
-        state.savedBackups = entries;
-        state.selectedChangeIds.clear();
-        state.lastCheckedChangeId = null;
+      const snapName = val || defaultLabel;
+      const opLabel = `Create backup snapshot "${snapName}"`;
+      const runSnapshot = async ({ resuming = false } = {}) => {
+        if (!state.dev || state.busy) return "skipped";
+        if (state.linkLost) {
+          if (!resuming) {
+            recordInterruptedOp({ key: "snapshot", label: opLabel, phase: "queued", run: runSnapshot });
+          }
+          return "offline";
+        }
+        setBusy(true, "Snapshotting…");
+        try {
+          const doc = await state.dev.dumpBackup();
+          state.latestBackupDoc = doc;
+          const { entry, entries } = saveBackupEntry(
+            {
+              backup: doc,
+              deviceId: state.dev.deviceId,
+              deviceName: state.name || state.dev.model || doc.name,
+              source: "manual",
+              name: snapName,
+              dedupeWithLatest: false,
+            },
+            activeBackupStorage()
+          );
+          state.savedBackups = entries;
+          state.selectedChangeIds.clear();
+          state.lastCheckedChangeId = null;
+          if (!resuming) toast(`Saved "${entry.name}" (${entry.sectorCount} sectors) as latest backup!`, "success");
+          if (onSaved) onSaved(entry);
+          return "ok";
+        } catch (err) {
+          if (isLinkOfflineError(err)) {
+            if (resuming) {
+              setLinkLost(true, "interrupted", { silentToast: true });
+            } else {
+              recordInterruptedOp({ key: "snapshot", label: opLabel, phase: "interrupted", run: runSnapshot });
+            }
+            return "offline";
+          }
+          toast(`Snapshot failed: ${err.message}`, "error");
+          return "failed";
+        } finally {
+          setBusy(false);
+          renderAll();
+        }
+      };
+      if (state.linkLost) {
         close();
-        toast(`Saved "${entry.name}" (${entry.sectorCount} sectors) as latest backup!`, "success");
-        if (onSaved) onSaved(entry);
-      } catch (err) {
-        close();
-        toast(`Snapshot failed: ${err.message}`, "error");
-      } finally {
-        setBusy(false);
-        renderAll();
+        await runSnapshot();
+        return;
       }
+      await runSnapshot();
+      close();
     },
   });
 }
@@ -5926,6 +8025,8 @@ function renderDiagnosticsTab(panel) {
           <div class="kv-box"><div class="k">Battery</div><div class="v">${state.battery ? `${state.battery.percent}% (${esc(state.battery.status)}${state.battery.voltageMv ? ` · ${state.battery.voltageMv.toLocaleString()} mV` : ""})` : "None (wired)"}</div></div>
           <div class="kv-box"><div class="k">DPI Feature${helpIcon("HID++ feature controlling sensor DPI stages and capabilities (0x2201 = legacy up to 25.6K; 0x2202 = HERO 2 up to 44K + LOD).", "About DPI Feature")}</div><div class="v">${esc(state.dpiInfo.featureName)}</div></div>
           <div class="kv-box"><div class="k">Report Rate Feature${helpIcon("HID++ feature controlling USB/wireless polling rate (0x8060 = legacy; 0x8061 = HERO 2 extended report rates).", "About Report Rate Feature")}</div><div class="v">${esc(state.rateInfo.featureName)}</div></div>
+          <div class="kv-box"><div class="k">Macro Format${helpIcon("Onboard macro bytecode format reported by 0x8100 (format 1 = Logitech single-shot onboard macro bytecode stored in spare flash sectors).", "About Macro Format")}</div><div class="v">Format ${info.macroFormat} ${info.macroFormat === 1 ? "✓" : ""}</div></div>
+          <div class="kv-box"><div class="k">G502 Hub Web</div><div class="v">v${esc(APP_VERSION)}</div></div>
         </div>
       </div>
 
@@ -6094,6 +8195,11 @@ function renderDiagnosticsTab(panel) {
 // ---------------------------------------------------------------- Global Bootstrapping
 
 function initApp() {
+  const versionLink = $("#app-version-link");
+  if (versionLink) {
+    versionLink.textContent = `v${APP_VERSION}`;
+    versionLink.href = `https://github.com/dscham/g502-hub-web/releases/tag/v${APP_VERSION}`;
+  }
   // Header controls
   $("#btn-connect").onclick = () => connectWebHid();
   $("#welcome-connect").onclick = () => {
@@ -6132,7 +8238,7 @@ function initApp() {
   window.addEventListener("keydown", (e) => {
     if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
     if (e.key.toLowerCase() !== "z") return;
-    if (!state.connected || state.busy || state.recordingKey || state.undoStack.length === 0) return;
+    if (!state.connected || state.busy || state.recordingKey || state.recordingMacro || state.undoStack.length === 0) return;
     if (isEditingTextInput()) return;
     const modalBackdrop = $("#modal-backdrop");
     if (modalBackdrop && !modalBackdrop.hidden) return;
@@ -6251,6 +8357,7 @@ function initApp() {
     state.selectedChangeIds.clear();
     state.lastCheckedChangeId = null;
     state.recordingKey = false;
+    stopMacroRecording({ discard: true, rerender: false });
     renderAll();
   });
 
@@ -6269,7 +8376,13 @@ function initApp() {
     });
   }
   window.addEventListener("beforeunload", () => {
+    stopLinkWatchdog();
     stopWakeReconnectListener();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.connected && state.dev?.wireless && !state.simulatedPresetId) {
+      checkDeviceLink({ manual: false });
+    }
   });
 
   // Expose Dev Mode toggle & simulator helper on window (G502_DEV_MODE defaults to false)
@@ -6364,7 +8477,7 @@ function initSoundControls() {
   document.addEventListener(
     "keydown",
     (e) => {
-      if (e.repeat) return;
+      if (e.repeat || state.recordingKey || state.recordingMacro) return;
       if (e.key !== "Enter" && e.key !== " ") return;
       const kind = classifyClickable(e.target);
       if (kind) sound.playButtonClick(kind);
