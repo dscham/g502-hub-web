@@ -1927,7 +1927,10 @@ function renderHeader() {
     batPill.hidden = false;
     batPill.removeAttribute("title");
     batPill.removeAttribute("data-help");
-    const batHelp = `Battery level: ${state.battery.percent}% (${state.battery.status}). Reported live by the mouse over HID++ battery telemetry.`;
+    const voltNote = state.battery.voltageMv
+      ? ` (${state.battery.voltageMv.toLocaleString()} mV via 0x1001 Li-Po curve)`
+      : "";
+    const batHelp = `Battery level: ${state.battery.percent}% — ${state.battery.status}${voltNote}. Reported live by the mouse over HID++ battery telemetry.`;
     batPill.innerHTML = `<span class="meta-pill-text">${state.battery.charging ? "⚡" : "🔋"} ${state.battery.percent}%</span>${helpIcon(batHelp, "About battery telemetry")}`;
   } else {
     batPill.hidden = true;
@@ -5601,7 +5604,7 @@ function renderDiagnosticsTab(panel) {
           <div class="kv-box"><div class="k">Profile Format${helpIcon("Binary layout version of each onboard profile sector in flash (formats 1–5 & 10 are supported byte-for-byte).", "About Profile Format")}</div><div class="v">${info.profileFormat} (0x${info.profileFormat.toString(16).toUpperCase().padStart(2, "0")}) ${info.isSupportedFormat ? "✓" : "⚠"}</div></div>
           <div class="kv-box"><div class="k">Flash Geometry${helpIcon("Total onboard flash sectors × bytes per sector (plus how many writable user profile slots and factory read-only ROM profiles exist).", "About Flash Geometry")}</div><div class="v">${info.sectorCount} × ${info.sectorSize} B (${info.profileCount} user / ${info.romProfileCount} ROM)</div></div>
           <div class="kv-box"><div class="k">Mechanical Layout${helpIcon("Bitmask reported by 0x8100 indicating hardware support for G-Shift secondary layers and DPI-Shift (sniper) buttons.", "About Mechanical Layout")}</div><div class="v">0x${info.mechanicalLayout.toString(16).toUpperCase().padStart(2, "0")} (${info.hasGshift ? "G-Shift" : "No G-Shift"}, ${info.hasDpiShift ? "DPI-Shift" : "No DPI-Shift"})</div></div>
-          <div class="kv-box"><div class="k">Battery</div><div class="v">${state.battery ? `${state.battery.percent}% (${esc(state.battery.status)})` : "None (wired)"}</div></div>
+          <div class="kv-box"><div class="k">Battery</div><div class="v">${state.battery ? `${state.battery.percent}% (${esc(state.battery.status)}${state.battery.voltageMv ? ` · ${state.battery.voltageMv.toLocaleString()} mV` : ""})` : "None (wired)"}</div></div>
           <div class="kv-box"><div class="k">DPI Feature${helpIcon("HID++ feature controlling sensor DPI stages and capabilities (0x2201 = legacy up to 25.6K; 0x2202 = HERO 2 up to 44K + LOD).", "About DPI Feature")}</div><div class="v">${esc(state.dpiInfo.featureName)}</div></div>
           <div class="kv-box"><div class="k">Report Rate Feature${helpIcon("HID++ feature controlling USB/wireless polling rate (0x8060 = legacy; 0x8061 = HERO 2 extended report rates).", "About Report Rate Feature")}</div><div class="v">${esc(state.rateInfo.featureName)}</div></div>
         </div>

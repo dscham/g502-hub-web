@@ -3,7 +3,15 @@ import assert from "node:assert/strict";
 
 import { DEV_MODE, isDevMode } from "../src/config.js";
 import { FEATURES, HERO_POSITIONS, LED_1300_MODES, X_POSITIONS } from "../src/constants.js";
-import { G502Device, MODE_ONBOARD, ROM, SafetyBlockedError, decodeDeviceEvent } from "../src/device.js";
+import {
+  G502Device,
+  MODE_ONBOARD,
+  ROM,
+  SafetyBlockedError,
+  decodeDeviceEvent,
+  parseBatteryVoltageReply,
+  voltageMvToPercent,
+} from "../src/device.js";
 import { Binding, LedEffect, Profile, bytesEqual, crcOk } from "../src/onboard.js";
 import { SIMULATOR_PRESETS, createSimulatedDevice } from "../src/simulator.js";
 import { MOUSE_PHOTOS, renderMouseSvg } from "../src/svg-mouse.js";
@@ -328,11 +336,32 @@ test("decodeDeviceEvent decodes 0x8100 profile/DPI, 0x1004/0x1001 battery, and 0
   assert.equal(batEv.battery.status, "Charging");
   assert.equal(batEv.battery.externalPower, true);
 
-  // 0x1001 event 0: legacy battery voltage broadcast
+  // 0x1001 event 0: legacy battery voltage broadcast (uses 13-point Li-Po curve)
   const voltEv = decodeDeviceEvent(FEATURES.BATTERY_VOLTAGE, 0, [0x10, 0x5a, 0x80]); // 4186 mV, charging
   assert.equal(voltEv.type, "batteryChanged");
   assert.equal(voltEv.battery.percent, 100);
   assert.equal(voltEv.battery.charging, true);
+
+  // Verify 0x1001 Li-Po curve matches Logitech/Solaar breakpoints (e.g. 3922 mV -> 70%, not linear 61%)
+  assert.equal(voltageMvToPercent(4186), 100);
+  assert.equal(voltageMvToPercent(3922), 70);
+  assert.equal(voltageMvToPercent(3859), 60);
+  assert.equal(voltageMvToPercent(3811), 50);
+  assert.equal(voltageMvToPercent(3717), 20);
+  assert.equal(voltageMvToPercent(3500), 0);
+  assert.equal(voltageMvToPercent(3956), 75); // midpoint interpolation between 3922 (70%) and 3989 (80%)
+
+  const fullVolt = parseBatteryVoltageReply([0x0f, 0x52, 0x81]); // 3922 mV + external power + FULL flag
+  assert.equal(fullVolt.full, true);
+  assert.equal(fullVolt.charging, false);
+  assert.equal(fullVolt.status, "Full");
+  assert.equal(fullVolt.percent, 100);
+
+  const disVolt = parseBatteryVoltageReply([0x0f, 0x52, 0x00]); // 3922 mV discharging
+  assert.equal(disVolt.percent, 70);
+  assert.equal(disVolt.voltageMv, 3922);
+  assert.equal(disVolt.charging, false);
+  assert.equal(disVolt.status, "Discharging");
 
   // 0x1D4B event 0: wireless reconnect / wake status
   assert.deepEqual(decodeDeviceEvent(FEATURES.WIRELESS_DEVICE_STATUS, 0, [0x00, 0x01, 0x01]), {

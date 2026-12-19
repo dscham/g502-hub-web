@@ -169,11 +169,35 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function voltageMvToPercent(mv) {
-  // Standard single-cell Li-ion curve used by Logitech G502 LIGHTSPEED (0x1001)
-  if (mv >= 4186) return 100;
-  if (mv <= 3500) return 0;
-  return Math.max(0, Math.min(100, Math.round(((mv - 3500) / (4186 - 3500)) * 100)));
+// 13-point single-cell Li-Po discharge curve used by Logitech / Solaar for 0x1001 BatteryVoltage
+const BATTERY_VOLTAGE_CURVE = Object.freeze([
+  [4186, 100],
+  [4067, 90],
+  [3989, 80],
+  [3922, 70],
+  [3859, 60],
+  [3811, 50],
+  [3778, 40],
+  [3751, 30],
+  [3717, 20],
+  [3671, 10],
+  [3646, 5],
+  [3579, 2],
+  [3500, 0],
+]);
+
+export function voltageMvToPercent(mv) {
+  if (!Number.isFinite(mv) || mv <= BATTERY_VOLTAGE_CURVE[BATTERY_VOLTAGE_CURVE.length - 1][0]) return 0;
+  if (mv >= BATTERY_VOLTAGE_CURVE[0][0]) return 100;
+  for (let i = 0; i < BATTERY_VOLTAGE_CURVE.length - 1; i++) {
+    const [vHigh, pHigh] = BATTERY_VOLTAGE_CURVE[i];
+    const [vLow, pLow] = BATTERY_VOLTAGE_CURVE[i + 1];
+    if (mv >= vLow && mv <= vHigh) {
+      const pct = pLow + ((pHigh - pLow) * (mv - vLow)) / (vHigh - vLow);
+      return Math.max(0, Math.min(100, Math.round(pct)));
+    }
+  }
+  return 0;
 }
 
 const UNIFIED_BATTERY_STATUS_NAMES = Object.freeze({
@@ -200,15 +224,31 @@ export function parseUnifiedBatteryReply(r) {
 export function parseBatteryVoltageReply(r) {
   const voltageMv = ((r[0] ?? 0) << 8) | (r[1] ?? 0);
   const flags = r[2] ?? 0;
-  const charging = Boolean(flags & 0x80);
+  const externalPower = Boolean(flags & 0x80);
+  const chargeCode = flags & 0x03;
+  const full = externalPower && chargeCode === 0x01;
+  const slowCharge = externalPower && Boolean(flags & 0x10);
+  const fastCharge = externalPower && Boolean(flags & 0x08);
+  const notCharging = externalPower && chargeCode === 0x02;
+  const critical = Boolean(flags & 0x20);
+  const charging = externalPower && !full && !notCharging;
+
+  let status = "Discharging";
+  if (full) status = "Full";
+  else if (slowCharge) status = "Charging slowly";
+  else if (fastCharge) status = "Fast charging";
+  else if (notCharging) status = "Not charging";
+  else if (externalPower) status = "Charging";
+
   return {
     feature: FEATURES.BATTERY_VOLTAGE,
-    percent: voltageMvToPercent(voltageMv),
+    percent: full ? 100 : voltageMvToPercent(voltageMv),
     voltageMv,
     charging,
-    full: Boolean(flags & 0x40),
-    status: charging ? "Charging" : "Discharging",
-    externalPower: charging,
+    full,
+    critical,
+    status,
+    externalPower,
   };
 }
 
