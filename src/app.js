@@ -95,11 +95,15 @@ import {
 } from "./macros.js";
 import {
   MAX_RECORDED_APP_EVENTS,
+  MAX_RECORDED_CALLS,
+  MAX_RECORDED_ERRORS,
   MAX_RECORDED_TRACE_FRAMES,
   buildDiagnosticFilename,
   buildDiagnosticReport,
   buildHardwareSnapshot,
   formatElapsedDuration,
+  summarizeTraceValue,
+  wrapDeviceForCallTrace,
 } from "./diagnostics.js";
 
 const initialUrlView = parseUrlViewParams(typeof location !== "undefined" ? location.search : "");
@@ -356,12 +360,16 @@ const state = {
   _virtualHidDevice: null,
   _simStorage: createMemoryStorage(),
 
-  // Live HID++ traffic trace, activity log & diagnostic session recorder
+  // Live HID++ traffic trace, call log, error log & diagnostic session recorder
   traceEnabled: true,
   traceLog: [],
   appActivityLog: [],
+  recentCallLog: [],
+  recentRuntimeErrors: [],
   diagRecording: null,
   _diagRecTimer: null,
+  _capturingDiagSnapshot: false,
+  _runtimeErrorHooksInstalled: false,
   _unsubTrace: null,
   _unsubDeviceEvents: null,
   _liveSyncSeq: 0,
@@ -858,6 +866,99 @@ function stopDiagRecTimer() {
   }
 }
 
+function recordCallEntry(entry) {
+  if (!entry || state._capturingDiagSnapshot) return;
+  const tsMs = typeof entry.ts === "number" ? entry.ts : Date.now();
+  const rollingEntry = {
+    ts: new Date(tsMs).toISOString(),
+    call: entry.call,
+    args: entry.args ?? [],
+    durationMs: entry.durationMs ?? 0,
+    ok: Boolean(entry.ok),
+    ...(entry.ok ? { result: entry.result ?? null } : { error: entry.error ?? null }),
+  };
+  state.recentCallLog.push(rollingEntry);
+  if (state.recentCallLog.length > 150) state.recentCallLog.shift();
+
+  const rec = state.diagRecording;
+  if (rec) {
+    if (rec.callTrace.length < MAX_RECORDED_CALLS) {
+      rec.callTrace.push({
+        tMs: tsMs - rec.startedAtMs,
+        call: entry.call,
+        args: entry.args ?? [],
+        durationMs: entry.durationMs ?? 0,
+        ok: Boolean(entry.ok),
+        ...(entry.ok ? { result: entry.result ?? null } : { error: entry.error ?? null }),
+      });
+    } else {
+      rec.truncatedCalls += 1;
+    }
+    syncDiagRecordingUi();
+  }
+}
+
+function recordRuntimeError(kind, payload) {
+  const now = Date.now();
+  const summarized = summarizeTraceValue(payload);
+  state.recentRuntimeErrors.push({
+    ts: new Date(now).toISOString(),
+    kind,
+    detail: summarized,
+  });
+  if (state.recentRuntimeErrors.length > 100) state.recentRuntimeErrors.shift();
+
+  const rec = state.diagRecording;
+  if (rec) {
+    if (rec.runtimeErrors.length < MAX_RECORDED_ERRORS) {
+      rec.runtimeErrors.push({
+        tMs: now - rec.startedAtMs,
+        kind,
+        detail: summarized,
+      });
+    } else {
+      rec.truncatedErrors += 1;
+    }
+    syncDiagRecordingUi();
+  }
+}
+
+function installRuntimeErrorHooks() {
+  if (state._runtimeErrorHooksInstalled || typeof window === "undefined") return;
+  state._runtimeErrorHooksInstalled = true;
+
+  window.addEventListener("error", (ev) => {
+    recordRuntimeError("window.error", {
+      message: ev.message,
+      filename: ev.filename,
+      lineno: ev.lineno,
+      colno: ev.colno,
+      error: ev.error ?? null,
+    });
+  });
+
+  window.addEventListener("unhandledrejection", (ev) => {
+    recordRuntimeError("unhandledrejection", ev.reason ?? "Unknown rejection");
+  });
+
+  if (typeof console !== "undefined") {
+    const origError = console.error?.bind(console);
+    const origWarn = console.warn?.bind(console);
+    if (origError) {
+      console.error = (...args) => {
+        recordRuntimeError("console.error", args);
+        return origError(...args);
+      };
+    }
+    if (origWarn) {
+      console.warn = (...args) => {
+        recordRuntimeError("console.warn", args);
+        return origWarn(...args);
+      };
+    }
+  }
+}
+
 function syncDiagRecordingUi() {
   const rec = state.diagRecording;
   const pill = $("#diag-rec-pill");
@@ -871,7 +972,8 @@ function syncDiagRecordingUi() {
   }
   const stats = $("#diag-rec-stats");
   if (stats && rec) {
-    stats.textContent = `Recording ${formatElapsedDuration(Date.now() - rec.startedAtMs)} · ${rec.appEvents.length} app events · ${rec.hidppTrace.length} HID++ frames`;
+    const errPart = rec.runtimeErrors.length > 0 ? ` · ${rec.runtimeErrors.length} errors` : "";
+    stats.textContent = `Recording ${formatElapsedDuration(Date.now() - rec.startedAtMs)} · ${rec.callTrace.length} calls · ${rec.appEvents.length} events · ${rec.hidppTrace.length} HID++ frames${errPart}`;
   }
 }
 
@@ -909,6 +1011,7 @@ async function captureLiveHardwareSnapshot({ fresh = true } = {}) {
   let warning = null;
 
   if (fresh && state.dev && !state.linkLost) {
+    state._capturingDiagSnapshot = true;
     try {
       const [liveDpi, liveRate, liveMode, liveProf, liveDpiIdx, liveBat, dumpDoc] = await Promise.all([
         state.dev.readDpiInfo().catch(() => null),
@@ -935,6 +1038,8 @@ async function captureLiveHardwareSnapshot({ fresh = true } = {}) {
       }
     } catch (err) {
       warning = `Live read failed (${err.message}); included cached state.`;
+    } finally {
+      state._capturingDiagSnapshot = false;
     }
   } else if (state.linkLost) {
     warning = "Mouse was offline during capture; included cached device state and sectors.";
@@ -976,9 +1081,13 @@ async function startDiagnosticRecording() {
       startedAtMs,
       startedAtIso: new Date(startedAtMs).toISOString(),
       beforeSnapshot,
+      callTrace: [],
       appEvents: [{ tMs: 0, type: "traceStarted", detail: { tab: state.activeTab } }],
+      runtimeErrors: [],
       hidppTrace: [],
+      truncatedCalls: 0,
       truncatedAppEvents: 0,
+      truncatedErrors: 0,
       truncatedTraceFrames: 0,
     };
     stopDiagRecTimer();
@@ -1028,15 +1137,19 @@ async function stopDiagnosticRecording({ download = true } = {}) {
       device: currentDiagnosticDeviceMeta(),
       beforeSnapshot: rec.beforeSnapshot,
       afterSnapshot,
+      callTrace: rec.callTrace,
       appEvents: rec.appEvents,
+      runtimeErrors: rec.runtimeErrors,
       hidppTrace: rec.hidppTrace,
+      truncatedCalls: rec.truncatedCalls,
       truncatedAppEvents: rec.truncatedAppEvents,
+      truncatedErrors: rec.truncatedErrors,
       truncatedTraceFrames: rec.truncatedTraceFrames,
     });
     const filename = buildDiagnosticFilename(state.dev?.model, "trace", new Date(endedAtMs));
     downloadJson(filename, report);
     toast(
-      `Downloaded ${filename} (${rec.appEvents.length} app events, ${rec.hidppTrace.length} HID++ frames).`,
+      `Downloaded ${filename} (${rec.callTrace.length} calls, ${rec.appEvents.length} events, ${rec.hidppTrace.length} HID++ frames).`,
       "success",
       5000
     );
@@ -1052,7 +1165,9 @@ async function downloadDiagnosticSnapshotNow() {
   try {
     const now = new Date();
     const snapshot = await captureLiveHardwareSnapshot({ fresh: true });
+    const recentCalls = state.recentCallLog.map((c) => ({ ...c }));
     const recentEvents = state.appActivityLog.map((ev) => ({ ...ev }));
+    const recentErrors = state.recentRuntimeErrors.map((e) => ({ ...e }));
     const recentTrace = state.traceLog.map((e) => ({
       ts: new Date(e.ts).toISOString(),
       dir: e.dir,
@@ -1068,7 +1183,9 @@ async function downloadDiagnosticSnapshotNow() {
       environment: currentEnvironmentMeta(),
       device: currentDiagnosticDeviceMeta(),
       afterSnapshot: snapshot,
+      callTrace: recentCalls,
       appEvents: recentEvents,
+      runtimeErrors: recentErrors,
       hidppTrace: recentTrace,
     });
     const filename = buildDiagnosticFilename(state.dev?.model, "snapshot", now);
@@ -1688,7 +1805,8 @@ async function loadDeviceState(dev, { isPageLoad = false } = {}) {
   clearAutoSaveTimers();
   clearOfflineBannerTimer();
   stopLinkWatchdog();
-  state.dev = dev;
+  const tracedDev = wrapDeviceForCallTrace(dev, recordCallEntry);
+  state.dev = tracedDev;
   state.connected = true;
   state.linkLost = false;
   state.linkLostReason = "";
@@ -2185,6 +2303,7 @@ async function disconnectDevice(silent = false) {
   stopLinkWatchdog();
   stopDiagRecTimer();
   state.diagRecording = null;
+  state.recentCallLog = [];
   syncDiagRecordingUi();
   state.linkLost = false;
   state.linkLostReason = "";
@@ -7094,8 +7213,17 @@ function renderProfilesTab(panel) {
     btn.onclick = () => {
       const slot = Number(btn.dataset.exportSlot);
       const p = state.profiles.get(slot);
+      const startedAt = Date.now();
       const text = exportSingleProfile(p, state.dev.deviceId);
       const safeName = (p.label || `profile-${slot}`).toLowerCase().replace(/[^a-z0-9-_]+/g, "-");
+      recordCallEntry({
+        ts: startedAt,
+        call: "ui.exportSingleProfile",
+        args: [slot, summarizeTraceValue(p), state.dev.deviceId],
+        durationMs: Date.now() - startedAt,
+        ok: true,
+        result: { filename: `${safeName}.g502profile`, bytes: text.length, dpi: [...p.dpi] },
+      });
       downloadJson(`${safeName}.g502profile`, text);
       toast(`Exported Slot ${slot} as .g502profile`, "success");
     };
@@ -7113,9 +7241,18 @@ function renderProfilesTab(panel) {
   profileFileInput.onchange = async () => {
     const file = profileFileInput.files?.[0];
     if (!file) return;
+    const startedAt = Date.now();
     try {
       const text = await file.text();
       const { profile, notes } = importSingleProfile(text, state.dev.deviceId, state.info.sectorSize);
+      recordCallEntry({
+        ts: startedAt,
+        call: "ui.importSingleProfile",
+        args: [importTargetSlot, file.name, state.dev.deviceId, state.info.sectorSize],
+        durationMs: Date.now() - startedAt,
+        ok: true,
+        result: { profile: summarizeTraceValue(profile), notes },
+      });
       state.profiles.set(importTargetSlot, profile);
       state.emptySlots.delete(importTargetSlot);
       toast(
@@ -7128,6 +7265,14 @@ function renderProfilesTab(panel) {
       updateDirtyHeader({ edited: true, reason: `Imported ${file.name} into Slot ${importTargetSlot}` });
       renderProfilesTab(panel);
     } catch (err) {
+      recordCallEntry({
+        ts: startedAt,
+        call: "ui.importSingleProfile",
+        args: [importTargetSlot, file.name],
+        durationMs: Date.now() - startedAt,
+        ok: false,
+        error: summarizeTraceValue(err),
+      });
       toast(`Import failed: ${err.message}`, "error", 6000);
     }
   };
@@ -8363,7 +8508,7 @@ function renderDiagnosticsTab(panel) {
           <div>
             <h3>Diagnostic Trace &amp; Bug Report</h3>
             <p class="card-sub">
-              Record app actions, mouse hardware events, live X/Y sensor readings, raw HID++ traffic, and onboard/ROM flash sectors into a single JSON file for debugging.${helpIcon("Records a before/after snapshot of all flash & ROM sectors, live 0x2201/0x2202 sensor DPI (X & Y), firmware/feature tables, app actions, and raw HID++ TX/RX frames. Useful for reporting bugs on models not available for direct hardware testing.", "About Diagnostic Trace Recorder")}
+              Record driver &amp; UI function calls (parameters, results, timing), JS errors/warnings, mouse hardware events, live X/Y sensor readings, raw HID++ traffic, and onboard/ROM flash sectors into a single JSON file.${helpIcon("Records a before/after snapshot of all flash & ROM sectors, live 0x2201/0x2202 sensor DPI (X & Y), firmware/feature tables, every G502Device driver call (args, results, errors & stack traces), JS runtime errors/warnings, app actions, and raw HID++ TX/RX frames.", "About Diagnostic Trace Recorder")}
             </p>
           </div>
           <div class="btn-row">
@@ -8392,14 +8537,14 @@ function renderDiagnosticsTab(panel) {
           <span id="diag-rec-stats">
             ${
               rec
-                ? `Recording ${formatElapsedDuration(Date.now() - rec.startedAtMs)} · ${rec.appEvents.length} app events · ${rec.hidppTrace.length} HID++ frames`
+                ? `Recording ${formatElapsedDuration(Date.now() - rec.startedAtMs)} · ${rec.callTrace.length} calls · ${rec.appEvents.length} events · ${rec.hidppTrace.length} HID++ frames${rec.runtimeErrors.length ? ` · ${rec.runtimeErrors.length} errors` : ""}`
                 : "Ready — click Start Recording Trace, reproduce the issue on any tab, then click Stop & Save."
             }
           </span>
-          <span>Schema: <code>v1</code></span>
+          <span>Schema: <code>v2</code></span>
         </div>
         <p class="diag-rec-privacy">
-          Runs 100% locally in your browser — exported JSON only contains mouse descriptors, onboard/ROM sector bytes, and HID++ packets (no personal files or OS keystrokes).
+          Runs 100% locally in your browser — exported JSON contains mouse descriptors, onboard/ROM sector bytes, driver/UI call traces, JS errors, and HID++ packets (no personal files or OS keystrokes).
         </p>
       </div>
 
@@ -8602,6 +8747,7 @@ function renderDiagnosticsTab(panel) {
 // ---------------------------------------------------------------- Global Bootstrapping
 
 function initApp() {
+  installRuntimeErrorHooks();
   const versionLink = $("#app-version-link");
   if (versionLink) {
     versionLink.textContent = `v${APP_VERSION}`;

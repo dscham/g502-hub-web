@@ -1,20 +1,245 @@
 /**
- * Diagnostic session recorder & hardware report serializer for G502 Hub Web.
+ * Diagnostic session recorder, driver call tracer & hardware report serializer for G502 Hub Web.
  *
  * Produces a self-contained, local-only JSON report (no personal files or OS keystrokes)
  * capturing hardware identity, HID++ 2.0 features, live sensor/DPI X+Y telemetry, raw onboard
- * & ROM flash sectors, chronological app events, and raw HID++ TX/RX frames so hardware bugs
- * on models the maintainer doesn't own can be reproduced and fixed accurately.
+ * & ROM flash sectors, chronological app events, structured driver/UI function call traces
+ * (method, sanitized args, duration, result or error + stack), JS errors/warnings, and raw
+ * HID++ TX/RX frames so hardware & logic bugs can be reproduced and fixed accurately.
  */
 
-import { Profile, bytesToHex, crcOk, hexToBytes } from "./onboard.js";
+import { Directory, LedEffect, Profile, bytesToHex, crcOk, hexToBytes } from "./onboard.js";
 
-export const DIAGNOSTIC_SCHEMA = "g502-hub-web-diagnostic-v1";
+export const DIAGNOSTIC_SCHEMA = "g502-hub-web-diagnostic-v2";
 export const MAX_RECORDED_TRACE_FRAMES = 5000;
 export const MAX_RECORDED_APP_EVENTS = 2000;
+export const MAX_RECORDED_CALLS = 2000;
+export const MAX_RECORDED_ERRORS = 500;
+
+const UNTRACED_DEVICE_METHODS = new Set(["call", "onDeviceEvent", "withExclusive"]);
+const CALL_TRACED_SYM = Symbol("g502CallTraced");
 
 function formatSectorHexKey(sector) {
   return "0x" + Number(sector).toString(16).toUpperCase().padStart(4, "0");
+}
+
+function truncateString(str, maxLen = 500) {
+  const s = String(str);
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, maxLen)}… (+${s.length - maxLen} chars)`;
+}
+
+/**
+ * Safely serialize arbitrary JS/protocol arguments and return values into compact,
+ * cycle-safe, bounded JSON-friendly summaries for call traces.
+ */
+export function summarizeTraceValue(val, _depth = 0, _seen = new WeakSet()) {
+  if (val === null || val === undefined) return val ?? null;
+  const t = typeof val;
+  if (t === "boolean" || t === "number") return Number.isNaN(val) ? "NaN" : val;
+  if (t === "string") return truncateString(val, 500);
+  if (t === "bigint") return val.toString();
+  if (t === "function") return `[Function ${val.name || "anonymous"}]`;
+  if (t !== "object") return String(val);
+
+  if (val instanceof Error) {
+    const stackLines = typeof val.stack === "string" ? val.stack.split("\n").slice(0, 8).join("\n") : null;
+    return {
+      _type: "Error",
+      name: val.name,
+      message: truncateString(val.message || String(val), 400),
+      ...(val.code !== undefined ? { code: val.code } : {}),
+      ...(val.receiver !== undefined ? { receiver: Boolean(val.receiver) } : {}),
+      ...(val.offline !== undefined ? { offline: Boolean(val.offline) } : {}),
+      ...(stackLines ? { stack: stackLines } : {}),
+    };
+  }
+
+  if (val instanceof Uint8Array || ArrayBuffer.isView(val)) {
+    const bytes = val instanceof Uint8Array ? val : new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+    if (bytes.length <= 32) {
+      return { _type: "Uint8Array", length: bytes.length, hex: bytesToHex(bytes, " ") };
+    }
+    return {
+      _type: "Uint8Array",
+      length: bytes.length,
+      crcOk: crcOk(bytes),
+      headHex: bytesToHex(bytes.subarray(0, 32), " "),
+      tailHex: bytesToHex(bytes.subarray(bytes.length - 8), " "),
+    };
+  }
+
+  if (val instanceof Profile) {
+    return {
+      _type: "Profile",
+      reportRateHz: val.reportRateHz,
+      defaultDpiIndex: val.defaultDpiIndex,
+      shiftDpiIndex: val.shiftDpiIndex,
+      dpi: [...val.dpi],
+      angleSnapping: val.angleSnapping,
+      ledFlags: "0x" + (val.ledFlags & 0xff).toString(16).toUpperCase().padStart(2, "0"),
+      name: val.name,
+    };
+  }
+
+  if (val instanceof LedEffect) {
+    return {
+      _type: "LedEffect",
+      describe: val.describe(),
+      effect: val.effect,
+      color: [...val.color],
+      periodMs: val.periodMs,
+      brightness: val.brightness,
+    };
+  }
+
+  if (val instanceof Directory) {
+    return {
+      _type: "Directory",
+      entries: val.entries.map((e) => ({ sector: e.sector, enabled: e.enabled, flag: e.flag })),
+    };
+  }
+
+  if (_seen.has(val)) return "[Circular]";
+  if (_depth >= 4) return `[${val.constructor?.name || "Object"}]`;
+  _seen.add(val);
+
+  if (val instanceof Map) {
+    const out = { _type: "Map", size: val.size, entries: {} };
+    let count = 0;
+    for (const [k, v] of val.entries()) {
+      if (count >= 32) {
+        out.truncated = val.size - count;
+        break;
+      }
+      out.entries[String(k)] = summarizeTraceValue(v, _depth + 1, _seen);
+      count += 1;
+    }
+    return out;
+  }
+
+  if (val instanceof Set) {
+    const items = [];
+    let count = 0;
+    for (const v of val.values()) {
+      if (count >= 32) {
+        items.push(`… (+${val.size - count} more)`);
+        break;
+      }
+      items.push(summarizeTraceValue(v, _depth + 1, _seen));
+      count += 1;
+    }
+    return { _type: "Set", size: val.size, values: items };
+  }
+
+  if (Array.isArray(val)) {
+    const out = [];
+    const limit = Math.min(val.length, 32);
+    for (let i = 0; i < limit; i++) {
+      out.push(summarizeTraceValue(val[i], _depth + 1, _seen));
+    }
+    if (val.length > limit) out.push(`… (+${val.length - limit} more)`);
+    return out;
+  }
+
+  const keys = Object.keys(val);
+  const out = {};
+  const limit = Math.min(keys.length, 32);
+  for (let i = 0; i < limit; i++) {
+    const k = keys[i];
+    if (k === "raw" && val[k] instanceof Uint8Array) {
+      out[k] = summarizeTraceValue(val[k], _depth + 1, _seen);
+    } else {
+      out[k] = summarizeTraceValue(val[k], _depth + 1, _seen);
+    }
+  }
+  if (keys.length > limit) out._truncatedKeys = keys.length - limit;
+  return out;
+}
+
+/**
+ * Wrap a G502Device instance in a transparent Proxy that records every public driver
+ * method invocation (args, duration, return value or thrown error) without altering
+ * behavior or swallowing exceptions.
+ */
+export function wrapDeviceForCallTrace(dev, onCall) {
+  if (!dev || typeof dev !== "object" || typeof onCall !== "function") return dev;
+  if (dev[CALL_TRACED_SYM]) return dev;
+  return new Proxy(dev, {
+    get(target, prop, receiver) {
+      if (prop === CALL_TRACED_SYM) return true;
+      const value = Reflect.get(target, prop, target);
+      if (
+        typeof prop !== "string" ||
+        typeof value !== "function" ||
+        prop.startsWith("_") ||
+        UNTRACED_DEVICE_METHODS.has(prop)
+      ) {
+        return value;
+      }
+      return function tracedDeviceMethod(...args) {
+        const isQuietPing = prop === "ping" && Boolean(args[0]?.quiet);
+        const startedAt = Date.now();
+        const safeEmit = (record) => {
+          try {
+            onCall(record);
+          } catch {
+            // Tracing must never break hardware calls
+          }
+        };
+        try {
+          const ret = value.apply(target, args);
+          if (ret && typeof ret.then === "function") {
+            return ret.then(
+              (resolved) => {
+                if (!(isQuietPing && resolved?.ok)) {
+                  safeEmit({
+                    ts: startedAt,
+                    call: `G502Device.${prop}`,
+                    args: args.map((a) => summarizeTraceValue(a)),
+                    durationMs: Date.now() - startedAt,
+                    ok: true,
+                    result: summarizeTraceValue(resolved),
+                  });
+                }
+                return resolved;
+              },
+              (err) => {
+                safeEmit({
+                  ts: startedAt,
+                  call: `G502Device.${prop}`,
+                  args: args.map((a) => summarizeTraceValue(a)),
+                  durationMs: Date.now() - startedAt,
+                  ok: false,
+                  error: summarizeTraceValue(err),
+                });
+                throw err;
+              }
+            );
+          }
+          safeEmit({
+            ts: startedAt,
+            call: `G502Device.${prop}`,
+            args: args.map((a) => summarizeTraceValue(a)),
+            durationMs: Date.now() - startedAt,
+            ok: true,
+            result: summarizeTraceValue(ret),
+          });
+          return ret;
+        } catch (err) {
+          safeEmit({
+            ts: startedAt,
+            call: `G502Device.${prop}`,
+            args: args.map((a) => summarizeTraceValue(a)),
+            durationMs: Date.now() - startedAt,
+            ok: false,
+            error: summarizeTraceValue(err),
+          });
+          throw err;
+        }
+      };
+    },
+  });
 }
 
 function summarizeProfilesFromSectors(sectors, { profileCount = 5, directory = null, layout8071 = false } = {}) {
@@ -181,9 +406,13 @@ export function buildDiagnosticReport({
   device = {},
   beforeSnapshot = null,
   afterSnapshot = null,
+  callTrace = [],
   appEvents = [],
+  runtimeErrors = [],
   hidppTrace = [],
+  truncatedCalls = 0,
   truncatedAppEvents = 0,
+  truncatedErrors = 0,
   truncatedTraceFrames = 0,
 } = {}) {
   return {
@@ -194,7 +423,7 @@ export function buildDiagnosticReport({
     endedAt,
     durationMs: Math.max(0, Math.round(durationMs)),
     privacyNote:
-      "Generated locally by G502 Hub Web. Contains mouse hardware descriptors, flash sector bytes, app activity events, and HID++ frames — no personal files or OS keystrokes.",
+      "Generated locally by G502 Hub Web. Contains mouse hardware descriptors, flash sector bytes, driver/UI call traces, JS errors/warnings, app activity events, and HID++ frames — no personal files or OS keystrokes.",
     environment: {
       userAgent: environment.userAgent ?? null,
       platform: environment.platform ?? null,
@@ -219,12 +448,18 @@ export function buildDiagnosticReport({
       ? { before: beforeSnapshot, after: afterSnapshot }
       : { snapshot: afterSnapshot ?? beforeSnapshot }),
     summary: {
+      callCount: callTrace.length,
       appEventCount: appEvents.length,
+      runtimeErrorCount: runtimeErrors.length,
       hidppFrameCount: hidppTrace.length,
+      truncatedCalls,
       truncatedAppEvents,
+      truncatedErrors,
       truncatedTraceFrames,
     },
+    callTrace,
     appEvents,
+    runtimeErrors,
     hidppTrace,
   };
 }
