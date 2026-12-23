@@ -260,7 +260,7 @@ test("Local macro library storage loads, saves, and ignores malformed entries cl
   assert.deepEqual(loadMacroLibrary(storage), { macros: [], sectorMap: {} });
   saveMacroLibrary(
     {
-      macros: [{ id: "m1", name: "Test", gapMs: 15, steps: [{ kind: "delay", ms: 50 }] }],
+      macros: [{ id: "m1", name: "Test", mode: "while-held", repeatDelayMs: 120, gapMs: 15, steps: [{ kind: "delay", ms: 50 }] }],
       sectorMap: { "046d:c098": { m1: 6 } },
     },
     storage
@@ -268,5 +268,64 @@ test("Local macro library storage loads, saves, and ignores malformed entries cl
   const loaded = loadMacroLibrary(storage);
   assert.equal(loaded.macros.length, 1);
   assert.equal(loaded.macros[0].name, "Test");
+  assert.equal(loaded.macros[0].mode, "while-held");
+  assert.equal(loaded.macros[0].repeatDelayMs, 120);
   assert.equal(loaded.sectorMap["046d:c098"].m1, 6);
+});
+
+test("Repeat While Held mode emits locked min-20ms repeat delay + 0x02 before END and round-trips cleanly", () => {
+  // 1. Explicit repeatDelayMs=150 -> emits [key-down, key-up, delay 150, 0x02, 0xFF]
+  const explicit = encodeMacroSector(
+    {
+      name: "Repeat A",
+      mode: "while-held",
+      repeatDelayMs: 150,
+      gapMs: 0,
+      steps: [{ kind: "key", modifiers: 0, usage: KEYS.a, holdMs: 0 }],
+    },
+    255
+  );
+  assert.equal(crcOk(explicit.sectorBytes), true);
+  assert.deepEqual([...explicit.bytecode.subarray(-2)], [0x02, 0xff]);
+  assert.deepEqual(
+    explicit.rawSteps.map((s) => s.op),
+    ["key-down", "key-up", "delay", "repeat-while-pressed"]
+  );
+  assert.equal(explicit.rawSteps[2].ms, 150);
+
+  // Reverse decode & inspectMacroPool extract mode="while-held" + repeatDelayMs=150 without duplicating the delay step
+  const back = decodeOnboardMacro(() => explicit.sectorBytes, 6, 0);
+  assert.equal(back.mode, "while-held");
+  assert.equal(back.repeatDelayMs, 150);
+  assert.equal(back.steps.length, 1);
+  assert.match(summarizeMacroSector(explicit.sectorBytes), /while held/);
+
+  const pool = inspectMacroPool(new Map([[6, explicit.sectorBytes]]), new Map());
+  assert.equal(pool[0].decoded.mode, "while-held");
+  assert.equal(pool[0].decoded.repeatDelayMs, 150);
+  assert.equal(pool[0].decoded.steps.length, 1);
+
+  // 2. repeatDelayMs < 20 (including 0 or negative) clamps strictly to the 20 ms minimum safety floor
+  const clamped = compileMacroBytecode({
+    name: "Clamped Loop",
+    mode: "while-held",
+    repeatDelayMs: 5,
+    gapMs: 0,
+    steps: [{ kind: "key", modifiers: 0, usage: KEYS.c, holdMs: 0 }],
+  });
+  assert.deepEqual(
+    clamped.rawSteps.map((s) => s.op),
+    ["key-down", "key-up", "delay", "repeat-while-pressed"]
+  );
+  assert.equal(clamped.rawSteps[2].ms, 20);
+  assert.deepEqual([...clamped.bytes.subarray(-2)], [0x02, 0xff]);
+
+  // 3. Omitted repeatDelayMs defaults cleanly to 50 ms
+  const defaulted = compileMacroBytecode({
+    name: "Default Loop",
+    mode: "while-held",
+    gapMs: 0,
+    steps: [{ kind: "key", modifiers: 0, usage: KEYS.b, holdMs: 0 }],
+  });
+  assert.equal(defaulted.rawSteps[2].ms, 50);
 });

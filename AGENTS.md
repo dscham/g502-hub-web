@@ -143,7 +143,7 @@ Read this file before modifying protocol, flash, UI, or release code.
   - `0x1300` (Proteus Core): monochrome blue DPI & Logo LEDs (`Off`, `On`, `Breathing`); release software indicator ownership immediately after writes.
   - Wired **G502 X (`046d:c099`)**: exposes **no** public HID++ LED feature (`0x8070`/`0x8071`/`0x1300`/`0x8081` are all absent; only engineering `0x18A1` exists and must never be touched) and no onboard flag for "DPI indicator always on" — the single status LED above the wheel is firmware-timed only.
 - **Onboard Macros (`macroFormat 1`)**:
-  - All 7 G502 models report `macroFormat = 1` (single-shot playback per press; repeat/toggle macros require Host Mode software outside WebHID).
+  - All 7 G502 models report `macroFormat = 1`, supporting both **Play Once** (`[..., 0xFF]`) and **Repeat While Held** (`[..., delay(>=20 ms), 0x02, 0xFF]`, hardware-verified on G502 X LIGHTSPEED `MPM 30.01.B0019`). Always keep the final wait step locked to `MIN_REPEAT_LOOP_MS = 20 ms` in `while-held` mode so held buttons cannot flood USB HID. (Toggle and multi-stage on-press/loop/on-release sequences still require Host Mode software outside WebHID; avoid exposing `0x03` repeat-forever casually since it can trap firmware in an infinite loop.)
   - Stored in spare flash sectors `N+1 .. sectorCount-1` (e.g., `S6–S15` on 5-profile 16-sector mice), CRC-16 sealed (`sectorSize - 2` max payload: `253 B` on 255 B sectors, `254 B` on 256 B sectors), terminated by `0xFF`.
   - In `src/backups.js`, always separate non-profile macro sectors from profile sectors in `computeDetailedChanges()` and `computeSelectiveRevertSectors()` — never decode a macro sector as a `Profile`.
 

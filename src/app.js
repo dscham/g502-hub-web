@@ -83,6 +83,8 @@ import {
   saveUserSettings,
 } from "./backups.js";
 import {
+  DEFAULT_REPEAT_DELAY_MS,
+  MIN_REPEAT_LOOP_MS,
   MOUSE_BUTTON_LIST,
   allocateMacroSector,
   blankSector,
@@ -96,6 +98,7 @@ import {
   macroPoolRange,
   macroReferences,
   makeMacroId,
+  normalizeRepeatDelayMs,
   saveMacroLibrary,
   stepsFromRecording,
 } from "./macros.js";
@@ -5731,6 +5734,8 @@ function syncOnboardMacrosIntoLibrary() {
     state.macroLibrary.macros.push({
       id,
       name: `Onboard Macro (Sector ${item.sector})`,
+      mode: item.decoded.mode === "while-held" ? "while-held" : "once",
+      repeatDelayMs: normalizeRepeatDelayMs(item.decoded.repeatDelayMs, DEFAULT_REPEAT_DELAY_MS),
       gapMs: 0,
       steps: item.decoded.steps,
       updatedAt: new Date().toISOString(),
@@ -6143,9 +6148,10 @@ async function assignMacroToButton(macroId, slot, layer, buttonIdx, { resuming =
 
 function createMacroFromTemplate(templateKey) {
   const templates = {
-    blank: { name: "New Macro", gapMs: 25, steps: [{ kind: "key", modifiers: 0, usage: KEYS.a, holdMs: 0 }] },
+    blank: { name: "New Macro", mode: "once", gapMs: 25, steps: [{ kind: "key", modifiers: 0, usage: KEYS.a, holdMs: 0 }] },
     copypaste: {
       name: "Copy & Paste",
+      mode: "once",
       gapMs: 30,
       steps: [
         { kind: "key", modifiers: MODIFIERS.ctrl, usage: KEYS.c, holdMs: 0 },
@@ -6155,6 +6161,7 @@ function createMacroFromTemplate(templateKey) {
     },
     doubleclick: {
       name: "Double Click",
+      mode: "once",
       gapMs: 0,
       steps: [
         { kind: "click", button: 1, holdMs: 25 },
@@ -6164,14 +6171,24 @@ function createMacroFromTemplate(templateKey) {
     },
     text: {
       name: "Quick Text",
+      mode: "once",
       gapMs: 15,
       steps: [{ kind: "text", text: "gg" }, { kind: "key", modifiers: 0, usage: KEYS.enter, holdMs: 0 }],
+    },
+    repeattest: {
+      name: "Repeat While Held (Test)",
+      mode: "while-held",
+      repeatDelayMs: 130,
+      gapMs: 0,
+      steps: [{ kind: "key", modifiers: 0, usage: KEYS.a, holdMs: 20 }],
     },
   };
   const tpl = templates[templateKey] ?? templates.blank;
   const created = {
     id: makeMacroId(),
     name: tpl.name,
+    mode: tpl.mode ?? "once",
+    repeatDelayMs: normalizeRepeatDelayMs(tpl.repeatDelayMs, DEFAULT_REPEAT_DELAY_MS),
     gapMs: tpl.gapMs,
     steps: tpl.steps.map((s) => ({ ...s })),
     updatedAt: new Date().toISOString(),
@@ -6237,6 +6254,10 @@ function renderMacrosTab(panel) {
               refs.length > 0
                 ? `<span class="macro-badge is-assigned">${refs.length} BTN${refs.length === 1 ? "" : "S"}</span>`
                 : "";
+            const repeatBadge =
+              m.mode === "while-held"
+                ? `<span class="macro-badge is-repeat" title="Repeats while held (opcode 0x02)">↻ HOLD</span>`
+                : "";
             return `
               <button type="button" class="macro-list-item ${m.id === state.selectedMacroId ? "is-selected" : ""}" data-select-macro="${esc(m.id)}">
                 <div class="macro-list-item-head">
@@ -6245,6 +6266,7 @@ function renderMacrosTab(panel) {
                 </div>
                 <div class="macro-list-meta">
                   <span>${esc(bytesInfo)}</span>
+                  ${repeatBadge}
                   ${refBadge}
                 </div>
               </button>
@@ -6268,12 +6290,13 @@ function renderMacrosTab(panel) {
         </div>
         <div class="btn-row" style="margin-bottom:14px">
           <button type="button" class="btn btn-primary" data-create-template="blank">+ New Blank Macro</button>
+          <button type="button" class="btn btn-secondary" data-create-template="repeattest">Template: ↻ Repeat While Held</button>
           <button type="button" class="btn btn-secondary" data-create-template="copypaste">Template: Copy &amp; Paste</button>
           <button type="button" class="btn btn-secondary" data-create-template="doubleclick">Template: Double Click</button>
           <button type="button" class="btn btn-secondary" data-create-template="text">Template: Quick Text</button>
         </div>
         <p style="font-size:12px;color:var(--text-2);margin:0">
-          Onboard macros play once per press (matching G HUB &amp; desktop <code>g502-hub</code>), support keys, modifiers, ASCII text, mouse clicks, scroll/tilt, pointer moves, media keys, and delays up to ${capacity} bytes per macro.
+          Onboard macros support keys, modifiers, ASCII text, mouse clicks, scroll/tilt, pointer moves, media keys, delays, and hardware <code>0x02</code> Repeat While Held playback up to ${capacity} bytes per macro.
         </p>
       </div>
     `;
@@ -6440,6 +6463,24 @@ function renderMacrosTab(panel) {
             .join("")
         : `<span style="font-size:12px;color:var(--text-2)">Not bound to any button yet.</span>`;
 
+    const isRepeatHeld = selected.mode === "while-held";
+    const repeatDelayMs = normalizeRepeatDelayMs(selected.repeatDelayMs, DEFAULT_REPEAT_DELAY_MS);
+    const repeatWaitRowHtml = isRepeatHeld
+      ? `
+        <div class="macro-step-row is-locked-repeat">
+          <span class="macro-step-index is-repeat" title="Repeats from step 1 after this wait">↻</span>
+          <span class="macro-step-kind kind-delay">WAIT</span>
+          <div class="macro-step-controls">
+            <input type="number" id="inp-macro-repeat-delay" class="field-input" value="${repeatDelayMs}" min="${MIN_REPEAT_LOOP_MS}" max="600000" step="10" style="width:104px" />
+            <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-2)">ms</span>
+            <span class="macro-repeat-lock-hint">before repeating (min ${MIN_REPEAT_LOOP_MS} ms · required)</span>
+          </div>
+          <div class="macro-step-actions">
+            <span class="macro-step-locked-pill" title="Required minimum ${MIN_REPEAT_LOOP_MS} ms loop delay cannot be deleted while Repeat While Held is active">🔒</span>
+          </div>
+        </div>
+      `
+      : "";
     const flashBtnLabel =
       selectedSector !== null
         ? synced
@@ -6453,7 +6494,11 @@ function renderMacrosTab(panel) {
           <div>
             <h3>Edit Macro${selectedSector !== null ? ` — Sector ${selectedSector}` : " (Draft)"}</h3>
             <p class="card-sub">
-              Onboard <code>macroFormat 1</code> · plays once per button press with zero background software.${helpIcon("Logitech HID++ 0x8100 macroFormat 1 bytecode: compiled into a CRC-16 sealed flash sector (253 B max on 255-byte sectors) and triggered directly by mouse firmware.", "About Onboard Macro Format 1")}
+              Onboard <code>macroFormat 1</code> · ${
+                isRepeatHeld
+                  ? "loops while button is held via opcode <code>0x02</code> (<code>repeat-while-pressed</code>)."
+                  : "plays once per button press with zero background software."
+              }${helpIcon("Logitech HID++ 0x8100 macroFormat 1 bytecode: compiled into a CRC-16 sealed flash sector (253 B max on 255-byte sectors) and triggered directly by mouse firmware. Repeat While Held emits the 1-byte 0x02 opcode right before 0xFF END.", "About Onboard Macro Format 1")}
             </p>
           </div>
           <div class="btn-row">
@@ -6478,10 +6523,28 @@ function renderMacrosTab(panel) {
             <input type="text" id="inp-macro-name" class="field-input" value="${esc(selected.name)}" maxlength="48" placeholder="Macro name" />
           </div>
           <div>
+            <label class="macro-field-label">Playback Mode${helpIcon("Play Once stops at 0xFF END. Repeat While Held appends HID++ macroFormat 1 opcode 0x02 (repeat-while-pressed) before 0xFF END so mouse firmware loops from step 1 while the button stays pressed. Enforces a 20 ms minimum cycle delay to prevent USB HID flooding.", "About Playback Mode")}</label>
+            <div class="segmented" role="group" aria-label="Macro playback mode">
+              <button type="button" class="seg-btn btn-sm ${!isRepeatHeld ? "is-active" : ""}" data-macro-mode="once">Once</button>
+              <button type="button" class="seg-btn btn-sm ${isRepeatHeld ? "is-active" : ""}" data-macro-mode="while-held">↻ While Held</button>
+            </div>
+          </div>
+          <div>
             <label class="macro-field-label" for="inp-macro-gap">Step Gap (ms)${helpIcon("Automatic delay inserted between consecutive steps (and typed characters). 15–30 ms helps prevent dropped keys in games.", "About Step Gap")}</label>
             <input type="number" id="inp-macro-gap" class="field-input" value="${selected.gapMs || 0}" min="0" max="10000" step="5" />
           </div>
         </div>
+
+        ${
+          isRepeatHeld
+            ? `
+              <div class="macro-repeat-note">
+                <strong>↻ ONBOARD LOOP (0x02)</strong>
+                Loops from step 1 while the assigned button is held and stops on release. A required wait step (min ${MIN_REPEAT_LOOP_MS} ms) stays pinned at the end of the sequence to prevent USB HID flooding.
+              </div>
+            `
+            : ""
+        }
 
         <div class="macro-meter">
           <div class="macro-meter-head ${overCap || compileError ? "is-over" : ""}">
@@ -6519,7 +6582,7 @@ function renderMacrosTab(panel) {
           <button type="button" class="btn btn-secondary btn-sm" data-add-step="media">+ Media Key</button>
         </div>
 
-        <div class="macro-steps-list">${stepsRowsHtml}</div>
+        <div class="macro-steps-list">${stepsRowsHtml}${repeatWaitRowHtml}</div>
 
         <div class="macro-assign-box">
           <div class="macro-field-label" style="margin-bottom:6px">Assigned Buttons</div>
@@ -6615,6 +6678,39 @@ function bindMacrosEvents(panel, selected) {
       persistMacroLibrary();
       const row = $(`[data-select-macro="${CSS.escape(selected.id)}"] .macro-list-name`, panel);
       if (row) row.textContent = selected.name;
+    };
+  }
+
+  for (const btn of $$("[data-macro-mode]", panel)) {
+    btn.onclick = () => {
+      const nextMode = btn.dataset.macroMode === "while-held" ? "while-held" : "once";
+      if ((selected.mode ?? "once") === nextMode) return;
+      selected.mode = nextMode;
+      if (nextMode === "while-held") {
+        // If the macro already ended with a manual Wait step, promote it into the locked repeat wait cleanly
+        if (selected.steps.length > 0 && selected.steps[selected.steps.length - 1]?.kind === "delay") {
+          const popped = selected.steps.pop();
+          selected.repeatDelayMs = normalizeRepeatDelayMs(popped.ms, DEFAULT_REPEAT_DELAY_MS);
+        } else if (!Number.isFinite(Number(selected.repeatDelayMs))) {
+          selected.repeatDelayMs = normalizeRepeatDelayMs(selected.gapMs || DEFAULT_REPEAT_DELAY_MS, DEFAULT_REPEAT_DELAY_MS);
+        } else {
+          selected.repeatDelayMs = normalizeRepeatDelayMs(selected.repeatDelayMs, DEFAULT_REPEAT_DELAY_MS);
+        }
+      }
+      selected.updatedAt = new Date().toISOString();
+      persistMacroLibrary();
+      renderMacrosTab(panel);
+    };
+  }
+
+  const repeatDelayInp = $("#inp-macro-repeat-delay", panel);
+  if (repeatDelayInp) {
+    repeatDelayInp.onchange = () => {
+      selected.repeatDelayMs = normalizeRepeatDelayMs(repeatDelayInp.value, MIN_REPEAT_LOOP_MS);
+      repeatDelayInp.value = String(selected.repeatDelayMs);
+      selected.updatedAt = new Date().toISOString();
+      persistMacroLibrary();
+      renderMacrosTab(panel);
     };
   }
 
@@ -6752,6 +6848,8 @@ function bindMacrosEvents(panel, selected) {
       const clone = {
         id: makeMacroId(),
         name: `${selected.name} (Copy)`,
+        mode: selected.mode === "while-held" ? "while-held" : "once",
+        repeatDelayMs: normalizeRepeatDelayMs(selected.repeatDelayMs, DEFAULT_REPEAT_DELAY_MS),
         gapMs: selected.gapMs,
         steps: selected.steps.map((s) => ({ ...s })),
         updatedAt: new Date().toISOString(),

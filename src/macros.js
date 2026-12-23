@@ -26,6 +26,15 @@ export const MACRO_STORAGE_KEY = "g502-hub-web:macros:v1";
 export const MAX_MACRO_STEPS = 4096;
 export const MAX_DELAY_MS = 600_000;
 export const MAX_GAP_MS = 10_000;
+export const MIN_REPEAT_LOOP_MS = 20;
+export const DEFAULT_REPEAT_DELAY_MS = 50;
+export const MACRO_PLAYBACK_MODES = Object.freeze(["once", "while-held"]);
+
+export function normalizeRepeatDelayMs(value, fallback = DEFAULT_REPEAT_DELAY_MS) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return Math.max(MIN_REPEAT_LOOP_MS, Math.min(MAX_DELAY_MS, Math.round(fallback)));
+  return Math.max(MIN_REPEAT_LOOP_MS, Math.min(MAX_DELAY_MS, Math.round(num)));
+}
 
 export const MACRO_OPCODES = Object.freeze({
   0x00: "noop",
@@ -249,6 +258,12 @@ export function describeRawOp(step) {
       return `Tilt ${step.amount >= 0 ? "+" : ""}${step.amount}`;
     case "move":
       return `Move (${step.dx}, ${step.dy})`;
+    case "wait-release":
+      return "WAIT RELEASE (0x01)";
+    case "repeat-while-pressed":
+      return "↻ REPEAT WHILE HELD (0x02)";
+    case "repeat-forever":
+      return "∞ REPEAT FOREVER (0x03)";
     case "end":
       return "END";
     default:
@@ -454,6 +469,14 @@ export function compileMacroToRawSteps(macro) {
       raw.push({ op: "consumer-up", usage: s.usage });
     }
   }
+
+  const mode = macro?.mode === "while-held" ? "while-held" : "once";
+  if (mode === "while-held" && raw.length > 0) {
+    // Explicit locked repeat wait at end of cycle (min 20 ms) prevents USB HID flooding while held
+    const repeatDelayMs = normalizeRepeatDelayMs(macro?.repeatDelayMs, DEFAULT_REPEAT_DELAY_MS);
+    pushDelayChunks(raw, repeatDelayMs);
+    raw.push({ op: "repeat-while-pressed" });
+  }
   return raw;
 }
 
@@ -579,11 +602,27 @@ export function highLevelStepsFromRaw(rawSteps) {
   return out;
 }
 
+function extractRepeatParts(rawSteps) {
+  const steps = highLevelStepsFromRaw(rawSteps);
+  const mode = rawSteps.some((s) => s.op === "repeat-while-pressed") ? "while-held" : "once";
+  let repeatDelayMs = DEFAULT_REPEAT_DELAY_MS;
+  if (mode === "while-held") {
+    if (steps.length > 0 && steps[steps.length - 1].kind === "delay") {
+      repeatDelayMs = normalizeRepeatDelayMs(steps.pop().ms, MIN_REPEAT_LOOP_MS);
+    } else {
+      repeatDelayMs = MIN_REPEAT_LOOP_MS;
+    }
+  }
+  return { mode, repeatDelayMs, steps };
+}
+
 export function decodeOnboardMacro(readSector, page, offset = 0, { name = null } = {}) {
   const rawSteps = decodeMacroBytes(readSector, page, offset);
-  const steps = highLevelStepsFromRaw(rawSteps);
+  const { mode, repeatDelayMs, steps } = extractRepeatParts(rawSteps);
   return {
     name: name || `Onboard Macro (Sector ${page})`,
+    mode,
+    repeatDelayMs,
     gapMs: 0,
     steps,
     rawSteps,
@@ -710,8 +749,9 @@ export function summarizeMacroSector(sectorBytes) {
       .map((s) => describeStep(s))
       .join(" → ");
     const extra = high.length > 3 ? ` +${high.length - 3} more` : "";
+    const repeatTag = rawSteps.some((s) => s.op === "repeat-while-pressed") ? " · ↻ while held" : "";
     const byteLen = encodeMacroBytes(rawSteps).length;
-    return `${preview}${extra} (${byteLen} B)`;
+    return `${preview}${extra}${repeatTag} (${byteLen} B)`;
   } catch {
     return `Unknown flash data (${bytesToHex(sectorBytes.subarray(0, 6), " ")}…)`;
   }
@@ -790,9 +830,12 @@ export function inspectMacroPool(sectorMap, profilesMap, macroLibrary = null, de
     if (crcOk(bytes)) {
       try {
         const rawSteps = decodeMacroBytes((p) => sectorMap.get(p), sector, 0);
+        const { mode, repeatDelayMs, steps } = extractRepeatParts(rawSteps);
         decoded = {
           rawSteps,
-          steps: highLevelStepsFromRaw(rawSteps),
+          steps,
+          mode,
+          repeatDelayMs,
         };
         byteLength = encodeMacroBytes(rawSteps).length;
       } catch {
@@ -855,6 +898,8 @@ export function loadMacroLibrary(storage = defaultStorage()) {
           .map((m) => ({
             id: m.id,
             name: m.name,
+            mode: m.mode === "while-held" ? "while-held" : "once",
+            repeatDelayMs: normalizeRepeatDelayMs(m.repeatDelayMs, DEFAULT_REPEAT_DELAY_MS),
             gapMs: Math.max(0, Math.min(MAX_GAP_MS, Number(m.gapMs ?? 0) || 0)),
             steps: m.steps,
             updatedAt: m.updatedAt || null,
